@@ -48,6 +48,7 @@ func run() -> void:
 func run_ui() -> void:
 	await _test_group_rotation_ui()
 	await _test_turned_resize_snapping_ui()
+	await _test_soft_masks_ui()
 
 
 # --- Groups keep their angle --------------------------------------------------
@@ -198,5 +199,45 @@ func _test_turned_resize_snapping_ui() -> void:
 	check_near(r.rotation, 30.0, "the angle is kept")
 	check(not canvas.get_guides().is_empty(), "a guide shows where it snapped")
 	t._mouse(canvas, to, false)
+	main.queue_free()
+	await t.process_frame
+
+
+# --- Soft masks on the canvas ---------------------------------------------------
+
+func _test_soft_masks_ui() -> void:
+	t._current = "gradient masks on the canvas"
+	print("• gradient masks on the canvas")
+	var main: Control = load("res://main.tscn").instantiate()
+	t.root.add_child(main)
+	await t.process_frame
+	await t.process_frame
+	var canvas: CanvasView = main.canvas
+	var state: AppState = main.state
+	var mask := _node(DesignNode.TYPE_RECT, 0, 0, 200, 200)
+	var a := _node(DesignNode.TYPE_RECT, 0, 0, 100, 100)
+	var b := _node(DesignNode.TYPE_RECT, 50, 50, 100, 100)
+	state.add_new_nodes([mask, a, b], "Add")
+	state.set_selection([mask.id, a.id, b.id])
+	state.use_as_mask()
+	var doc := state.document
+	var ops := CanvasContent.collect(doc, false, canvas.effects)
+	check(ops.all(func(op): return op["part"] != "masked"), "a solid alpha mask still clips and fades evenly")
+	doc.set_node_props(mask.id, {"fills": [Paint.gradient(Paint.LINEAR, Color.BLACK)]})
+	ops = CanvasContent.collect(doc, false, canvas.effects)
+	var masked := ops.filter(func(op): return op["part"] == "masked")
+	check_eq(masked.size(), 1, "a gradient mask draws what it masks through its own pixels")
+	if masked.size() == 1:
+		check_eq(masked[0]["ids"], [a.id, b.id], "all the layers it masks go through it together")
+	doc.set_node_props(mask.id, {"mask_type": DesignNode.MASK_LUMINANCE})
+	check(CanvasContent.collect(doc, false, canvas.effects).any(func(op): return op["part"] == "masked"), "luminance masks too")
+	doc.set_node_props(mask.id, {"mask_type": DesignNode.MASK_VECTOR})
+	check(CanvasContent.collect(doc, false, canvas.effects).all(func(op): return op["part"] != "masked"), "vector masks only use the outline")
+	check(CanvasContent.collect(doc, false).all(func(op): return op["part"] != "masked"), "without a renderer, masks clip as before")
+	doc.set_node_props(mask.id, {"mask_type": DesignNode.MASK_ALPHA})
+	canvas.queue_redraw()
+	await t.process_frame
+	await t.process_frame
+	check(canvas.effects._entries.has("mask:" + mask.id), "the canvas builds a mask pass for it")
 	main.queue_free()
 	await t.process_frame

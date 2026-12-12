@@ -134,17 +134,34 @@ static func collect(document: DesignDocument, outline_mode := false, effects: Ef
 
 ## Collects one container's children (back to front). A mask paints nothing:
 ## the layers above it are clipped to its outline, and its own opacity (and
-## for alpha and luminance masks, its paint's) fades them. Masks drawn this
-## way follow the mask's outline; exports use real SVG masks, so soft edges
-## from gradients come out exactly there.
+## for alpha and luminance masks, its paint's) fades them. An alpha or
+## luminance mask painted with a gradient or image fades them unevenly, so
+## on the canvas (with `effects`) the layers it masks become one "masked"
+## operation that EffectsRenderer draws through the mask's own pixels, as
+## exports do. Without `effects` such masks fade evenly.
 static func collect_children(list: Array, child_map: Dictionary, alpha: float, clip: PackedVector2Array, blend: String, ops: Array, effects: EffectsRenderer = null) -> void:
 	var masks := DesignDocument.mask_map(list)
 	var mask_clips := {}
+	var soft_done := {}
 	for child: DesignNode in list:
 		if child.is_mask:
 			continue
 		var a := alpha
 		var c := clip
+		if masks.has(child.id) and effects and effects.handles_mask(masks[child.id]):
+			var soft: DesignNode = masks[child.id]
+			if soft_done.has(soft.id):
+				continue
+			soft_done[soft.id] = true
+			var ids := []
+			for other: DesignNode in list:
+				if masks.get(other.id) == soft and other.visible:
+					ids.append(other.id)
+			var op := _op(soft, "masked", -1, alpha, clip, blend)
+			op["ids"] = ids
+			op["child_map"] = child_map
+			ops.append(op)
+			continue
 		if masks.has(child.id):
 			var mask: DesignNode = masks[child.id]
 			if not mask_clips.has(mask.id):

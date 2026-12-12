@@ -1710,8 +1710,9 @@ func _draw() -> void:
 		guide_overlay.draw_ruler_labels()
 
 
-## A proxy draws one layer without its effects ("id"), or everything
-## painted before a layer ("stop_id", the backdrop of a background blur).
+## A proxy draws one layer without its effects ("id"), the layers under a
+## soft mask with theirs ("ids"), or everything painted before a layer
+## ("stop_id", the backdrop of a background blur).
 ## Proxies draw blend modes as Normal.
 func _draw_proxy() -> void:
 	var child_map := state.document.get_child_map()
@@ -1723,6 +1724,19 @@ func _draw_proxy() -> void:
 			if _is_within(op["node"], stop_id):
 				break
 			_draw_op(op)
+	elif proxy.has("ids"):
+		# The layers under a soft mask, with their own effects.
+		if effects == null:
+			effects = EffectsRenderer.new()
+			effects.name = "Effects"
+			add_child(effects)
+			effects.setup(self)
+		effects.begin_frame()
+		for id in proxy["ids"]:
+			var node := state.document.get_node_by_id(str(id))
+			if node and node.visible:
+				_draw_tree(node, child_map, 1.0, PackedVector2Array())
+		effects.end_frame()
 	else:
 		var node := state.document.get_node_by_id(str(proxy.get("id", "")))
 		if node and node.visible:
@@ -1767,6 +1781,8 @@ func _draw_op(op: Dictionary) -> void:
 			_draw_text(op["node"], op["alpha"], Color(0, 0, 0, 0), op["clip"])
 		"effects":
 			effects.draw_layer(op["node"], op["child_map"], op["alpha"], op["clip"])
+		"masked":
+			effects.draw_masked(op["node"], op["ids"], op["child_map"], op["alpha"], op["clip"])
 
 
 func _draw_pixel_grid() -> void:
