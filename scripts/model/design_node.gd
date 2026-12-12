@@ -9,6 +9,12 @@ extends RefCounted
 ## For rectangles and ellipses `position` is the top-left corner and `size` is
 ## never negative. For lines `position` is the start point and `size` is the
 ## vector from start to end, so it can be negative.
+##
+## Paint lives in two stacks, `fills` and `strokes` (see Paint), painted
+## bottom to top. `fill` and `stroke` are shorthands for a single solid
+## colour: reading gives the top visible paint's colour, writing replaces the
+## stack with one solid paint (or empties it for a transparent colour). Files
+## from before the stacks existed only have those two keys.
 
 const TYPE_RECT := "rect"
 const TYPE_ELLIPSE := "ellipse"
@@ -25,9 +31,21 @@ var name: String = ""
 var position := Vector2.ZERO
 var size := Vector2(100, 100)
 var corner_radius := 0.0
-var fill := DEFAULT_FILL
-var stroke := Color(0, 0, 0, 0)
+var fills: Array = [Paint.solid(DEFAULT_FILL)]
+var strokes: Array = []
 var stroke_width := 1.0
+var stroke_align := Paint.STROKE_INSIDE
+var blend_mode := Paint.BLEND_NORMAL
+var fill: Color:
+	get:
+		return _top_color(fills)
+	set(v):
+		fills = _set_top_color(fills, v)
+var stroke: Color:
+	get:
+		return _top_color(strokes)
+	set(v):
+		strokes = _set_top_color(strokes, v)
 var opacity := 1.0
 var visible := true
 var locked := false
@@ -41,8 +59,38 @@ static func create(node_type: String) -> DesignNode:
 		node.fill = Color(0, 0, 0, 0)
 		node.stroke = Color.BLACK
 		node.stroke_width = 1.0
+		node.stroke_align = Paint.STROKE_CENTER
 		node.size = Vector2(100, 0)
 	return node
+
+
+static func _top_color(stack: Array) -> Color:
+	for i in range(stack.size() - 1, -1, -1):
+		var p: Dictionary = stack[i]
+		if Paint.is_visible(p):
+			var c := Paint.first_color(p)
+			c.a *= float(p.get("opacity", 1.0))
+			return c
+	return Color(0, 0, 0, 0)
+
+
+static func _set_top_color(stack: Array, c: Color) -> Array:
+	if c.a <= 0.0:
+		return []
+	if stack.size() == 1 and stack[0].get("type") == Paint.SOLID:
+		var p: Dictionary = stack[0].duplicate()
+		p["color"] = c.to_html(false)
+		p["opacity"] = c.a
+		return [p]
+	return [Paint.solid(c)]
+
+
+func has_visible_fill() -> bool:
+	return type != TYPE_LINE and fills.any(func(p): return Paint.is_visible(p) and float(p["opacity"]) > 0.0)
+
+
+func has_visible_stroke() -> bool:
+	return stroke_width > 0.0 and strokes.any(func(p): return Paint.is_visible(p) and float(p["opacity"]) > 0.0)
 
 
 static func generate_id() -> String:
@@ -135,9 +183,11 @@ func to_dict() -> Dictionary:
 		"width": size.x,
 		"height": size.y,
 		"corner_radius": corner_radius,
-		"fill": fill.to_html(true),
-		"stroke": stroke.to_html(true),
+		"fills": fills.duplicate(true),
+		"strokes": strokes.duplicate(true),
 		"stroke_width": stroke_width,
+		"stroke_align": stroke_align,
+		"blend_mode": blend_mode,
 		"opacity": opacity,
 		"visible": visible,
 		"locked": locked,
@@ -162,12 +212,21 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		size.y = float(data["height"])
 	if data.has("corner_radius"):
 		corner_radius = maxf(0.0, float(data["corner_radius"]))
-	if data.has("fill"):
+	# Single-colour keys from older files and callers; the stacks win.
+	if data.has("fills"):
+		fills = Paint.normalize_list(data["fills"])
+	elif data.has("fill"):
 		fill = parse_color(data["fill"], fill)
-	if data.has("stroke"):
+	if data.has("strokes"):
+		strokes = Paint.normalize_list(data["strokes"])
+	elif data.has("stroke"):
 		stroke = parse_color(data["stroke"], stroke)
 	if data.has("stroke_width"):
 		stroke_width = maxf(0.0, float(data["stroke_width"]))
+	if data.has("stroke_align"):
+		stroke_align = Paint.normalize_stroke_align(data["stroke_align"])
+	if data.has("blend_mode"):
+		blend_mode = Paint.normalize_blend(data["blend_mode"], true)
 	if data.has("opacity"):
 		opacity = clampf(float(data["opacity"]), 0.0, 1.0)
 	if data.has("visible"):
@@ -183,6 +242,9 @@ static func from_dict(data: Dictionary) -> DesignNode:
 	if not TYPES.has(node_type):
 		return null
 	var node := DesignNode.create(node_type)
+	if not data.has("stroke_align"):
+		# Files from before stroke position drew every stroke centred.
+		node.stroke_align = Paint.STROKE_CENTER
 	node.apply_dict(data)
 	if node.id == "":
 		node.id = generate_id()

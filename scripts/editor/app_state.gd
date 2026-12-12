@@ -12,6 +12,8 @@ signal selection_changed
 signal tool_changed(tool: int)
 ## The file path or the unsaved-changes flag changed.
 signal file_state_changed
+## The paint being edited in the paint picker changed (see paint_focus).
+signal paint_focus_changed
 
 enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE }
 
@@ -25,6 +27,9 @@ var tool: int = Tool.MOVE
 var last_shape_tool: int = Tool.RECT
 var file_path := ""
 var _saved_version := 0
+## The paint open in the paint picker, whose gradient handles the canvas
+## shows: {"key": "fills" | "strokes", "index": int, "stop": int}, or {}.
+var paint_focus := {}
 var _clipboard := ""
 
 
@@ -149,6 +154,7 @@ func set_selection(ids: Array) -> void:
 	if clean == selection:
 		return
 	selection = clean
+	set_paint_focus({})
 	selection_changed.emit()
 
 
@@ -250,8 +256,35 @@ func set_props(ids: Array, props: Dictionary, action: String, merge := false) ->
 	for id in before:
 		var data: Dictionary = before[id].duplicate()
 		data.merge(props, true)
+		# A single-colour "fill" or "stroke" replaces the whole paint stack.
+		for key in ["fill", "stroke"]:
+			if props.has(key) and not props.has(key + "s"):
+				data.erase(key + "s")
 		after[id] = data
 	commit_props(action, before, after, false, merge)
+
+
+## Replaces the "fills" or "strokes" stack of every editable selected layer
+## with fn(stack) (fn gets a deep copy and returns the new stack) as one undo
+## step. With merge, consecutive edits under the same action name fold into
+## one step, which is how a colour drag in the paint picker stays one undo.
+func edit_paints(key: String, fn: Callable, action: String, merge := false) -> void:
+	var before := snapshot(get_editable_ids())
+	var after := {}
+	for id in before:
+		var data: Dictionary = before[id].duplicate()
+		var stack: Array = data.get(key, []).duplicate(true)
+		var result: Variant = fn.call(stack)
+		data[key] = result if result is Array else stack
+		after[id] = data
+	commit_props(action, before, after, false, merge)
+
+
+func set_paint_focus(focus: Dictionary) -> void:
+	if focus == paint_focus:
+		return
+	paint_focus = focus
+	paint_focus_changed.emit()
 
 
 func _apply_snapshot(snap: Dictionary) -> void:

@@ -355,7 +355,7 @@ func _test_ui() -> void:
 	x.text = "10*2+5"
 	x._commit_text()
 	check_eq(rect.position.x, 25.0, "fields accept expressions")
-	props._on_paint_toggle("stroke")
+	props._stroke_section.add_paint()
 	check(rect.stroke.a > 0.0, "adding a stroke")
 
 	# Save and reopen through the app state.

@@ -56,10 +56,12 @@ var _marquee_rect := Rect2()
 var _hover_id := ""
 var _space_held := false
 var _centered := false
+var _content: CanvasContent
 
 
 func setup(p_state: AppState) -> void:
 	state = p_state
+	_content = CanvasContent.new(self)
 	state.document.changed.connect(queue_redraw)
 	state.selection_changed.connect(queue_redraw)
 	state.tool_changed.connect(func(_t): _update_cursor(); queue_redraw())
@@ -613,17 +615,9 @@ func _update_cursor(pos := Vector2(-1, -1)) -> void:
 func _draw() -> void:
 	if state == null:
 		return
-	draw_rect(Rect2(Vector2.ZERO, size), state.document.background)
-	if outline_mode:
-		for node in state.document.nodes:
-			if node.visible:
-				_draw_outline(node, Color(0, 0, 0, 0.85), 1.0)
-	else:
-		draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
-		for node in state.document.nodes:
-			if node.visible:
-				_draw_node(node)
-		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	# The background and layers are drawn by CanvasContent's surfaces, which
+	# sit behind this control; everything drawn here is overlay.
+	_content.update()
 	if show_pixel_grid and zoom >= PIXEL_GRID_MIN_ZOOM:
 		_draw_pixel_grid()
 	_draw_overlay()
@@ -640,40 +634,6 @@ func _draw_pixel_grid() -> void:
 	for y in range(int(top_left.y), int(bottom_right.y) + 1):
 		var sy := roundf(world_to_screen(Vector2(0, y)).y) + 0.5
 		draw_line(Vector2(0, sy), Vector2(size.x, sy), GRID_COLOR, 1.0)
-
-
-func _draw_node(node: DesignNode) -> void:
-	var alpha := clampf(node.opacity, 0.0, 1.0)
-	var has_stroke := node.stroke.a > 0.0 and node.stroke_width > 0.0
-	if node.type == DesignNode.TYPE_LINE:
-		if has_stroke:
-			draw_line(node.position, node.get_end(), _fade(node.stroke, alpha), node.stroke_width, true)
-		return
-	var b := node.get_bounds()
-	if b.size.x <= 0.0 or b.size.y <= 0.0:
-		return
-	var pts := node.get_outline()
-	if pts.size() < 3:
-		return
-	if node.fill.a > 0.0:
-		var fill_color := _fade(node.fill, alpha)
-		draw_colored_polygon(pts, fill_color)
-		if not has_stroke and fill_color.a >= 0.99:
-			# Polygons are not antialiased; a hairline of the fill smooths the edge.
-			draw_polyline(_closed(pts), fill_color, 1.0 / zoom, true)
-	if has_stroke:
-		# Strokes are centred on the outline.
-		draw_polyline(_closed(pts), _fade(node.stroke, alpha), node.stroke_width, true)
-
-
-static func _fade(c: Color, alpha: float) -> Color:
-	return Color(c.r, c.g, c.b, c.a * alpha)
-
-
-static func _closed(pts: PackedVector2Array) -> PackedVector2Array:
-	var out := pts.duplicate()
-	out.append(pts[0])
-	return out
 
 
 func _draw_overlay() -> void:

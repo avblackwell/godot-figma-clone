@@ -3,6 +3,10 @@ extends VBoxContainer
 ## The design panel: page settings when nothing is selected, otherwise the
 ## selection's position, size, appearance, fill and stroke.
 ##
+## Fill and Stroke are PaintSections; both open the one PaintPicker this
+## panel owns, and the canvas shows the open gradient's handles through
+## AppState.paint_focus.
+##
 ## X/Y/W/H describe the selection's bounding box, so they work the same for
 ## one layer or many. Number fields scrub live and commit one undo step.
 
@@ -15,15 +19,13 @@ var _background_hex: LineEdit
 var _fields := {}
 var _radius_field: NumberField
 var _appearance_row: HBoxContainer
-var _fill_section: VBoxContainer
-var _fill_row: HBoxContainer
-var _fill_swatch: ColorPickerButton
-var _fill_hex: LineEdit
-var _fill_toggle: ToolbarButton
-var _stroke_rows: VBoxContainer
-var _stroke_swatch: ColorPickerButton
-var _stroke_hex: LineEdit
-var _stroke_toggle: ToolbarButton
+var _fill_section: PaintSection
+var _stroke_section: PaintSection
+var _picker: PaintPicker
+var _picker_merge := false
+var _blend_button: ToolbarButton
+var _blend_menu: BlendMenu
+var _blend_before := {}
 var _align_buttons: Array = []
 var _ratio_button: ToolbarButton
 var _keep_ratio := false
@@ -31,7 +33,6 @@ var _visibility_button: ToolbarButton
 var _updating := false
 var _refresh_queued := false
 var _scrub_before := {}
-var _color_before := {}
 var _background_before := Color()
 
 
@@ -52,6 +53,7 @@ func setup(p_state: AppState) -> void:
 
 	state.selection_changed.connect(_queue_refresh)
 	state.document.changed.connect(_queue_refresh)
+	state.paint_focus_changed.connect(_on_paint_focus_changed)
 	_refresh()
 
 
@@ -106,31 +108,6 @@ func _number(key: String, label: String, icon := "", min_value := -1.0e7, suffix
 	return f
 
 
-func _paint_row(swatch: ColorPickerButton, hex: LineEdit, opacity_key: String, key: String) -> HBoxContainer:
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 6)
-	swatch.custom_minimum_size = Vector2(24, 24)
-	swatch.edit_alpha = false
-	swatch.focus_mode = FOCUS_NONE
-	swatch.flat = true
-	swatch.pressed.connect(_on_color_opened)
-	swatch.color_changed.connect(_on_color_live.bind(key))
-	swatch.popup_closed.connect(_on_color_closed.bind(key))
-	row.add_child(swatch)
-	hex.size_flags_horizontal = SIZE_EXPAND_FILL
-	hex.custom_minimum_size = Vector2(0, 26)
-	hex.select_all_on_focus = true
-	hex.text_submitted.connect(func(_t): _on_hex_committed(hex, key); hex.release_focus())
-	hex.focus_exited.connect(func(): _on_hex_committed(hex, key))
-	row.add_child(hex)
-	var opacity := _number(opacity_key, "", "opacity", 0.0, "%")
-	opacity.max_value = 100.0
-	opacity.custom_minimum_size = Vector2(70, 26)
-	opacity.size_flags_horizontal = SIZE_SHRINK_END
-	row.add_child(opacity)
-	return row
-
-
 func _build_page_section() -> void:
 	_page_section = VBoxContainer.new()
 	_page_section.add_theme_constant_override("separation", 0)
@@ -182,35 +159,41 @@ func _build_selection_section() -> void:
 
 	_visibility_button = ToolbarButton.new("eye", "Show/Hide selection", Vector2(24, 24))
 	_visibility_button.pressed.connect(func(): state.toggle_visible_selected())
-	var appearance_box := _section(_selection_section, "Appearance", _visibility_button)
+	_blend_button = ToolbarButton.new("blend", "Blend mode", Vector2(24, 24))
+	_blend_button.pressed.connect(_open_blend_menu)
+	_blend_menu = BlendMenu.new(true)
+	_blend_menu.blend_previewed.connect(_preview_blend)
+	_blend_menu.preview_ended.connect(_end_blend_preview)
+	_blend_menu.blend_chosen.connect(_choose_blend)
+	add_child(_blend_menu)
+	var appearance_buttons := HBoxContainer.new()
+	appearance_buttons.add_theme_constant_override("separation", 0)
+	appearance_buttons.add_child(_blend_button)
+	appearance_buttons.add_child(_visibility_button)
+	var appearance_box := _section(_selection_section, "Appearance", appearance_buttons)
 	var opacity := _number("opacity", "", "opacity", 0.0, "%")
 	opacity.max_value = 100.0
 	_radius_field = _number("corner_radius", "", "radius", 0.0)
 	_appearance_row = _pair(opacity, _radius_field)
 	appearance_box.add_child(_appearance_row)
 
-	_fill_toggle = ToolbarButton.new("plus", "Add fill", Vector2(24, 24))
-	_fill_toggle.pressed.connect(_on_paint_toggle.bind("fill"))
-	_fill_section = _section(_selection_section, "Fill", _fill_toggle)
-	_fill_swatch = ColorPickerButton.new()
-	_fill_hex = LineEdit.new()
-	_fill_row = _paint_row(_fill_swatch, _fill_hex, "fill_opacity", "fill")
-	_fill_section.add_child(_fill_row)
+	_fill_section = PaintSection.new(state, "fills", "Fill")
+	_stroke_section = PaintSection.new(state, "strokes", "Stroke")
+	for section in [_fill_section, _stroke_section]:
+		var margin := MarginContainer.new()
+		_margins(margin, 16, 8, 12, 10)
+		margin.add_child(section)
+		_selection_section.add_child(margin)
+		_selection_section.add_child(HSeparator.new())
+		section.picker_requested.connect(_open_picker)
 
-	_stroke_toggle = ToolbarButton.new("plus", "Add stroke", Vector2(24, 24))
-	_stroke_toggle.pressed.connect(_on_paint_toggle.bind("stroke"))
-	var stroke_box := _section(_selection_section, "Stroke", _stroke_toggle)
-	_stroke_rows = VBoxContainer.new()
-	_stroke_rows.add_theme_constant_override("separation", 8)
-	stroke_box.add_child(_stroke_rows)
-	_stroke_swatch = ColorPickerButton.new()
-	_stroke_hex = LineEdit.new()
-	_stroke_rows.add_child(_paint_row(_stroke_swatch, _stroke_hex, "stroke_opacity", "stroke"))
-	var weight := _number("stroke_width", "", "stroke_width", 0.0, "", 0.5)
-	weight.tooltip_text = "Stroke weight"
-	var spacer := Control.new()
-	spacer.size_flags_horizontal = SIZE_EXPAND_FILL
-	_stroke_rows.add_child(_pair(weight, spacer))
+	_picker = PaintPicker.new()
+	_picker.paint_changed.connect(_on_picker_paint)
+	_picker.stop_focused.connect(_on_picker_stop)
+	_picker.visibility_changed.connect(func():
+		if not _picker.visible:
+			state.set_paint_focus({}))
+	add_child(_picker)
 
 
 # --- Refresh ----------------------------------------------------------------
@@ -259,33 +242,17 @@ func _refresh() -> void:
 	_set_field("corner_radius", nodes, func(n): return n.corner_radius)
 	_radius_field.visible = nodes.all(func(n): return n.type == DesignNode.TYPE_RECT)
 
-	var has_fill := nodes.any(func(n): return n.fill.a > 0.0)
 	var lines_only := nodes.all(func(n): return n.type == DesignNode.TYPE_LINE)
 	_fill_section.get_parent().visible = not lines_only
 	_fill_section.get_parent().get_parent().get_child(_fill_section.get_parent().get_index() + 1).visible = not lines_only
-	_fill_row.visible = has_fill
-	_fill_toggle.icon_name = "minus" if has_fill else "plus"
-	_fill_toggle.tooltip_text = "Remove fill" if has_fill else "Add fill"
-	_fill_toggle.queue_redraw()
-	if has_fill:
-		var c: Color = nodes.filter(func(n): return n.fill.a > 0.0)[0].fill
-		_fill_swatch.color = Color(c, 1.0)
-		if not _fill_hex.has_focus():
-			_fill_hex.text = _hex(c)
-		_set_field("fill_opacity", nodes, func(n): return n.fill.a * 100.0)
-
-	var has_stroke := nodes.any(func(n): return n.stroke.a > 0.0)
-	_stroke_rows.visible = has_stroke
-	_stroke_toggle.icon_name = "minus" if has_stroke else "plus"
-	_stroke_toggle.tooltip_text = "Remove stroke" if has_stroke else "Add stroke"
-	_stroke_toggle.queue_redraw()
-	if has_stroke:
-		var c: Color = nodes.filter(func(n): return n.stroke.a > 0.0)[0].stroke
-		_stroke_swatch.color = Color(c, 1.0)
-		if not _stroke_hex.has_focus():
-			_stroke_hex.text = _hex(c)
-		_set_field("stroke_opacity", nodes, func(n): return n.stroke.a * 100.0)
-		_set_field("stroke_width", nodes, func(n): return n.stroke_width)
+	_fill_section.refresh(nodes.filter(func(n): return n.type != DesignNode.TYPE_LINE))
+	_stroke_section.refresh(nodes)
+	var blend: String = first.blend_mode
+	var same_blend := nodes.all(func(n): return n.blend_mode == blend)
+	_blend_button.tooltip_text = "Blend mode: " + (Paint.BLEND_LABELS[blend] if same_blend else "Mixed")
+	_blend_button.active = same_blend and Paint.needs_blending(blend)
+	_blend_button.soft_active = true
+	_sync_picker()
 	_updating = false
 
 
@@ -359,67 +326,100 @@ func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 				d.merge(AppState.map_props(before[id], bounds, target), true)
 			"opacity":
 				d["opacity"] = value / 100.0
-			"corner_radius", "stroke_width":
+			"corner_radius":
 				d[key] = value
-			"fill_opacity", "stroke_opacity":
-				var paint := "fill" if key == "fill_opacity" else "stroke"
-				var c := DesignNode.parse_color(d[paint], Color.BLACK)
-				if c.a > 0.0:
-					c.a = clampf(value / 100.0, 0.0, 1.0)
-					d[paint] = c.to_html(true)
 		after[id] = d
 	return after
 
 
-func _on_paint_toggle(key: String) -> void:
-	var nodes := state.get_selected_nodes().filter(func(n): return not n.locked)
+# --- Paint picker -----------------------------------------------------------
+
+func _section_for(key: String) -> PaintSection:
+	return _fill_section if key == "fills" else _stroke_section
+
+
+func _open_picker(section: PaintSection, index: int, anchor: Vector2) -> void:
+	var stack := section.get_stack()
+	if index >= stack.size():
+		return
+	_picker_merge = false
+	state.set_paint_focus({"key": section.key, "index": index, "stop": 0})
+	var screen := get_viewport().get_screen_transform() * anchor
+	_picker.open(stack[index], 0, screen)
+
+
+## The paint the picker edits, or {} if it no longer exists.
+func _focused_paint() -> Dictionary:
+	var f := state.paint_focus
+	if f.is_empty() or state.get_selected_nodes().is_empty():
+		return {}
+	var stack := _section_for(f["key"]).get_stack()
+	return stack[f["index"]] if f["index"] < stack.size() else {}
+
+
+func _on_picker_paint(paint: Dictionary) -> void:
+	var f := state.paint_focus
+	if f.is_empty():
+		return
+	var section := _section_for(f["key"])
+	section.set_paint(f["index"], paint, "Edit " + section.title.to_lower(), _picker_merge)
+	_picker_merge = true
+
+
+func _on_picker_stop(index: int) -> void:
+	if state.paint_focus.is_empty():
+		return
+	var f := state.paint_focus.duplicate()
+	f["stop"] = index
+	state.set_paint_focus(f)
+
+
+func _on_paint_focus_changed() -> void:
+	if state.paint_focus.is_empty():
+		if _picker.visible:
+			_picker.hide()
+	else:
+		_sync_picker()
+
+
+## Keeps an open picker in step with the document (undo, canvas handles).
+func _sync_picker() -> void:
+	if not _picker.visible:
+		return
+	var paint := _focused_paint()
+	if paint.is_empty():
+		_picker.hide()
+		return
+	var stop: int = state.paint_focus.get("stop", 0)
+	if paint != _picker.paint or stop != _picker.stop:
+		_picker.show_paint(paint, stop)
+
+
+# --- Layer blend mode -------------------------------------------------------
+
+func _open_blend_menu() -> void:
+	var nodes := state.get_selected_nodes()
 	if nodes.is_empty():
 		return
-	var has_paint := nodes.any(func(n): return (n.fill if key == "fill" else n.stroke).a > 0.0)
-	var ids := nodes.map(func(n): return n.id)
-	if has_paint:
-		state.set_props(ids, {key: Color(0, 0, 0, 0).to_html(true)}, "Remove " + key)
-	else:
-		var color := DesignNode.DEFAULT_FILL if key == "fill" else Color.BLACK
-		state.set_props(ids, {key: color.to_html(true)}, "Add " + key)
+	_blend_before = state.snapshot(state.get_editable_ids())
+	var r := _blend_button.get_global_rect()
+	_blend_menu.open(nodes[0].blend_mode, get_viewport().get_screen_transform() * Vector2(r.position.x, r.end.y))
 
 
-func _on_color_opened() -> void:
-	_color_before = state.snapshot(state.get_editable_ids())
+func _preview_blend(blend: String) -> void:
+	for id in _blend_before:
+		state.document.set_node_props(id, {"blend_mode": blend})
 
 
-func _on_color_live(color: Color, key: String) -> void:
-	for id in _color_before:
-		var old := DesignNode.parse_color(_color_before[id][key], Color.BLACK)
-		var c := Color(color, old.a if old.a > 0.0 else 1.0)
-		state.document.set_node_props(id, {key: c.to_html(true)})
+func _end_blend_preview() -> void:
+	for id in _blend_before:
+		state.document.set_node_props(id, {"blend_mode": _blend_before[id]["blend_mode"]})
+	_blend_before = {}
 
 
-func _on_color_closed(key: String) -> void:
-	if _color_before.is_empty():
-		return
-	var before := _color_before
-	_color_before = {}
-	state.commit_props("Change " + key, before, state.snapshot(before.keys()), true)
-
-
-func _on_hex_committed(hex: LineEdit, key: String) -> void:
-	if _updating:
-		return
-	var text := hex.text.strip_edges().trim_prefix("#")
-	if not Color.html_is_valid(text):
-		_queue_refresh()
-		return
-	var picked := Color.html(text)
-	var before := state.snapshot(state.get_editable_ids())
-	var after := {}
-	for id in before:
-		var d: Dictionary = before[id].duplicate()
-		var old := DesignNode.parse_color(d[key], Color.BLACK)
-		d[key] = Color(picked, old.a if old.a > 0.0 else 1.0).to_html(true)
-		after[id] = d
-	state.commit_props("Change " + key, before, after)
-	_queue_refresh()
+func _choose_blend(blend: String) -> void:
+	_end_blend_preview()
+	state.set_props(state.get_editable_ids(), {"blend_mode": blend}, "Change blend mode")
 
 
 func _on_background_hex() -> void:
