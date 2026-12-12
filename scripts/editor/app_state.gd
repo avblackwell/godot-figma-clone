@@ -26,7 +26,7 @@ signal text_edit_changed
 ## The text layer being edited on the canvas, if any (set by the canvas).
 var text_session: TextEditSession
 
-enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL, ARROW, POLYGON, STAR, IMAGE, SECTION, SLICE }
+enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL, ARROW, POLYGON, STAR, IMAGE, SECTION, SLICE, SCALE }
 
 ## Region tools in the order the toolbar's frame menu lists them.
 const REGION_TOOLS := [Tool.FRAME, Tool.SECTION, Tool.SLICE]
@@ -110,6 +110,8 @@ static func tool_label(t: int) -> String:
 			return "Move"
 		Tool.HAND:
 			return "Hand tool"
+		Tool.SCALE:
+			return "Scale"
 		Tool.ARROW:
 			return "Arrow"
 	return DesignNode.type_label(node_type_for_tool(t))
@@ -121,6 +123,8 @@ static func tool_icon(t: int) -> String:
 			return "move"
 		Tool.HAND:
 			return "hand"
+		Tool.SCALE:
+			return "scale"
 		Tool.ARROW:
 			return "arrow"
 	return node_type_for_tool(t)
@@ -986,6 +990,87 @@ func nudge_selected(delta: Vector2) -> void:
 ## Turns the editable selection about the centre of its bounds. Containers
 ## carry their descendants (every layer is in page coordinates, so turning a
 ## whole subtree about one pivot keeps it together).
+## The colours, colour styles and colour variables used in the editable
+## selection and everything inside it (see SelectionColors.collect()).
+func get_selection_colors() -> Array:
+	return SelectionColors.collect(document, snapshot_subtrees(get_editable_ids()))
+
+
+## Changes every plain use of colour `from` in the editable selection (and
+## inside it) to `to`. With merge, picker drags fold into one undo step.
+func replace_selection_color(from: Color, to: Color, merge := false) -> void:
+	_edit_selection_tree(func(d): return SelectionColors.replace_color(d, from, to), "Change selection color", merge)
+
+
+## Swaps colour style `from_id` for `to_id` wherever the selection uses it.
+func swap_selection_style(from_id: String, to_id: String) -> void:
+	var style := document.library.get_style(to_id)
+	if style.is_empty() or str(style["kind"]) != DesignLibrary.KIND_PAINT or from_id == to_id:
+		return
+	_edit_selection_tree(func(d): return SelectionColors.replace_style(d, from_id, style), "Swap style")
+
+
+## Binds the selection's paints that use colour variable `from_id` to
+## `to_id` instead.
+func swap_selection_variable(from_id: String, to_id: String) -> void:
+	if document.library.get_variable(to_id).get("type") != DesignLibrary.TYPE_COLOR or from_id == to_id:
+		return
+	_edit_selection_tree(func(d):
+		var value: Variant = document.resolve_for_data(d, to_id)
+		var c := DesignLibrary.to_color(value) if value != null else Color.BLACK
+		return SelectionColors.replace_variable(d, from_id, to_id, c), "Swap variable")
+
+
+## Runs fn (layer data -> layer data) over the editable selection and its
+## descendants as one undo step.
+func _edit_selection_tree(fn: Callable, action: String, merge := false) -> void:
+	var before := snapshot_subtrees(get_editable_ids())
+	var after := {}
+	for id in before:
+		var d: Dictionary = fn.call(before[id])
+		if d != before[id]:
+			after[id] = d
+	for id in before.keys():
+		if not after.has(id):
+			before.erase(id)
+	commit_props(action, before, after, false, merge)
+
+
+## Renames `ids` with BulkRename.rename() as one undo step, numbering them
+## in layers panel order. Returns the number of layers whose name changed.
+func rename_layers(ids: Array, rename_to: String, match_text := "", start := 1) -> int:
+	var ordered := BulkRename.panel_order(document, ids)
+	var names := ordered.map(func(id): return document.get_node_by_id(id).name)
+	var renamed := BulkRename.rename(names, rename_to, match_text, start)
+	var before := {}
+	var after := {}
+	for i in ordered.size():
+		if renamed[i] == names[i]:
+			continue
+		var node := document.get_node_by_id(ordered[i])
+		before[node.id] = node.to_dict()
+		var d: Dictionary = before[node.id].duplicate()
+		d["name"] = renamed[i]
+		# Renamed text stops following its content.
+		d["auto_name"] = false
+		after[node.id] = d
+	commit_props("Rename layers", before, after)
+	return after.size()
+
+
+## Scales the editable selection by `factor` about one of its anchor points
+## (see LayerScaling.ANCHORS), with strokes, radii, effects and text sizes,
+## as one undo step.
+func scale_selected(factor: float, anchor := LayerScaling.DEFAULT_ANCHOR, action := "Scale") -> void:
+	var roots := get_editable_ids()
+	if roots.is_empty() or factor <= 0.0 or is_equal_approx(factor, 1.0):
+		return
+	var before := snapshot_subtrees(roots)
+	var point := LayerScaling.anchor_point(get_selection_bounds(), anchor)
+	apply_live(LayerScaling.scale_snapshot(before, factor, point))
+	commit_props(action, before, snapshot(before.keys()), true)
+
+
 func rotate_selected(degrees: float, action := "Rotate") -> void:
 	var roots := get_editable_ids()
 	if not can_rotate(roots):

@@ -12,6 +12,8 @@ signal export_requested(targets: Array)
 signal present_requested(frame_id: String)
 
 const RAIL_WIDTH := 48.0
+## The tools under the tool bar's move button.
+const MOVE_TOOLS := [AppState.Tool.MOVE, AppState.Tool.HAND, AppState.Tool.SCALE]
 
 var state: AppState
 var canvas: CanvasView
@@ -63,6 +65,8 @@ var _frame_button: ToolbarButton
 var _frame_menu: PopupMenu
 var _view_menu: PopupMenu
 var _context_menu: PopupMenu
+## The bulk rename dialog (made the first time it is needed).
+var rename_dialog: BulkRenameDialog
 
 
 func _init() -> void:
@@ -259,6 +263,10 @@ func run_command(command: String) -> void:
 			state.set_tool(AppState.Tool.MOVE)
 		"tool_hand":
 			state.set_tool(AppState.Tool.HAND)
+		"tool_scale":
+			state.set_tool(AppState.Tool.SCALE)
+		"rename":
+			rename_selection()
 		"tool_rect":
 			state.set_tool(AppState.Tool.RECT)
 		"tool_ellipse":
@@ -495,7 +503,7 @@ func _main_menu() -> PopupMenu:
 	var menu := PopupMenu.new()
 	for entry in [
 		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "export", "-", "close_tab", "quit"]],
-		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find", "-", "variables"]],
+		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find", "rename", "-", "variables"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui", "-", "show_design", "show_prototype", "present"]],
 		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_underline", "text_strikethrough", "-", "text_bullet_list", "text_number_list", "-", "text_bigger", "text_smaller"]],
 		["Object", ["frame_selection", "group", "ungroup", "wrap_in_section", "-", "use_as_mask", "release_mask", "-", "boolean_union", "boolean_subtract", "boolean_intersect", "boolean_exclude", "flatten", "-", "create_component", "create_multiple_components", "combine_as_variants", "add_variant", "go_to_main", "reset_overrides", "detach_instance", "-", "add_auto_layout", "remove_auto_layout", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
@@ -652,12 +660,12 @@ func _build_toolbar() -> PanelContainer:
 
 	_move_button = ToolbarButton.new("move", "Move (V)")
 	_move_button.pressed.connect(func():
-		state.set_tool(state.tool if state.tool in [AppState.Tool.MOVE, AppState.Tool.HAND] else AppState.Tool.MOVE))
+		state.set_tool(state.tool if state.tool in MOVE_TOOLS else AppState.Tool.MOVE))
 	row.add_child(_move_button)
 	var move_more := ToolbarButton.new("chevron_down", "Move tools", Vector2(16, 32))
 	move_more.icon_size = 12
 	row.add_child(move_more)
-	var move_menu := Commands.make_menu(["tool_move", "tool_hand"], _send)
+	var move_menu := Commands.make_menu(["tool_move", "tool_hand", "tool_scale"], _send)
 	move_more.add_child(move_menu)
 	move_more.pressed.connect(func(): _popup_above(move_menu, _move_button))
 
@@ -752,7 +760,7 @@ func _popup_above(menu: PopupMenu, anchor: Control) -> void:
 func _show_context_menu(screen_position: Vector2) -> void:
 	var items := ["paste", "-", "select_all", "-", "zoom_fit"]
 	if not state.selection.is_empty():
-		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "frame_selection", "group"]
+		items = ["copy", "cut", "paste", "duplicate", "delete", "rename", "-", "frame_selection", "group"]
 		if state.get_selected_nodes().any(func(n): return n.is_container()):
 			items.append("ungroup")
 		if state.can_use_as_mask():
@@ -814,6 +822,23 @@ func _show_left(mode: String) -> void:
 	_update_panels()
 
 
+## Ctrl+R: renames one selected layer in place in the layers panel, or
+## opens the bulk rename dialog for several.
+func rename_selection() -> void:
+	var ids := state.selection.filter(func(id): return state.document.get_node_by_id(id) != null)
+	if ids.is_empty():
+		return
+	if ids.size() == 1:
+		if _left_collapsed or _left_mode != "layers":
+			_show_left("layers")
+		layers.start_rename.call_deferred(ids[0])
+		return
+	if rename_dialog == null:
+		rename_dialog = BulkRenameDialog.new(state)
+		add_child(rename_dialog)
+	rename_dialog.open(ids)
+
+
 ## Selects the main component of the selected instance (opening its page)
 ## and brings it into view.
 func go_to_main_component() -> void:
@@ -852,9 +877,12 @@ func _update_panels() -> void:
 
 func _update_tool_buttons() -> void:
 	var t := state.tool
-	_move_button.icon_name = "hand" if t == AppState.Tool.HAND else "move"
-	_move_button.tooltip_text = "Hand tool (H)" if t == AppState.Tool.HAND else "Move (V)"
-	_move_button.active = t == AppState.Tool.MOVE or t == AppState.Tool.HAND
+	# The move button shows the move tool in use (Move, Hand or Scale).
+	var move_tool := t if t in MOVE_TOOLS else AppState.Tool.MOVE
+	var move_command := "tool_" + AppState.tool_icon(move_tool)
+	_move_button.icon_name = AppState.tool_icon(move_tool)
+	_move_button.tooltip_text = "%s (%s)" % [Commands.label(move_command), Commands.shortcut_text(move_command)]
+	_move_button.active = t in MOVE_TOOLS
 	var shape := state.last_shape_tool
 	var shape_command := "tool_" + AppState.tool_icon(shape)
 	_shape_button.icon_name = AppState.tool_icon(shape)

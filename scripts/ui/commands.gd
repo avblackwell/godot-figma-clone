@@ -29,6 +29,7 @@ static func table() -> Dictionary:
 			"duplicate": ["Duplicate", c | KEY_D],
 			"delete": ["Delete", KEY_DELETE],
 			"select_all": ["Select all", c | KEY_A],
+			"rename": ["Rename selection", c | KEY_R],
 			"deselect": ["Select none", KEY_ESCAPE],
 			"find": ["Find layers…", c | KEY_F],
 			"quick_actions": ["Quick actions…", c | KEY_K],
@@ -84,6 +85,7 @@ static func table() -> Dictionary:
 			"align_bottom": ["Align bottom", a | KEY_S],
 			"tool_move": ["Move", KEY_V],
 			"tool_hand": ["Hand tool", KEY_H],
+			"tool_scale": ["Scale", KEY_K],
 			"tool_rect": ["Rectangle", KEY_R],
 			"tool_ellipse": ["Ellipse", KEY_O],
 			"tool_line": ["Line", KEY_L],
@@ -210,6 +212,8 @@ static func for_event(k: InputEventKey) -> String:
 				return "select_all"
 			KEY_F:
 				return "find"
+			KEY_R:
+				return "" if shift or alt else "rename"
 			KEY_K:
 				if alt:
 					return "create_component"
@@ -291,6 +295,8 @@ static func for_event(k: InputEventKey) -> String:
 			return "tool_pencil" if shift else "tool_pen"
 		KEY_T:
 			return "tool_text"
+		KEY_K:
+			return "" if shift else "tool_scale"
 		KEY_A:
 			return "add_auto_layout" if shift else "tool_frame"
 		KEY_F:
