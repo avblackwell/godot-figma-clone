@@ -381,6 +381,28 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 				ci.draw_line(p.call(2, 2 + 12 * t), p.call(2, 2 + 12 * t + 1.6), color, w, true)
 				ci.draw_line(p.call(14, 2 + 12 * t), p.call(14, 2 + 12 * t + 1.6), color, w, true)
 			ci.draw_rect(Rect2(p.call(8, 8), Vector2(4, 4) * s), color)
+		"section":
+			# A box with a title tab along the top-left of its inside.
+			_stroke_rect(ci, Rect2(p.call(2.5, 2.5), Vector2(11, 11) * s), color, w)
+			ci.draw_rect(Rect2(p.call(4.5, 4.5), Vector2(5, 2) * s), color)
+		"slice":
+			# A blade cutting across a dashed box.
+			for i in 4:
+				var t := i / 4.0
+				ci.draw_line(p.call(2.5 + 11 * t, 2.5), p.call(2.5 + 11 * t + 1.5, 2.5), color, w * 0.8, true)
+				ci.draw_line(p.call(2.5 + 11 * t, 13.5), p.call(2.5 + 11 * t + 1.5, 13.5), color, w * 0.8, true)
+				ci.draw_line(p.call(2.5, 2.5 + 11 * t), p.call(2.5, 2.5 + 11 * t + 1.5), color, w * 0.8, true)
+				ci.draw_line(p.call(13.5, 2.5 + 11 * t), p.call(13.5, 2.5 + 11 * t + 1.5), color, w * 0.8, true)
+			ci.draw_colored_polygon(PackedVector2Array([p.call(5, 11), p.call(10.5, 5.5), p.call(12, 4), p.call(11.2, 6.6), p.call(6, 11.8)]), color)
+		"mask":
+			# A square window with a disc half shown through it.
+			_stroke_rect(ci, Rect2(p.call(2.5, 2.5), Vector2(11, 11) * s), color, w)
+			var disc := PackedVector2Array([p.call(8, 8)])
+			for i in 13:
+				var a := PI * 0.5 + PI * i / 12.0
+				disc.append(p.call(8, 8) + Vector2(cos(a), sin(a)) * 3.6 * s)
+			ci.draw_colored_polygon(disc, color)
+			ci.draw_arc(p.call(8, 8), 3.6 * s, -PI * 0.5, PI * 0.5, 12, color, w * 0.8, true)
 		"component":
 			# A diamond outline holding a smaller solid diamond.
 			var outer := PackedVector2Array([p.call(8, 1.8), p.call(14.2, 8), p.call(8, 14.2), p.call(1.8, 8), p.call(8, 1.8)])

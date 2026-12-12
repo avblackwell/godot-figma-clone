@@ -45,6 +45,11 @@ var _caps_row: HBoxContainer
 var _start_cap: OptionButton
 var _end_cap: OptionButton
 var _clip_check: CheckBox
+var _turn_row: HBoxContainer
+var _appearance_box: VBoxContainer
+## Mask settings, shown when every selected layer is a mask.
+var _mask_row: HBoxContainer
+var _mask_type: OptionButton
 var _auto_layout: AutoLayoutControls
 var _constraints: ConstraintsControls
 var _fill_section: PaintSection
@@ -200,6 +205,7 @@ func _build_selection_section() -> void:
 	position_box.add_child(_pair(_number("x", "X"), _number("y", "Y")))
 	position_box.add_child(_constraints.row)
 	var turn_row := HBoxContainer.new()
+	_turn_row = turn_row
 	turn_row.add_theme_constant_override("separation", 8)
 	var rotation := _number("rotation", "", "rotation", -1.0e7, "°")
 	rotation.tooltip_text = "Rotation"
@@ -247,6 +253,7 @@ func _build_selection_section() -> void:
 	appearance_buttons.add_child(_blend_button)
 	appearance_buttons.add_child(_visibility_button)
 	var appearance_box := _section(_selection_section, "Appearance", appearance_buttons)
+	_appearance_box = appearance_box
 	var opacity := _number("opacity", "", "opacity", 0.0, "%")
 	opacity.max_value = 100.0
 	_radius_field = _number("corner_radius", "", "radius", 0.0)
@@ -266,6 +273,7 @@ func _build_selection_section() -> void:
 	_shape_row = _pair(count, _ratio_field)
 	_shape_row.add_child(_ratio_spacer)
 	appearance_box.add_child(_shape_row)
+	_build_mask_row(appearance_box)
 	_clip_check = CheckBox.new()
 	_clip_check.text = "Clip content"
 	_clip_check.focus_mode = FOCUS_NONE
@@ -341,6 +349,31 @@ func _on_char_edited(fn: Callable, kind: String, merge: bool) -> void:
 	var before := _char_before
 	_char_before = {}
 	state.commit_props("Change fill", before, state.snapshot(before.keys()), true, merge)
+
+
+## A row with the mask type menu and a button that releases the mask.
+func _build_mask_row(box: VBoxContainer) -> void:
+	_mask_row = HBoxContainer.new()
+	_mask_row.add_theme_constant_override("separation", 6)
+	var icon := ToolbarButton.new("mask", "Mask", Vector2(24, 26))
+	icon.disabled = true
+	_mask_row.add_child(icon)
+	_mask_type = OptionButton.new()
+	_mask_type.focus_mode = FOCUS_NONE
+	_mask_type.size_flags_horizontal = SIZE_EXPAND_FILL
+	_mask_type.tooltip_text = "Mask type"
+	for entry in [[DesignNode.MASK_ALPHA, "Alpha mask"], [DesignNode.MASK_VECTOR, "Vector mask"], [DesignNode.MASK_LUMINANCE, "Luminance mask"]]:
+		_mask_type.add_item(entry[1])
+		_mask_type.set_item_metadata(_mask_type.item_count - 1, entry[0])
+	_mask_type.item_selected.connect(func(i):
+		if _updating:
+			return
+		state.set_props(state.selection.duplicate(), {"mask_type": _mask_type.get_item_metadata(i)}, "Change mask type"))
+	_mask_row.add_child(_mask_type)
+	var release := ToolbarButton.new("close", Commands.label("release_mask"), Vector2(26, 26))
+	release.pressed.connect(func(): state.release_mask())
+	_mask_row.add_child(release)
+	box.add_child(_mask_row)
 
 
 func _cap_menu(key: String, tooltip: String) -> OptionButton:
@@ -685,6 +718,22 @@ func _refresh() -> void:
 	_set_field("opacity", nodes, func(n): return n.opacity * 100.0)
 	_set_field("corner_radius", nodes, func(n): return n.corner_radius)
 	_radius_field.visible = nodes.all(func(n): return n.type in [DesignNode.TYPE_RECT, DesignNode.TYPE_POLYGON, DesignNode.TYPE_STAR] or n.is_frame())
+	# Sections and slices are plain regions: no turning, no appearance, and
+	# slices paint nothing at all.
+	var regions := nodes.any(func(n): return n.is_section() or n.is_slice())
+	var slices_only := nodes.all(func(n): return n.is_slice())
+	_turn_row.visible = not regions
+	_set_section_visible(_appearance_box, not regions)
+	effects_section.visible = not regions
+	var masks_only := nodes.all(func(n): return n.is_mask)
+	_mask_row.visible = masks_only
+	if masks_only:
+		var kinds := _distinct(nodes.map(func(n): return n.mask_type))
+		if kinds.size() == 1:
+			_mask_type.select(DesignNode.MASK_TYPES.find(kinds[0]))
+		else:
+			_mask_type.select(-1)
+			_mask_type.text = "Mixed"
 	var shapes_only := nodes.all(func(n): return n.type in [DesignNode.TYPE_POLYGON, DesignNode.TYPE_STAR])
 	var stars_only := nodes.all(func(n): return n.type == DesignNode.TYPE_STAR)
 	_shape_row.visible = shapes_only
@@ -701,15 +750,16 @@ func _refresh() -> void:
 
 	_refresh_typography(nodes)
 	_auto_layout.refresh(nodes)
+	_auto_layout.header_button.visible = not nodes.any(func(n): return n.is_section() or n.is_slice())
 	_constraints.refresh(nodes)
 
 	var lines_only := nodes.all(func(n): return n.type == DesignNode.TYPE_LINE)
 	# Groups have no paint of their own.
 	var groups_only := nodes.all(func(n): return n.is_group())
-	_set_section_visible(_fill_section, not lines_only and not groups_only)
+	_set_section_visible(_fill_section, not lines_only and not groups_only and not slices_only)
 	# Text has no stroke yet.
 	var text_only := nodes.all(func(n): return n.type == DesignNode.TYPE_TEXT)
-	_set_section_visible(_stroke_section, not groups_only and not text_only)
+	_set_section_visible(_stroke_section, not groups_only and not text_only and not regions)
 	# Text whose characters have their own colours, or text being edited,
 	# shows and changes the colours of its characters.
 	var char_colors := []
