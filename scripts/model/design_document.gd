@@ -609,6 +609,17 @@ func set_background(color: Color) -> void:
 	changed.emit()
 
 
+## Sets the active page's canvas guides (see RulerGuide).
+func set_page_guides(list: Array) -> void:
+	current_page.guides = RulerGuide.normalize_list(list)
+	changed.emit()
+
+
+func set_guides_locked(locked: bool) -> void:
+	current_page.guides_locked = locked
+	changed.emit()
+
+
 ## Sets the active page's Present mode settings (see DesignPage).
 func set_prototype_settings(data: Dictionary) -> void:
 	current_page.apply_prototype_dict(data)

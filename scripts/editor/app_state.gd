@@ -78,6 +78,10 @@ var editing_path_id := ""
 var point_selection: Array = []
 ## Page id -> the selection that page had when it was last left.
 var _page_selection := {}
+## The ruler guide picked on the canvas: {"owner": "" (the page) or a frame
+## id, "index": int}, or {} when none is. A picked guide and a layer
+## selection never go together.
+var selected_guide := {}
 
 
 func _init() -> void:
@@ -470,6 +474,8 @@ func set_selection(ids: Array) -> void:
 	if clean == selection:
 		return
 	selection = clean
+	if not clean.is_empty():
+		selected_guide = {}
 	set_paint_focus({})
 	if editing_path_id != "" and selection != [editing_path_id]:
 		exit_path_edit()
@@ -477,6 +483,7 @@ func set_selection(ids: Array) -> void:
 
 
 func clear_selection() -> void:
+	_drop_guide_pick()
 	set_selection([])
 
 
@@ -645,6 +652,7 @@ func _on_node_removed(id: String) -> void:
 func _on_document_reset() -> void:
 	exit_path_edit()
 	selection = []
+	selected_guide = {}
 	selection_changed.emit()
 
 
@@ -1264,6 +1272,166 @@ func set_background(color: Color, before: Color, already_applied := false) -> vo
 	undo_redo.commit_action(not already_applied)
 
 
+# --- Ruler guides -----------------------------------------------------------
+
+## The guides of `owner`: the page's canvas guides for "", else a frame's.
+func guide_list(owner: String) -> Array:
+	if owner == "":
+		return document.current_page.guides
+	var node := document.get_node_by_id(owner)
+	return node.guides if node else []
+
+
+## Frames that can hold guides: top-level, unturned frames.
+func can_hold_guides(node: DesignNode) -> bool:
+	return node != null and node.is_frame() and document.is_top_level(node) and not node.is_transformed()
+
+
+## True when the guides of `owner` cannot be moved or removed on the canvas:
+## the page's guides are locked, or the frame holding them is.
+func guides_locked_for(owner: String) -> bool:
+	if document.current_page.guides_locked:
+		return true
+	var node := document.get_node_by_id(owner) if owner != "" else null
+	return node != null and node.locked
+
+
+## Picks a guide (and drops the layer selection), or clears the pick with {}.
+func select_guide(guide: Dictionary) -> void:
+	if guide == selected_guide:
+		return
+	selected_guide = guide.duplicate()
+	if not guide.is_empty() and not selection.is_empty():
+		selection = []
+		set_paint_focus({})
+		if editing_path_id != "":
+			exit_path_edit()
+		selection_changed.emit()
+	else:
+		selection_changed.emit()
+
+
+## The picked guide's data, or {} when none is picked (or it is gone).
+func get_selected_guide() -> Dictionary:
+	if selected_guide.is_empty():
+		return {}
+	var list := guide_list(str(selected_guide["owner"]))
+	var i := int(selected_guide["index"])
+	return list[i] if i >= 0 and i < list.size() else {}
+
+
+## Replaces the guides of each owner in `changes` ("" for the page, else a
+## frame id -> its new guide list) as one undo step.
+func set_guides(changes: Dictionary, action := "Change guides") -> void:
+	var page_before := document.current_page.guides.duplicate(true)
+	var page_after: Array = RulerGuide.normalize_list(changes[""]) if changes.has("") else page_before
+	var ids := changes.keys().filter(func(k): return k != "" and document.has_node_id(k))
+	var before := snapshot(ids)
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		d["guides"] = RulerGuide.normalize_list(changes[id])
+		after[id] = d
+	var nodes_change := before != after
+	if page_after == page_before and not nodes_change:
+		return
+	undo_redo.create_action(action)
+	if page_after != page_before:
+		undo_redo.add_do_method(on_page(document.set_page_guides.bind(page_after)))
+		undo_redo.add_undo_method(on_page(document.set_page_guides.bind(page_before)))
+	if nodes_change:
+		undo_redo.add_do_method(on_page(_apply_snapshot.bind(after)))
+		undo_redo.add_undo_method(on_page(_apply_snapshot.bind(before)))
+	undo_redo.add_do_method(_drop_guide_pick)
+	undo_redo.add_undo_method(_drop_guide_pick)
+	undo_redo.commit_action()
+
+
+func _drop_guide_pick() -> void:
+	if not selected_guide.is_empty():
+		selected_guide = {}
+		selection_changed.emit()
+
+
+## Adds a guide to `owner` ("" for the page) at `offset` (page coordinates
+## for the page, from the frame's top-left corner for a frame). Returns its
+## pick ({"owner", "index"}).
+func add_guide(owner: String, axis: int, offset: float, action := "Add guide") -> Dictionary:
+	var list := guide_list(owner).duplicate(true)
+	list.append(RulerGuide.make(axis, offset))
+	set_guides({owner: list}, action)
+	var pick := {"owner": owner, "index": guide_list(owner).size() - 1}
+	select_guide(pick)
+	return pick
+
+
+## Moves guide `index` of `from_owner` to `offset` in `to_owner` (which may
+## be the same). Returns its new pick.
+func move_guide(from_owner: String, index: int, to_owner: String, offset: float) -> Dictionary:
+	var src := guide_list(from_owner).duplicate(true)
+	if index < 0 or index >= src.size():
+		return {}
+	var g: Dictionary = src[index]
+	var moved := RulerGuide.make(int(g["axis"]), offset)
+	if to_owner == from_owner:
+		if src[index] == moved:
+			return {"owner": from_owner, "index": index}
+		src[index] = moved
+		set_guides({from_owner: src}, "Move guide")
+		var pick := {"owner": from_owner, "index": index}
+		select_guide(pick)
+		return pick
+	src.remove_at(index)
+	var dst := guide_list(to_owner).duplicate(true)
+	dst.append(moved)
+	set_guides({from_owner: src, to_owner: dst}, "Move guide")
+	var pick := {"owner": to_owner, "index": guide_list(to_owner).size() - 1}
+	select_guide(pick)
+	return pick
+
+
+func remove_guide(owner: String, index: int) -> void:
+	var list := guide_list(owner).duplicate(true)
+	if index < 0 or index >= list.size():
+		return
+	list.remove_at(index)
+	set_guides({owner: list}, "Remove guide")
+
+
+## Removes the picked guide. Returns false when no guide is picked.
+func remove_selected_guide() -> bool:
+	if get_selected_guide().is_empty():
+		return false
+	var pick := selected_guide
+	remove_guide(str(pick["owner"]), int(pick["index"]))
+	selected_guide = {}
+	selection_changed.emit()
+	return true
+
+
+## Removes every guide on the page, its frames' included, as one undo step.
+func remove_all_guides() -> void:
+	var changes := {}
+	if not document.current_page.guides.is_empty():
+		changes[""] = []
+	for node in document.nodes:
+		if not node.guides.is_empty():
+			changes[node.id] = []
+	if not changes.is_empty():
+		set_guides(changes, "Remove all guides")
+
+
+func set_guides_locked(locked: bool) -> void:
+	var before := document.current_page.guides_locked
+	if before == locked:
+		return
+	undo_redo.create_action("Lock guides" if locked else "Unlock guides")
+	undo_redo.add_do_method(on_page(document.set_guides_locked.bind(locked)))
+	undo_redo.add_undo_method(on_page(document.set_guides_locked.bind(before)))
+	undo_redo.add_do_method(_drop_guide_pick)
+	undo_redo.commit_action()
+
+
 # --- Pages ------------------------------------------------------------------
 
 ## Wraps an undo/redo callable so it runs on the page that is active now,
@@ -1283,6 +1451,7 @@ func switch_page(id: String) -> void:
 	if document.get_page(id) == null or document.current_page.id == id:
 		return
 	_page_selection[document.current_page.id] = selection.duplicate()
+	selected_guide = {}
 	document.set_current_page(id)
 	set_selection(_page_selection.get(id, []))
 

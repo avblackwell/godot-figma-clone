@@ -344,6 +344,11 @@ var mask_type := MASK_ALPHA
 var export_settings: Array = []
 ## Shadows and blurs, top row first (see DesignEffect).
 var effects: Array = []
+## Frames only: layout grids, top row first (see LayoutGrid).
+var layout_grids: Array = []
+## Top-level frames only: ruler guides, as offsets from the frame's top-left
+## corner (see RulerGuide).
+var guides: Array = []
 ## Prototype interactions, in panel order (see Prototype).
 var interactions: Array = []
 ## Frames only: which way the frame scrolls in Present mode when its content
@@ -1279,6 +1284,8 @@ func to_dict() -> Dictionary:
 		"clip_content": clip_content,
 		"exports": export_settings.duplicate(true),
 		"effects": DesignEffect.copy_list(effects),
+		"layout_grids": LayoutGrid.copy_list(layout_grids),
+		"guides": guides.duplicate(true),
 		"layout_mode": layout_mode,
 		"layout_wrap": layout_wrap,
 		"layout_gap": layout_gap,
@@ -1450,6 +1457,10 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		effects = DesignEffect.normalize_list(data["effects"])
 	if data.has("interactions"):
 		interactions = Prototype.normalize_list(data["interactions"])
+	if data.has("layout_grids"):
+		layout_grids = LayoutGrid.normalize_list(data["layout_grids"])
+	if data.has("guides"):
+		guides = RulerGuide.normalize_list(data["guides"])
 	if data.has("overflow"):
 		overflow = _pick(data["overflow"], Prototype.OVERFLOWS, overflow)
 	if data.has("scroll_fixed"):
@@ -1489,6 +1500,8 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		layout_mode = LAYOUT_NONE
 		overflow = Prototype.OVERFLOW_NONE
 		flow_name = ""
+		layout_grids = []
+		guides = []
 	if data.has("component_role"):
 		component_role = _pick(data["component_role"], ROLES, "")
 	if data.has("component_id"):
