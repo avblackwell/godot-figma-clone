@@ -52,17 +52,28 @@ func _run() -> void:
 	child.parent_id = frame.id
 	nodes.append(child)
 	nodes.append(_shape(DesignNode.TYPE_RECT, 300, 30, 150, 110, Color(0.36, 0.42, 1.0, 0.25), [_fx(DesignEffect.DROP_SHADOW, {"y": 10, "blur": 10, "color": "#000000aa"})], 8))
+	var label := DesignNode.create(DesignNode.TYPE_TEXT)
+	label.text = "Shadows"
+	label.font_size = 40
+	label.font_weight = 700
+	label.position = Vector2(-330, 220)
+	label.fill = Color("#1e1e1e")
+	label.effects = [_fx(DesignEffect.DROP_SHADOW, {"x": 3, "y": 3, "blur": 0, "color": "#ff6b6bff"})]
+	nodes.append(label)
 	for i in nodes.size():
 		nodes[i].name = "Layer %d" % (i + 1)
-	nodes[nodes.size() - 1].name = "Card"
+	var card: DesignNode = nodes[11]
+	card.name = "Card"
 	nodes[0].rotation = 15.0
 	state.add_new_nodes(nodes, "Sample")
 	state.set_selection([])
 	var canvas: CanvasView = main.active().canvas
-	if args.size() > 1 and args[1] != "ui":
+	if args.size() > 1 and args[1].is_valid_float():
 		canvas.set_zoom_centered(float(args[1]))
+	else:
+		canvas.zoom_to_fit()
 	if args.has("ui"):
-		state.set_selection([nodes[nodes.size() - 1].id])
+		state.set_selection([card.id])
 		for i in 3:
 			await process_frame
 		var section: EffectsSection = main.active().properties.effects_section
