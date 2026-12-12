@@ -35,6 +35,9 @@ func _init() -> void:
 	_tree.add_theme_color_override("font_color", UiTheme.TEXT)
 	_tree.add_theme_color_override("font_selected_color", UiTheme.TEXT)
 	_tree.add_theme_constant_override("v_separation", 8)
+	_tree.add_theme_constant_override("draw_guides", 0)
+	_tree.add_theme_color_override("guide_color", Color(0, 0, 0, 0))
+	_tree.add_theme_stylebox_override("hovered", UiTheme.box(UiTheme.HOVER, 5))
 	_tree.item_activated.connect(_run_selected)
 	box.add_child(_tree)
 	about_to_popup.connect(func():

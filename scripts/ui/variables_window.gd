@@ -39,9 +39,10 @@ func _init(p_state: AppState) -> void:
 	size = Vector2i(840, 460)
 	min_size = Vector2i(520, 280)
 	close_requested.connect(hide)
+	UiTheme.round_window(self)
 
 	var bg := PanelContainer.new()
-	bg.add_theme_stylebox_override("panel", UiTheme.box(UiTheme.PANEL, 0, 0, 0))
+	bg.add_theme_stylebox_override("panel", UiTheme.window_body())
 	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add_child(bg)
 	var split := HBoxContainer.new()
@@ -51,7 +52,9 @@ func _init(p_state: AppState) -> void:
 	# Collections.
 	var side := PanelContainer.new()
 	side.custom_minimum_size = Vector2(180, 0)
-	side.add_theme_stylebox_override("panel", UiTheme.box(UiTheme.FIELD, 0, 10, 10))
+	var side_style := UiTheme.box(UiTheme.FIELD, 0, 10, 10)
+	side_style.corner_radius_bottom_left = UiTheme.POPOVER_RADIUS
+	side.add_theme_stylebox_override("panel", side_style)
 	split.add_child(side)
 	var side_box := VBoxContainer.new()
 	side_box.add_theme_constant_override("separation", 4)

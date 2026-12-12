@@ -644,7 +644,8 @@ func _build_file_header() -> Control:
 	title_button.flat = true
 	title_button.focus_mode = FOCUS_NONE
 	title_button.size_flags_horizontal = SIZE_EXPAND_FILL
-	title_button.custom_minimum_size = Vector2(0, 36)
+	# Same height as the right panel's header, so their bottom lines meet.
+	title_button.custom_minimum_size = Vector2(0, 32)
 	title_button.tooltip_text = "File actions"
 	var titles := VBoxContainer.new()
 	titles.add_theme_constant_override("separation", 0)
@@ -704,6 +705,13 @@ func _build_right_header() -> Control:
 	_zoom_button.focus_mode = FOCUS_NONE
 	_zoom_button.custom_minimum_size = Vector2(60, 32)
 	_zoom_button.tooltip_text = "Zoom and view options"
+	_zoom_button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	for state_name in ["normal", "hover", "pressed", "hover_pressed"]:
+		var sb: StyleBoxFlat = UiTheme.box(Color(0, 0, 0, 0) if state_name == "normal" else UiTheme.HOVER, 6, 8, 4)
+		sb.content_margin_right = 22
+		_zoom_button.add_theme_stylebox_override(state_name, sb)
+	_zoom_button.draw.connect(func():
+		Icons.draw(_zoom_button, "chevron_down", Rect2(_zoom_button.size.x - 20, (_zoom_button.size.y - 12) * 0.5, 12, 12), UiTheme.TEXT_SECONDARY))
 	row.add_child(_zoom_button)
 	_view_menu = PopupMenu.new()
 	_view_menu.hide_on_checkable_item_selection = false
@@ -730,9 +738,9 @@ func _tab_button(text: String, tab: String) -> Button:
 
 
 func _style_tab(b: Button, active: bool) -> void:
-	var on := UiTheme.box(UiTheme.FIELD, 6, 8, 6)
+	var on := UiTheme.box(UiTheme.HOVER, 6, 8, 6)
 	var off := UiTheme.box(Color(0, 0, 0, 0), 6, 8, 6)
-	var hover := UiTheme.box(UiTheme.HOVER, 6, 8, 6)
+	var hover := off
 	b.add_theme_stylebox_override("normal", on if active else off)
 	b.add_theme_stylebox_override("hover", on if active else hover)
 	b.add_theme_stylebox_override("pressed", on)
@@ -820,6 +828,7 @@ func _build_toolbar() -> PanelContainer:
 	panel.add_child(row)
 
 	_move_button = ToolbarButton.new("move", "Move (V)")
+	_move_button.accent = true
 	_move_button.pressed.connect(func():
 		state.set_tool(state.tool if state.tool in MOVE_TOOLS else AppState.Tool.MOVE))
 	row.add_child(_move_button)
@@ -831,6 +840,7 @@ func _build_toolbar() -> PanelContainer:
 	move_more.pressed.connect(func(): _popup_above(move_menu, _move_button))
 
 	_frame_button = ToolbarButton.new("frame", "Frame (F)")
+	_frame_button.accent = true
 	_frame_button.pressed.connect(func(): state.set_tool(state.last_region_tool))
 	row.add_child(_frame_button)
 	var frame_more := ToolbarButton.new("chevron_down", "Region tools", Vector2(16, 32))
@@ -844,6 +854,7 @@ func _build_toolbar() -> PanelContainer:
 	frame_more.pressed.connect(func(): _popup_above(frame_menu, _frame_button))
 
 	_shape_button = ToolbarButton.new("rect", "Rectangle (R)")
+	_shape_button.accent = true
 	_shape_button.pressed.connect(func(): state.set_tool(state.last_shape_tool))
 	row.add_child(_shape_button)
 	var shape_more := ToolbarButton.new("chevron_down", "Shape tools", Vector2(16, 32))
@@ -861,6 +872,7 @@ func _build_toolbar() -> PanelContainer:
 	shape_more.pressed.connect(func(): _popup_above(shape_menu, _shape_button))
 
 	_pen_button = ToolbarButton.new("pen", "Pen (P)")
+	_pen_button.accent = true
 	_pen_button.pressed.connect(func(): state.set_tool(_last_pen_tool))
 	row.add_child(_pen_button)
 	var pen_more := ToolbarButton.new("chevron_down", "Drawing tools", Vector2(16, 32))
@@ -870,6 +882,7 @@ func _build_toolbar() -> PanelContainer:
 	pen_more.add_child(pen_menu)
 	pen_more.pressed.connect(func(): _popup_above(pen_menu, _pen_button))
 	_text_button = ToolbarButton.new("text", "Text (T)")
+	_text_button.accent = true
 	_text_button.pressed.connect(func(): state.set_tool(AppState.Tool.TEXT))
 	row.add_child(_text_button)
 

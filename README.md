@@ -9,6 +9,21 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 1. Install [Godot 4.8](https://godotengine.org/download) (the standard build; no .NET needed).
 2. Open `project.godot` in Godot and press **F5**, or run `godot --path .` from this folder.
 
+## Downloading a build
+
+Every push to `main` packages the editor for Linux, Windows and macOS (the **Build** workflow; run it by hand from Actions ▸ Build ▸ Run workflow). Open the latest run on the [Actions page](https://github.com/avblackwell/godot-figma-clone/actions/workflows/build.yml) and download from **Artifacts** at the bottom of its summary; builds are kept for 30 days.
+
+- **Linux** (`GodotDesignEditor-linux-x86_64-<sha>.tar.gz`): unpack it and run `./GodotDesignEditor.x86_64`.
+- **Windows** (`GodotDesignEditor-windows-x86_64-<sha>.zip`): unzip and run `GodotDesignEditor.exe`. The build is not signed, so SmartScreen says "Windows protected your PC": click **More info**, then **Run anyway**. If Windows blocks the zip itself, right-click it, choose Properties and tick **Unblock** before unzipping.
+- **macOS** (`GodotDesignEditor-macos-universal-<sha>.zip`, Apple silicon and Intel): unzip and move **Godot Design Editor.app** to Applications. The app is only ad-hoc signed, not notarized, so the first open is refused. On macOS 15 or later, try to open it once, then go to System Settings ▸ Privacy & Security, scroll to the message about Godot Design Editor and click **Open Anyway** (on older versions, right-click the app and choose Open). Or, in Terminal: `xattr -dr com.apple.quarantine "/Applications/Godot Design Editor.app"`.
+
+The builds are made with the same Godot 4.8 export templates as the editor's own **Project ▸ Export**, from the presets in `export_presets.cfg`; `tests/`, `tools/` and `docs/` are left out of them.
+
+### Signing (not set up yet)
+
+- **macOS:** needs an Apple Developer account (99 USD a year), a *Developer ID Application* certificate exported as a .p12 with its password, and an App Store Connect API key (issuer ID, key ID and the .p8 file) for notarization. With those stored as repository secrets, the macOS preset's `codesign/*` and `notarization/*` options can be filled in at build time; Godot signs and notarizes from Linux with its built-in rcodesign.
+- **Windows:** needs a code signing certificate (an OV or EV certificate from a certificate authority, or a cloud service such as Azure Trusted Signing). Signing then runs as an extra step after the export, with the certificate stored as a repository secret. Until a certificate builds up reputation, SmartScreen can still warn.
+
 ## What works today
 
 - **Desktop window header:** the tab strip is the window's title bar, as in desktop design apps. On macOS the window keeps its own close, minimize and zoom buttons, centred in the strip, and the content runs up under the transparent title bar; double-clicking empty strip space zooms or minimizes, following System Settings, and the menus are in the system menu bar (with a Window menu). On Windows and Linux the window has no system frame: the strip draws minimize, maximize/restore and close at its right end, dragging its empty space moves the window (through the system, so edge snapping and moving between screens work as usual), double-clicking it maximizes or restores, and the window resizes from any edge or corner. Some empty strip space is always kept for dragging, however many tabs are open. Full screen (F11, or Ctrl + Cmd + F on macOS) hides the window buttons. The chevron at the right of the strip opens the tab menu, which searches the open tabs (including any that don't fit in the strip, counted beside it) and recently closed files; Ctrl + Shift + T reopens the last closed file, and right-clicking a tab offers Close tab, Close other tabs and Close all tabs. Run inside the Godot editor, the app keeps the ordinary title bar.
@@ -176,7 +191,13 @@ tests/rough_edges_tests.gd Group angles, turned-layer snapping, exact masks, Exc
 tools/screenshot.gd Renders the screenshot above
 tools/effects_preview.gd Renders a sample of every effect
 tools/dev_mode_preview.gd Renders Dev Mode screenshots
+tools/chrome_tour.gd Renders every part of the editor chrome (panels, popovers,
+                    menus, dialogs, Dev Mode, Present mode, Home) for visual review
+export_presets.cfg  Linux, Windows and macOS export presets
+.github/workflows/  tests.yml runs the tests; build.yml packages the builds
 ```
+
+The look of the chrome lives in `scripts/ui/ui_theme.gd`: colour and size tokens (`FIELD_HEIGHT`, `RADIUS`, `POPOVER_RADIUS`, `SELECTED` and the rest), the Godot theme that styles fields, dropdowns, check boxes, switches, menus, lists and dialogs, and the `PrimaryButton`, `SecondaryButton` and `ChipButton` variations. Icon buttons are `ToolbarButton`s: tools in the floating tool bar show a solid accent when active (`accent`), every other toggle a soft grey.
 
 The model knows nothing about the UI. Every edit goes through `AppState` as one of four operations (insert layers, remove layers, set properties, reorder), each recorded in Godot's `UndoRedo`. The document's `nodes` and `background` always refer to the open page; layer edits are recorded through `AppState.on_page()` so undo and redo switch back to the page they belong to. Frames and groups fit the same scheme: a layer's container is just its `parent_id` property, layers keep absolute coordinates, and structural edits such as grouping are recorded as a diff of those four operations (`AppState.commit_structure`). Frames clip by intersecting outlines with `Geometry2D`. The small set of operations is the natural unit to sync for multiplayer.
 

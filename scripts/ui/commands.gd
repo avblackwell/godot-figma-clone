@@ -184,7 +184,20 @@ static func shortcut_text(command: String) -> String:
 	if not ev.command_or_control_autoremap:
 		ev.ctrl_pressed = (key & KEY_MASK_CTRL) != 0
 		ev.meta_pressed = (key & KEY_MASK_META) != 0
-	return ev.as_text_keycode()
+	var text := ev.as_text_keycode()
+	# Show punctuation keys as the characters printed on them.
+	var parts := text.split("+")
+	var last := parts[parts.size() - 1]
+	if KEY_SYMBOLS.has(last):
+		parts[parts.size() - 1] = KEY_SYMBOLS[last]
+	return "+".join(parts)
+
+
+const KEY_SYMBOLS := {
+	"BracketLeft": "[", "BracketRight": "]", "Equal": "=", "Minus": "-",
+	"Apostrophe": "'", "Backslash": "\\", "Slash": "/", "Comma": ",",
+	"Period": ".", "Semicolon": ";", "QuoteLeft": "`",
+}
 
 
 static func is_mac() -> bool:
