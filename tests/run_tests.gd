@@ -23,6 +23,15 @@ func _run() -> void:
 	_test("layer ordering commands", _test_ordering)
 	_test("clipboard and duplicate", _test_clipboard)
 	_test("bounds mapping", _test_map_props)
+	_test("rotation geometry", _test_rotation_geometry)
+	_test("flipping", _test_flip)
+	_test("rotate and flip commands", _test_rotate_commands)
+	_test("rotating frames and groups", _test_rotate_containers)
+	_test("document pages", _test_document_pages)
+	_test("pages save and load", _test_page_files)
+	_test("page editing with undo", _test_page_undo)
+	_test("undo follows the page an edit was made on", _test_cross_page_undo)
+	_test("pages keep frames and groups", _test_page_hierarchy)
 	_test("hierarchy in the document", _test_hierarchy_model)
 	_test("files keep the hierarchy", _test_hierarchy_files)
 	_test("group, frame and ungroup", _test_group_ungroup)
@@ -243,6 +252,283 @@ func _test_map_props() -> void:
 	check_eq(Vector2(m["width"], m["height"]), Vector2(100, 25), "size scaled")
 
 
+func near(a: Variant, b: Variant, eps := 0.001) -> bool:
+	if a is Vector2:
+		return a.distance_to(b) <= eps
+	if a is Rect2:
+		return a.position.distance_to(b.position) <= eps and a.size.distance_to(b.size) <= eps
+	return absf(float(a) - float(b)) <= eps
+
+
+func check_near(a: Variant, b: Variant, what: String, eps := 0.001) -> void:
+	check(near(a, b, eps), "%s (got %s, expected %s)" % [what, a, b])
+
+
+func _test_rotation_geometry() -> void:
+	var r := _rect(0, 0, 100, 50)
+	r.rotation = 90.0
+	check(r.is_transformed(), "rotated rect is transformed")
+	check_near(r.get_bounds(), Rect2(25, -25, 50, 100), "90° bounds swap width and height")
+	# Counter-clockwise: the box's top-left corner swings down to bottom-left.
+	check_near(r.get_origin(), Vector2(25, 75), "origin of a quarter turn")
+	check(r.hit_test(Vector2(50, -20), 0), "point inside the turned box hits")
+	check(not r.hit_test(Vector2(5, 25), 0), "point outside the turned box misses")
+	r.rotation = 45.0
+	var half_diag := Vector2(100, 50).length() * 0.5
+	check(r.get_bounds().size.x > 100.0 and r.get_bounds().size.x < half_diag * 2.0 + 0.01, "45° bounds grow")
+	check_eq(r.get_outline().size(), 4, "rotated rect outline keeps 4 points")
+	check(not r.intersects_rect(Rect2(-2, -12, 4, 4)), "marquee in the empty bounds corner misses")
+	check(r.intersects_rect(Rect2(45, 20, 10, 10)), "marquee over the centre hits")
+	r.rotation = 0.0
+	r.rotate_about(Vector2(50, 25), 450.0)
+	check_near(r.rotation, 90.0, "rotation is normalised")
+	r.rotate_about(Vector2(50, 25), 90.0)
+	check_near(r.rotation, 180.0, "180 stays 180")
+	r.rotate_about(Vector2(50, 25), 180.0)
+	check_eq(r.rotation, 0.0, "full turn returns to 0")
+	check_near(r.position, Vector2.ZERO, "full turn about the centre keeps the box")
+	r.rotate_about(Vector2(0, 0), -90.0)
+	check_near(r.get_center(), Vector2(-25, 50), "turning about another point moves the centre")
+	check_near(DesignNode.normalize_degrees(-180.0), 180.0, "-180 normalises to 180")
+	check_near(DesignNode.normalize_degrees(-190.0), 170.0, "-190 normalises to 170")
+
+	var l := DesignNode.create(DesignNode.TYPE_LINE)
+	l.position = Vector2(0, 0)
+	l.size = Vector2(100, 0)
+	check_eq(l.get_rotation_degrees(), 0.0, "horizontal line has no angle")
+	l.rotate_about(l.get_center(), 90.0)
+	check_near(l.position, Vector2(50, 50), "line start turns")
+	check_near(l.get_end(), Vector2(50, -50), "line end turns")
+	check_near(l.get_rotation_degrees(), 90.0, "line angle reported")
+	check_eq(l.rotation, 0.0, "lines store no rotation")
+	l.set_rotation_degrees(45.0)
+	check_near(l.get_rotation_degrees(), 45.0, "set line angle")
+	check_near(l.get_center(), Vector2(50, 0), "line turns about its middle")
+
+	var e := _rect(0, 0, 10, 10)
+	e.rotation = 30.0
+	e.flip_x = true
+	var copy := DesignNode.from_dict(e.to_dict())
+	check_eq(copy.to_dict(), e.to_dict(), "rotation and flips survive a round trip")
+	var old := DesignNode.from_dict({"type": "rect", "x": 1})
+	check(not old.is_transformed(), "files without rotation load unrotated")
+	var line_dict := DesignNode.from_dict({"type": "line", "rotation": 30, "flip_x": true})
+	check(not line_dict.is_transformed(), "lines ignore stored rotation")
+
+
+func _test_flip() -> void:
+	var r := _rect(0, 0, 100, 50)
+	r.flip_about(Vector2(200, 0), true)
+	check(r.flip_x, "horizontal flip sets flip_x")
+	check_near(r.position, Vector2(300, 0), "flip mirrors across the pivot")
+	check_near(r.get_origin(), Vector2(400, 0), "flipped origin is the far corner")
+	r.flip_about(r.get_center(), true)
+	check(not r.flip_x, "flipping twice restores")
+	r.rotation = 30.0
+	var corners_before := r.get_corners()
+	r.flip_about(r.get_center(), false)
+	check_near(r.rotation, -30.0, "vertical flip negates the angle")
+	check(r.flip_y, "vertical flip sets flip_y")
+	var c := r.get_center()
+	var mirrored := true
+	for p in corners_before:
+		var m := Vector2(p.x, 2.0 * c.y - p.y)
+		var found := false
+		for q in r.get_corners():
+			found = found or near(q, m)
+		mirrored = mirrored and found
+	check(mirrored, "flipped corners are the mirrored corners")
+	var l := DesignNode.create(DesignNode.TYPE_LINE)
+	l.size = Vector2(100, 20)
+	l.flip_about(Vector2(50, 10), true)
+	check_near(l.position, Vector2(100, 0), "line flip mirrors the start")
+	check_near(l.get_end(), Vector2(0, 20), "line flip mirrors the end")
+
+
+func _test_rotate_commands() -> void:
+	var s := _state()
+	var a := _rect(0, 0, 100, 50)
+	var b := _rect(200, 0, 100, 50)
+	s.add_new_nodes([a, b], "Add")
+	a = s.document.get_node_by_id(a.id)
+	b = s.document.get_node_by_id(b.id)
+	s.set_selection([a.id])
+	s.rotate_selected(-90.0)
+	check_near(a.rotation, -90.0, "rotate 90° right turns clockwise")
+	check_near(a.get_bounds(), Rect2(25, -25, 50, 100), "turned in place")
+	s.undo_redo.undo()
+	check_eq(a.rotation, 0.0, "rotate undone")
+	s.set_selection([a.id, b.id])
+	s.flip_selected(true)
+	check_near(a.position, Vector2(200, 0), "multi flip swaps places")
+	check(a.flip_x and b.flip_x, "multi flip flips each layer")
+	s.undo_redo.undo()
+	check_near(a.position, Vector2.ZERO, "flip undone")
+	check(not a.flip_x, "flip state undone")
+	s.rotate_selected(90.0)
+	check_near(a.get_center(), Vector2(150, 125), "multi rotate turns about the selection centre")
+	check_near(b.rotation, 90.0, "each layer turns")
+	s.free()
+
+	var snap := {"r": _rect(0, 0, 100, 50).to_dict()}
+	snap["r"]["rotation"] = 90.0
+	var m := AppState.map_props(snap["r"], Rect2(25, -25, 50, 100), Rect2(25, -25, 100, 100))
+	check_near(Vector2(m["width"], m["height"]), Vector2(100, 100), "quarter turn stretches the right side")
+	snap["r"]["rotation"] = 45.0
+	var bounds := AppState.snapshot_bounds(snap)
+	var m2 := AppState.map_props(snap["r"], bounds, Rect2(bounds.position, bounds.size * 2.0))
+	check_near(Vector2(m2["width"], m2["height"]), Vector2(200, 100), "uniform scale keeps proportions")
+	check_near(float(m2["rotation"]), 45.0, "uniform scale keeps the angle")
+func _test_document_pages() -> void:
+	var doc := DesignDocument.new()
+	check_eq(doc.get_page_count(), 1, "new document has one page")
+	check_eq(doc.current_page.name, "Page 1", "first page is named")
+	var first := doc.current_page
+	var a := _rect(0, 0, 10, 10)
+	doc.add_node(a)
+	var second := DesignPage.create(doc.next_page_name())
+	check_eq(second.name, "Page 2", "next page name")
+	doc.add_page(second)
+	check_eq(doc.current_page, first, "adding a page does not open it")
+	doc.set_current_page(second.id)
+	check_eq(doc.get_node_count(), 0, "new page has no layers")
+	check(not doc.has_node_id(a.id), "layers of other pages are not on this one")
+	var b := _rect(0, 0, 5, 5)
+	doc.add_node(b)
+	doc.background = Color.BLACK
+	doc.set_current_page(first.id)
+	check_eq(doc.get_order(), [a.id], "first page keeps its layers")
+	check_eq(doc.background, DesignDocument.DEFAULT_BACKGROUND, "each page has its own background")
+	check_eq(doc.find_page_of(b.id), second, "find_page_of")
+	doc.set_page_order([second.id, first.id])
+	check_eq(doc.get_page_order(), [second.id, first.id], "pages reorder")
+	check_eq(doc.remove_page(first.id), 1, "remove returns the old index")
+	check_eq(doc.current_page, second, "removing the open page opens a neighbour")
+	check_eq(doc.remove_page(second.id), -1, "the last page cannot be removed")
+	doc.clear()
+	check_eq(doc.get_page_count(), 1, "clear leaves one empty page")
+
+
+func _test_page_files() -> void:
+	var doc := DesignDocument.new()
+	doc.add_node(_rect(0, 0, 10, 10))
+	var p2 := DesignPage.create("Icons")
+	p2.background = Color("#101010")
+	doc.add_page(p2)
+	doc.set_current_page(p2.id)
+	doc.add_node(_rect(1, 2, 3, 4))
+	var path := "user://test_pages.gdesign"
+	check_eq(doc.save_to_file(path), OK, "save with pages")
+	var loaded := DesignDocument.new()
+	check_eq(loaded.load_from_file(path), OK, "load with pages")
+	check_eq(loaded.to_dict(), doc.to_dict(), "pages round trip")
+	check_eq(loaded.current_page.name, "Icons", "the open page is remembered")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+	# A file saved before pages existed opens as one page.
+	var legacy := {
+		"format": DesignDocument.FORMAT, "version": 1, "background": "#202020ff",
+		"nodes": [_rect(0, 0, 10, 10).to_dict(), _rect(5, 5, 10, 10).to_dict()],
+	}
+	check_eq(loaded.load_dict(legacy), OK, "version 1 file opens")
+	check_eq(loaded.get_page_count(), 1, "version 1 file has one page")
+	check_eq(loaded.current_page.name, "Page 1", "version 1 page is named")
+	check_eq(loaded.get_node_count(), 2, "version 1 layers are kept")
+	check_eq(loaded.background, Color("#202020"), "version 1 background is kept")
+
+	# Layer ids repeated across pages are made unique.
+	var shared := _rect(0, 0, 1, 1).to_dict()
+	var dup := {"format": DesignDocument.FORMAT, "version": 2, "pages": [
+		{"id": "p", "name": "A", "nodes": [shared]},
+		{"id": "p", "name": "", "nodes": [shared]},
+	]}
+	check_eq(loaded.load_dict(dup), OK, "file with repeated ids opens")
+	check(loaded.pages[0].id != loaded.pages[1].id, "page ids made unique")
+	check(loaded.pages[0].nodes[0].id != loaded.pages[1].nodes[0].id, "layer ids made unique across pages")
+	check_eq(loaded.pages[1].name, "Page 2", "unnamed page gets a name")
+	check_eq(loaded.load_dict({"format": DesignDocument.FORMAT, "version": 2, "pages": []}), OK, "empty page list opens")
+	check_eq(loaded.get_page_count(), 1, "empty page list becomes one page")
+	check_eq(loaded.load_dict({"format": DesignDocument.FORMAT, "version": 2, "pages": "x"}), ERR_INVALID_DATA, "bad page list rejected")
+
+
+func _test_page_undo() -> void:
+	var s := _state()
+	var first := s.document.current_page.id
+	var a := _rect(0, 0, 10, 10)
+	s.add_new_nodes([a], "Add")
+	var second := s.add_page()
+	check_eq(s.document.get_page_count(), 2, "page added")
+	check_eq(s.document.current_page.id, second, "new page is opened")
+	check(s.selection.is_empty(), "new page starts with nothing selected")
+	s.switch_page(first)
+	check_eq(s.selection, [a.id], "selection is restored when returning to a page")
+	s.undo_redo.undo()
+	check_eq(s.document.get_page_count(), 1, "add page undone")
+	check_eq(s.document.current_page.id, first, "undo returns to the previous page")
+	s.undo_redo.redo()
+	check_eq(s.document.get_page_count(), 2, "add page redone")
+
+	s.rename_page(second, "  Drafts ")
+	check_eq(s.document.get_page(second).name, "Drafts", "rename trims")
+	s.rename_page(second, "   ")
+	check_eq(s.document.get_page(second).name, "Drafts", "blank rename is ignored")
+	s.undo_redo.undo()
+	check_eq(s.document.get_page(second).name, "Page 2", "rename undone")
+
+	var copy := s.duplicate_page(first)
+	check_eq(s.document.get_page_order(), [first, copy, second], "duplicate goes right after the original")
+	check_eq(s.document.current_page.name, "Page 1 copy", "duplicate is opened and named")
+	check_eq(s.document.get_node_count(), 1, "duplicate copies layers")
+	check(s.document.nodes[0].id != a.id, "duplicated layers get new ids")
+	s.move_page(copy, 3)
+	check_eq(s.document.get_page_order(), [first, second, copy], "move page to the end")
+	s.move_page(copy, 0)
+	check_eq(s.document.get_page_order(), [copy, first, second], "move page to the top")
+	s.undo_redo.undo()
+	check_eq(s.document.get_page_order(), [first, second, copy], "reorder undone")
+
+	s.switch_page(first)
+	s.delete_page(first)
+	check_eq(s.document.get_page_count(), 2, "page deleted")
+	check_eq(s.document.current_page.id, second, "deleting the open page opens the next one")
+	s.undo_redo.undo()
+	check_eq(s.document.get_page_order(), [first, second, copy], "delete undone in place")
+	check_eq(s.document.current_page.id, first, "undoing a delete reopens the page")
+	check(s.document.has_node_id(a.id), "undoing a delete restores its layers")
+	s.delete_page(second)
+	s.delete_page(copy)
+	s.delete_page(first)
+	check_eq(s.document.get_page_count(), 1, "the last page is never deleted")
+	s.free()
+
+
+func _test_cross_page_undo() -> void:
+	var s := _state()
+	var first := s.document.current_page.id
+	var a := _rect(0, 0, 10, 10)
+	s.add_new_nodes([a], "Add")
+	s.set_props([a.id], {"x": 40.0}, "Move")
+	var second := s.add_page()
+	var b := _rect(0, 0, 10, 10)
+	s.add_new_nodes([b], "Add")
+	s.undo_redo.undo()
+	check_eq(s.document.current_page.id, second, "undo on the same page stays")
+	check_eq(s.document.get_node_count(), 0, "layer add undone")
+	s.undo_redo.undo()  # add page
+	s.undo_redo.undo()  # move, on page 1
+	check_eq(s.document.current_page.id, first, "undo switched to the page of the edit")
+	check_eq(a.position.x, 0.0, "move on the other page undone")
+	s.undo_redo.redo()
+	s.undo_redo.redo()
+	s.undo_redo.redo()
+	check_eq(s.document.current_page.id, second, "redo follows the edits forward")
+	check_eq(s.document.get_node_count(), 1, "redo re-adds the layer on page 2")
+	s.switch_page(first)
+	s.set_selection([a.id])
+	s.copy_selected()
+	s.switch_page(second)
+	s.paste()
+	check_eq(s.document.get_node_count(), 2, "layers paste onto another page")
 # --- Frames and groups ------------------------------------------------------
 
 func _id(node: DesignNode) -> String:
@@ -569,6 +855,13 @@ func _test_text_layout() -> void:
 	c.apply_dict({"text": "Middle text"})
 	check(absf(c.get_bounds().get_center().x - center) < 0.01, "centred text keeps its centre")
 
+	# Rotated text grows along its own axis: its top-left corner stays put.
+	var rt := _text("Turn", {"x": 50.0, "y": 50.0, "rotation": 90.0})
+	var corner := rt.get_origin()
+	rt.apply_dict({"text": "Turned around"})
+	check((rt.get_origin() - corner).length() < 0.01, "rotated text keeps its corner while growing")
+	check(rt.get_bounds().size.y > rt.get_bounds().size.x, "a quarter-turned line of text runs vertically")
+
 	# Caret mapping.
 	var h := _text("ab\ncd")
 	var hl := h.get_text_layout()
@@ -656,6 +949,71 @@ func _test_text_session() -> void:
 	check(not s.document.has_node_id(n.id), "emptied text is deleted")
 	s.undo_redo.undo()
 	check_eq(s.document.get_node_by_id(n.id).text, "A\nB", "undo brings the text back")
+	s.free()
+
+
+func _test_page_hierarchy() -> void:
+	var s := _state()
+	var a := _rect(0, 0, 10, 10)
+	var b := _rect(20, 20, 10, 10)
+	s.add_new_nodes([a, b], "Add")
+	s.set_selection([a.id, b.id])
+	s.group_selected()
+	var group_id: String = s.selection[0]
+	check(s.document.get_node_by_id(group_id).is_group(), "grouped on page 1")
+	var copy := s.duplicate_page(s.document.pages[0].id)
+	check_eq(s.document.current_page.id, copy, "duplicate opened")
+	var new_group: DesignNode = s.document.nodes.filter(func(n): return n.is_group())[0]
+	check(new_group.id != group_id, "duplicated group has a new id")
+	check_eq(s.document.get_children(new_group.id).size(), 2, "duplicated children point at the new group")
+	var data := s.document.to_dict()
+	var loaded := DesignDocument.new()
+	check_eq(loaded.load_dict(data), OK, "pages with groups load")
+	for page in loaded.pages:
+		loaded.set_current_page(page.id)
+		var groups := loaded.nodes.filter(func(n): return n.is_group())
+		check_eq(groups.size(), 1, "each page keeps its group")
+		check_eq(loaded.get_children(groups[0].id).size(), 2, "each group keeps its children")
+	# Ungrouping on page 1 while page 2 is open, then undoing from page 2.
+	s.switch_page(s.document.pages[0].id)
+	s.set_selection([group_id])
+	s.ungroup_selected()
+	s.switch_page(copy)
+	s.undo_redo.undo()
+	check_eq(s.document.current_page.id, s.document.pages[0].id, "undoing a structure edit returns to its page")
+	check(s.document.has_node_id(group_id), "ungroup undone on the right page")
+	s.free()
+
+
+func _test_rotate_containers() -> void:
+	var s := _state()
+	var frame := _node("frame", 0, 0, 100, 100)
+	var child := _node("rect", 10, 10, 20, 20, frame.id)
+	var group := _node("group", 0, 0, 0, 0)
+	var g1 := _node("rect", 200, 0, 50, 50, group.id)
+	var g2 := _node("rect", 250, 50, 50, 50, group.id)
+	s.add_new_nodes([frame, child, group, g1, g2], "Add")
+	var f := s.document.get_node_by_id(frame.id)
+	var c := s.document.get_node_by_id(child.id)
+	s.set_selection([frame.id])
+	s.rotate_selected(-90.0)
+	check_near(f.rotation, -90.0, "frame turns")
+	check_near(c.rotation, -90.0, "frame child turns with it")
+	# Clockwise quarter turn about (50, 50): (20, 20) goes to (80, 20).
+	check_near(c.get_center(), Vector2(80, 20), "frame child orbits the frame centre")
+	check(f.hit_test(Vector2(50, 50), 0), "turned frame still hit")
+	s.undo_redo.undo()
+	check_near(c.get_center(), Vector2(20, 20), "frame rotation undone for children")
+
+	s.set_selection([group.id])
+	s.rotate_selected(90.0)
+	var gr := s.document.get_node_by_id(group.id)
+	check_eq(gr.rotation, 0.0, "groups store no rotation")
+	check_near(s.document.get_node_by_id(g1.id).rotation, 90.0, "group children turn")
+	check_near(gr.get_bounds(), Rect2(200, 0, 100, 100), "group refits its turned children")
+	s.flip_selected(true)
+	check(s.document.get_node_by_id(g1.id).flip_x, "flipping a group flips its children")
+	check(not gr.flip_x, "groups store no flip")
 	s.free()
 
 
@@ -883,11 +1241,140 @@ func _test_ui() -> void:
 	check(world_before.distance_to(canvas.screen_to_world(Vector2(10, 10))) < 0.001, "zoom keeps the point under the cursor")
 	_key(main, KEY_1, false, true)
 	check(canvas.zoom > 0.0, "shift+1 zooms to fit")
+
+	# Pages.
+	var pages: PagesPanel = main.pages
+	await process_frame
+	check_eq(pages.get_row_count(), 1, "pages panel lists the page")
+	var page1 := state.document.current_page.id
+	canvas.zoom_at(Vector2(10, 10), 2.0)
+	var view1 := [canvas.zoom, canvas.pan]
+	pages._add_button.pressed.emit()
+	await process_frame
+	await process_frame
+	check_eq(pages.get_row_count(), 2, "plus adds a page row")
+	var page2 := state.document.current_page.id
+	check(page2 != page1, "the new page is opened")
+	check(pages.get_row(page2).is_renaming(), "a new page starts in rename mode")
+	var edit: LineEdit = pages.get_row(page2)._rename_edit
+	edit.text = "Mobile"
+	edit.text_submitted.emit(edit.text)
+	await process_frame
+	check_eq(state.document.current_page.name, "Mobile", "page renamed inline")
+	await process_frame
+	check_eq(layers._list.get_child_count(), 0, "layers panel shows the new page's layers")
+	check(is_equal_approx(canvas.zoom, 1.0), "a new empty page starts at 100%")
+	state.set_tool(AppState.Tool.RECT)
+	_drag(canvas, canvas.world_to_screen(Vector2.ZERO), canvas.world_to_screen(Vector2(50, 50)))
+	check_eq(state.document.get_node_count(), 1, "drawing on the new page")
+	pages.row_clicked(page1)
+	await process_frame
+	check_eq(state.document.current_page.id, page1, "clicking a page row opens it")
+	check_eq([canvas.zoom, canvas.pan], view1, "each page keeps its view")
+	check_eq(layers._list.get_child_count(), 3, "layers panel switches back")
+	check(_key(main, KEY_PAGEDOWN), "Page Down handled")
+	check_eq(state.document.current_page.id, page2, "Page Down opens the next page")
+	_key(main, KEY_PAGEUP)
+	check_eq(state.document.current_page.id, page1, "Page Up opens the previous page")
+	pages.drop_page(page1, page2, true)
+	check_eq(state.document.get_page_order(), [page2, page1], "dragging reorders pages")
+	pages._menu_page = page2
+	pages._on_menu_id(1)
+	check_eq(state.document.get_page_count(), 3, "context menu duplicates a page")
+	pages._menu_page = state.document.current_page.id
+	pages._on_menu_id(2)
+	check_eq(state.document.get_page_count(), 2, "context menu deletes a page")
+	pages.set_collapsed(true)
+	check(not pages._scroll.visible, "pages section collapses")
+	check_eq(pages._title.text, state.document.current_page.name, "collapsed header names the open page")
+	state.rename_page(state.document.current_page.id, "A very long page name that goes on and on")
+	await process_frame
+	check(pages._title.text.begins_with("A very long") and pages._title.text.length() <= PagesPanel.MAX_TITLE_CHARS, "collapsed header shortens long names")
+	pages.set_collapsed(false)
+	var pages_path := ProjectSettings.globalize_path("user://ui_pages.gdesign")
+	check_eq(state.save_file(pages_path), OK, "save a file with pages")
+	var saved_pages := state.document.to_dict()
+	main.open_path(pages_path)
+	check_eq(state.document.to_dict(), saved_pages, "reopened file keeps its pages")
+	await process_frame
+	check_eq(pages.get_row_count(), 2, "pages panel lists reopened pages")
+	DirAccess.remove_absolute(pages_path)
+	await _test_ui_rotation(main, canvas, state)
 	await process_frame
 	main.queue_free()
 	await process_frame
 
 
+func _test_ui_rotation(main: Control, canvas: CanvasView, state: AppState) -> void:
+	_current = "editor UI: rotation"
+	print("• editor UI: rotation")
+	state.new_document()
+	canvas.reset_view()
+	var r := _rect(0, 0, 100, 60)
+	state.add_new_nodes([r], "Add")
+	r = state.document.get_node_by_id(r.id)
+	await process_frame
+
+	# Drag from just outside the top-right corner, a quarter turn clockwise.
+	var c := canvas.world_to_screen(r.get_center())
+	var start := canvas.world_to_screen(Vector2(100, 0)) + Vector2(8, -8)
+	check(canvas._rotate_corner_at(start) != -1, "rotate zone outside a corner")
+	check_eq(canvas._handle_at(start), -1, "rotate zone is not a resize handle")
+	check_eq(canvas._rotate_corner_at(canvas.world_to_screen(Vector2(90, 10))), -1, "no rotate zone inside the box")
+	var rel := start - c
+	var end := c + Vector2(-rel.y, rel.x).rotated(0.05)
+	_drag(canvas, start, end, true)
+	check_near(r.rotation, -90.0, "shift snaps the angle to 15° steps")
+	check_near(r.get_center(), Vector2(50, 30), "rotation turns about the centre")
+	_key(main, KEY_Z, true)
+	check_eq(r.rotation, 0.0, "canvas rotation undone in one step")
+	_drag(canvas, start, start + Vector2(-20, 30))
+	check(not is_zero_approx(r.rotation) and absf(fmod(r.rotation, 15.0)) > 0.01, "without shift the angle is free (%s)" % r.rotation)
+	_key(main, KEY_Z, true)
+
+	# Resize a rotated layer along its own axes.
+	state.set_props([r.id], {"rotation": 90.0}, "Rotate")
+	await process_frame
+	# Its own right edge (handle 3) now faces up the screen.
+	var right_mid := canvas.world_to_screen(r.get_transform() * Vector2(100, 30))
+	check_eq(canvas._handle_at(right_mid), 3, "edge handle follows the rotation")
+	_drag(canvas, right_mid, right_mid + Vector2(0, -40))
+	check_near(r.size, Vector2(140, 60), "dragging the turned edge changes the width")
+	check_near(r.rotation, 90.0, "resizing keeps the angle")
+	check_near(r.get_transform() * (r.position + Vector2(0, 30)), Vector2(50, 80), "opposite edge stays put")
+
+	# Design panel: rotation field, X/Y of the turned corner, flip buttons.
+	await process_frame
+	var props: PropertiesPanel = main.properties
+	var rot: NumberField = props._fields["rotation"]
+	check_near(rot.value, 90.0, "rotation field shows the angle")
+	check_near(props._fields["x"].value, r.get_origin().x, "X shows the turned corner")
+	check_near(props._fields["width"].value, 140.0, "W shows the layer's own width")
+	rot.text = "30"
+	rot._commit_text()
+	check_near(r.rotation, 30.0, "typing an angle rotates")
+	var center := r.get_center()
+	var x: NumberField = props._fields["x"]
+	x.text = "500"
+	x._commit_text()
+	check_near(r.get_origin().x, 500.0, "typing X moves the turned corner")
+	check_near(r.get_center().y, center.y, "typing X keeps Y")
+	var origin := r.get_origin()
+	var w: NumberField = props._fields["width"]
+	w.text = "40"
+	w._commit_text()
+	check_near(r.size.x, 40.0, "typing W resizes the own box")
+	check_near(r.get_origin(), origin, "typing W keeps the turned corner")
+	props._on_turn_button("flip_horizontal")
+	check(r.flip_x, "flip button flips")
+	check_near(r.rotation, -30.0, "flip mirrors the angle")
+	check(_key(main, KEY_H, false, true), "Shift+H handled")
+	check(not r.flip_x, "Shift+H flips back")
+	check(_key(main, KEY_V, false, true), "Shift+V handled")
+	check(r.flip_y, "Shift+V flips vertically")
+	check_eq(state.tool, AppState.Tool.MOVE, "Shift+V does not change the tool")
+	props._on_turn_button("rotate_90")
+	check_near(r.get_rotation_degrees(), -120.0, "rotate 90° right")
 func _click(canvas: Control, pos: Vector2, shift := false) -> void:
 	_mouse(canvas, pos, true, shift)
 	_mouse(canvas, pos, false, shift)

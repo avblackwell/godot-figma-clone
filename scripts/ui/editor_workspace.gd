@@ -12,6 +12,7 @@ const RAIL_WIDTH := 48.0
 var state: AppState
 var canvas: CanvasView
 var layers: LayersPanel
+var pages: PagesPanel
 var properties: PropertiesPanel
 ## Runs a command by name (set by the window, which also handles app-level
 ## commands such as opening files and switching tabs).
@@ -76,7 +77,7 @@ func get_title() -> String:
 
 ## True for a fresh, untouched, untitled document (reused when opening a file).
 func is_pristine() -> bool:
-	return state.file_path == "" and not state.is_dirty() and state.document.get_node_count() == 0
+	return state.file_path == "" and not state.is_dirty() and state.document.get_page_count() == 1 and state.document.get_node_count() == 0
 
 
 # --- Commands ---------------------------------------------------------------
@@ -169,6 +170,12 @@ func run_command(command: String) -> void:
 			state.toggle_visible_selected()
 		"toggle_lock":
 			state.toggle_locked_selected()
+		"flip_horizontal":
+			state.flip_selected(true)
+		"flip_vertical":
+			state.flip_selected(false)
+		"rotate_90":
+			state.rotate_selected(-90.0, "Rotate 90° right")
 		"align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom":
 			state.align_selection(command.trim_prefix("align_"))
 		"tool_move":
@@ -195,6 +202,13 @@ func run_command(command: String) -> void:
 			properties.step_font_size(1)
 		"text_smaller":
 			properties.step_font_size(-1)
+
+		"add_page":
+			pages.add_page()
+		"previous_page":
+			state.switch_page_by_offset(-1)
+		"next_page":
+			state.switch_page_by_offset(1)
 
 
 ## Menu commands that act on the text being edited instead of on layers.
@@ -258,7 +272,7 @@ func _build() -> void:
 	_rail_sep = VSeparator.new()
 	body.add_child(_rail_sep)
 
-	# Left panel: file header + layers.
+	# Left panel: file header, pages, layers.
 	var left := PanelContainer.new()
 	left.custom_minimum_size = Vector2(UiTheme.PANEL_WIDTH, 0)
 	body.add_child(left)
@@ -267,6 +281,9 @@ func _build() -> void:
 	left_box.add_theme_constant_override("separation", 0)
 	left.add_child(left_box)
 	left_box.add_child(_build_file_header())
+	left_box.add_child(HSeparator.new())
+	pages = PagesPanel.new()
+	left_box.add_child(pages)
 	left_box.add_child(HSeparator.new())
 	layers = LayersPanel.new()
 	layers.size_flags_vertical = SIZE_EXPAND_FILL
@@ -324,6 +341,7 @@ func _build() -> void:
 	canvas.shortcut_handler = func(e): return shortcut_handler.call(e) if shortcut_handler.is_valid() else false
 	canvas.context_menu_requested.connect(_show_context_menu)
 	layers.setup(state)
+	pages.setup(state)
 	properties.setup(state)
 
 	_context_menu = Commands.make_menu([], _send)
@@ -345,9 +363,9 @@ func _main_menu() -> PopupMenu:
 	for entry in [
 		["File", ["new", "open", "-", "save", "save_as", "-", "close_tab", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find"]],
-		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_minimize", "toggle_ui"]],
+		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_minimize", "toggle_ui"]],
 		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_bigger", "text_smaller"]],
-		["Object", ["frame_selection", "group", "ungroup", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]],
+		["Object", ["frame_selection", "group", "ungroup", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
 	]:
 		menu.add_submenu_node_item(entry[0], Commands.make_menu(entry[1], _send))
 	menu.add_separator()
@@ -544,7 +562,7 @@ func _show_context_menu(screen_position: Vector2) -> void:
 		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "frame_selection", "group"]
 		if state.get_selected_nodes().any(func(n): return n.is_container()):
 			items.append("ungroup")
-		items += ["-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]
+		items += ["-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "-", "toggle_visible", "toggle_lock"]
 	Commands.fill_menu(_context_menu, items)
 	_context_menu.reset_size()
 	_context_menu.popup(Rect2i(Vector2i(screen_position), Vector2i.ZERO))

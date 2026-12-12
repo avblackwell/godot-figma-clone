@@ -49,6 +49,9 @@ static func table() -> Dictionary:
 			"send_to_back": ["Send to back", c | a | KEY_BRACKETLEFT],
 			"toggle_visible": ["Show/Hide selection", c | s | KEY_H],
 			"toggle_lock": ["Lock/Unlock selection", c | s | KEY_L],
+			"flip_horizontal": ["Flip horizontal", s | KEY_H],
+			"flip_vertical": ["Flip vertical", s | KEY_V],
+			"rotate_90": ["Rotate 90° right", 0],
 			"frame_selection": ["Frame selection", c | a | KEY_G],
 			"group": ["Group selection", c | KEY_G],
 			"ungroup": ["Ungroup", c | s | KEY_G],
@@ -66,6 +69,9 @@ static func table() -> Dictionary:
 			"tool_ellipse": ["Ellipse", KEY_O],
 			"tool_line": ["Line", KEY_L],
 			"tool_frame": ["Frame", KEY_F],
+			"add_page": ["Add page", 0],
+			"previous_page": ["Previous page", KEY_PAGEUP],
+			"next_page": ["Next page", KEY_PAGEDOWN],
 			"tool_text": ["Text", KEY_T],
 			"edit_text": ["Edit text", KEY_ENTER],
 			"text_bold": ["Bold", c | KEY_B],
@@ -201,9 +207,9 @@ static func for_event(k: InputEventKey) -> String:
 		return ""
 	match code:
 		KEY_V:
-			return "tool_move"
+			return "flip_vertical" if shift else "tool_move"
 		KEY_H:
-			return "tool_hand"
+			return "flip_horizontal" if shift else "tool_hand"
 		KEY_R:
 			return "toggle_rulers" if shift else "tool_rect"
 		KEY_O:
@@ -219,6 +225,10 @@ static func for_event(k: InputEventKey) -> String:
 			return "select_parent" if shift else "select_children"
 		KEY_DELETE, KEY_BACKSPACE:
 			return "delete"
+		KEY_PAGEUP:
+			return "previous_page"
+		KEY_PAGEDOWN:
+			return "next_page"
 		KEY_ESCAPE:
 			return "deselect"
 		KEY_1:

@@ -23,10 +23,12 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 - **Move and resize:** drag to move (Shift locks the axis, Alt-drag duplicates), corner and edge handles to resize one or many layers (Shift keeps proportions, Alt resizes from the centre), line end points with 45° snapping, arrow-key nudges (Shift for 10 px).
 - **Text:** the Text tool (T) makes auto width text with a click or a fixed-size box with a drag. Double-click a text layer (or press Enter) to edit it on the canvas, with caret, mouse and keyboard selection, word jumps, clipboard and its own undo while typing; Escape or a click outside finishes, and text left empty is removed. Auto width text grows as you type, auto height text wraps at its width, and fixed boxes keep their size. Dragging a text layer's side switches it to auto height and dragging its height fixes the box, as in other design tools. Text layers are named after their content until renamed.
 - **Typography:** font family (Inter is bundled, plus any installed font, with search), style (Thin to Black, with italics), size, line height (Auto, px or %), letter spacing, horizontal alignment including justify, vertical alignment, and auto width / auto height / fixed resizing in the Layout section. Text is drawn sharp at every zoom level.
+- **Rotate and flip:** drag just outside a corner of the selection to rotate it about its centre (Shift snaps to 15°). A rotated layer keeps its own handles, so resizing follows its sides. Flip horizontally or vertically with Shift+H / Shift+V, the Object menu or the design panel, which also has a rotation field and a rotate 90° button. A multi-layer selection rotates and flips around its shared centre, and frames and groups turn their children with them.
+- **Pages:** a Pages section above the layers. Add a page with +, click to switch, double-click to rename, drag to reorder, right-click to duplicate or delete, and Page Up / Page Down to step through pages. Each page has its own layers, background, selection and view position. Collapse the section to just the open page's name, or drag its bottom edge to resize it. Layers copy and paste between pages, and undo returns to the page an edit was made on.
 - **Layers panel:** frontmost first, with children indented under their frame or group and arrows to expand or collapse them (selecting a nested layer on the canvas reveals it). Rename by double-click, drag to reorder, drop onto the middle of a frame or group row to move layers into it, hover to show and toggle visibility and lock.
-- **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection (X and Y measured from the parent frame), opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
+- **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection (X and Y measured from the parent frame; for one rotated layer, X/Y is its turned top-left corner and W/H its own size), rotation, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
-- **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt.
+- **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt. Files saved before pages existed open as a single page.
 
 ## Keyboard shortcuts
 
@@ -52,7 +54,10 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Select inside a group | Double-click, or Ctrl + click for the innermost layer |
 | Bring forward / backward | Ctrl + ] / Ctrl + [ |
 | Bring to front / back | Ctrl + Alt + ] / Ctrl + Alt + [ |
+| Previous / next page | Page Up / Page Down |
 | Show/hide, lock/unlock | Ctrl + Shift + H / Ctrl + Shift + L |
+| Flip horizontal / vertical | Shift + H / Shift + V |
+| Rotate in 15° steps | Shift while rotating |
 | Align left / h-center / right | Alt + A / Alt + H / Alt + D |
 | Align top / v-center / bottom | Alt + W / Alt + V / Alt + S |
 | Rulers / Outlines / Pixel grid | Shift + R / Ctrl + Y / Shift + ' |
@@ -64,18 +69,18 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 ## Project layout
 
 ```
-scripts/model/      DesignNode (a layer), DesignDocument (ordered layer tree, file format),
-                    TextLayout (line wrapping, carets) and FontLibrary (fonts)
+scripts/model/      DesignNode (a layer), DesignPage (one page's layer tree), DesignDocument
+                    (pages, file format), TextLayout (line wrapping, carets), FontLibrary (fonts)
 scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state;
                     TextEditSession: editing a text layer on the canvas
 assets/fonts/       Inter, bundled under the SIL Open Font License
-scripts/ui/         CanvasView, LayersPanel, PropertiesPanel, NumberField, theme and icons
+scripts/ui/         CanvasView, PagesPanel, LayersPanel, PropertiesPanel, NumberField, theme and icons
 scripts/main.gd     Window layout, menus, shortcuts, dialogs
 tests/run_tests.gd  Headless tests (model, undo, and a scripted UI session)
 tools/screenshot.gd Renders the screenshot above
 ```
 
-The model knows nothing about the UI. Every edit goes through `AppState` as one of four operations (insert layers, remove layers, set properties, reorder), each recorded in Godot's `UndoRedo`. Frames and groups fit the same scheme: a layer's container is just its `parent_id` property, layers keep absolute coordinates, and structural edits such as grouping are recorded as a diff of those four operations (`AppState.commit_structure`). Frames clip by intersecting outlines with `Geometry2D`. Shapes expose polygon outlines, so boolean operations can later build on `Geometry2D`, and the small set of operations is the natural unit to sync for multiplayer.
+The model knows nothing about the UI. Every edit goes through `AppState` as one of four operations (insert layers, remove layers, set properties, reorder), each recorded in Godot's `UndoRedo`. The document's `nodes` and `background` always refer to the open page; layer edits are recorded through `AppState.on_page()` so undo and redo switch back to the page they belong to. Frames and groups fit the same scheme: a layer's container is just its `parent_id` property, layers keep absolute coordinates, and structural edits such as grouping are recorded as a diff of those four operations (`AppState.commit_structure`). Frames clip by intersecting outlines with `Geometry2D`. Shapes expose polygon outlines, so boolean operations can later build on `Geometry2D`, and the small set of operations is the natural unit to sync for multiplayer.
 
 ## Tests
 
@@ -88,4 +93,4 @@ The same commands run in GitHub Actions on every pull request.
 
 ## Not built yet
 
-Auto layout and constraints, rotation, vector path editing and boolean operations, mixed styles inside one text layer, text decoration and case, images, components, export, and real-time collaboration.
+Auto layout and constraints, vector path editing and boolean operations, mixed styles inside one text layer, text decoration and case, images, components, export, and real-time collaboration.

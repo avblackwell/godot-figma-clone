@@ -6,9 +6,14 @@ extends RefCounted
 ## Rendering lives in CanvasView and persistence goes through to_dict() and
 ## apply_dict(), which are also what undo/redo snapshots are made of.
 ##
-## For rectangles and ellipses `position` is the top-left corner and `size` is
-## never negative. For lines `position` is the start point and `size` is the
-## vector from start to end, so it can be negative.
+## For rectangles and ellipses `position` is the top-left corner of the
+## unrotated box and `size` is never negative. `rotation` (degrees, positive is
+## counter-clockwise on screen, as in the design panel) and the flips turn that
+## box about its centre; get_transform() maps the box into the document.
+##
+## For lines `position` is the start point and `size` is the vector from start
+## to end, so it can be negative. Lines never store a rotation or flip: turning
+## a line moves its end points, and get_rotation_degrees() reports its angle.
 ##
 ## Text layers keep their box in `position` and `size`. Auto width text sizes
 ## the box to its content, auto height text keeps its width and grows down,
@@ -19,8 +24,9 @@ extends RefCounted
 ## `parent_id`. Every layer keeps absolute document coordinates, so moving a
 ## container means moving its descendants too (AppState does that). A group's
 ## position and size always fit its children; DesignDocument keeps them in
-## sync. A frame has its own geometry, fill and stroke, and can clip its
-## children.
+## sync, so like a line a group stores no rotation of its own: turning it turns
+## its children. A frame has its own geometry, fill, stroke and rotation, and
+## can clip its children.
 
 const TYPE_RECT := "rect"
 const TYPE_ELLIPSE := "ellipse"
@@ -67,6 +73,9 @@ var stroke_width := 1.0
 var opacity := 1.0
 var visible := true
 var locked := false
+var rotation := 0.0
+var flip_x := false
+var flip_y := false
 ## Id of the containing frame or group, or "" for a layer on the page.
 var parent_id := ""
 ## Frames only: hide the parts of children outside the frame.
@@ -153,16 +162,77 @@ func get_end() -> Vector2:
 	return position + size
 
 
-func get_bounds() -> Rect2:
+## The unrotated box (for lines, the normalised box between the end points).
+func get_rect() -> Rect2:
 	return Rect2(position, size).abs()
+
+
+func get_center() -> Vector2:
+	return position + size * 0.5
+
+
+func is_transformed() -> bool:
+	return has_own_rotation() and (not is_zero_approx(normalize_degrees(rotation)) or flip_x or flip_y)
+
+
+## Maps points of the unrotated box (document coordinates) to where they are
+## drawn: flip, then rotate, both about the box centre.
+func get_transform() -> Transform2D:
+	if not is_transformed():
+		return Transform2D.IDENTITY
+	var c := get_center()
+	var scale := Vector2(-1.0 if flip_x else 1.0, -1.0 if flip_y else 1.0)
+	var turn := Transform2D(-deg_to_rad(rotation), scale, 0.0, Vector2.ZERO)
+	return Transform2D(0.0, c) * turn * Transform2D(0.0, -c)
+
+
+## Where the box's own top-left corner ends up: what X and Y show for a single
+## rotated or flipped layer.
+func get_origin() -> Vector2:
+	return get_transform() * position
+
+
+## The angle shown in the rotation field, in (-180, 180].
+func get_rotation_degrees() -> float:
+	if type == TYPE_LINE:
+		if size == Vector2.ZERO:
+			return 0.0
+		return normalize_degrees(-rad_to_deg(size.angle()))
+	return normalize_degrees(rotation)
+
+
+## Corners of the (possibly rotated) box, clockwise from the box's top-left.
+func get_corners() -> PackedVector2Array:
+	var r := get_rect()
+	var xf := get_transform()
+	return PackedVector2Array([xf * r.position, xf * Vector2(r.end.x, r.position.y), xf * r.end, xf * Vector2(r.position.x, r.end.y)])
+
+
+## Axis-aligned bounds of what is drawn (ignoring stroke width).
+func get_bounds() -> Rect2:
+	if not is_transformed():
+		return get_rect()
+	var corners := get_corners()
+	var b := Rect2(corners[0], Vector2.ZERO)
+	for p in corners:
+		b = b.expand(p)
+	return b
 
 
 ## Closed outline in document coordinates (for lines, the two end points).
 ## Shapes are kept as polygons so later features such as boolean operations
 ## (Geometry2D.merge_polygons and friends) can work on the same data.
 func get_outline() -> PackedVector2Array:
+	var pts := get_local_outline()
+	if is_transformed():
+		pts = get_transform() * pts
+	return pts
+
+
+## Outline of the unrotated shape.
+func get_local_outline() -> PackedVector2Array:
 	var pts := PackedVector2Array()
-	var b := get_bounds()
+	var b := get_rect()
 	match type:
 		TYPE_LINE:
 			pts.append(position)
@@ -200,12 +270,14 @@ func get_outline() -> PackedVector2Array:
 
 
 func hit_test(point: Vector2, tolerance: float) -> bool:
+	if is_transformed():
+		point = get_transform().affine_inverse() * point
 	match type:
 		TYPE_LINE:
 			var closest := Geometry2D.get_closest_point_to_segment(point, position, get_end())
 			return closest.distance_to(point) <= tolerance + stroke_width * 0.5
 		TYPE_ELLIPSE:
-			var b := get_bounds()
+			var b := get_rect()
 			var r := b.size * 0.5 + Vector2(tolerance, tolerance)
 			if r.x <= 0.0 or r.y <= 0.0:
 				return false
@@ -215,8 +287,81 @@ func hit_test(point: Vector2, tolerance: float) -> bool:
 			# A group is only hit through its children (see DesignDocument).
 			return false
 		TYPE_FRAME:
-			return get_bounds().has_point(point)
-	return get_bounds().grow(tolerance).has_point(point)
+			return get_rect().has_point(point)
+	return get_rect().grow(tolerance).has_point(point)
+
+
+## True if the layer's box touches `rect` (marquee selection).
+func intersects_rect(rect: Rect2) -> bool:
+	if not rect.intersects(get_bounds(), true):
+		return false
+	if not is_transformed():
+		return true
+	var box := PackedVector2Array([rect.position, Vector2(rect.end.x, rect.position.y), rect.end, Vector2(rect.position.x, rect.end.y)])
+	return not Geometry2D.intersect_polygons(get_corners(), box).is_empty()
+
+
+# --- Rotation and flipping --------------------------------------------------
+
+## True for layers whose own box can be turned or flipped. Lines turn their
+## end points instead, and groups turn their children.
+func has_own_rotation() -> bool:
+	return type != TYPE_LINE and type != TYPE_GROUP
+
+
+## Turns the layer about `pivot` by `degrees` (positive is counter-clockwise).
+## For a container this turns only the container itself; AppState turns its
+## descendants with it.
+func rotate_about(pivot: Vector2, degrees: float) -> void:
+	var turn := Transform2D(-deg_to_rad(degrees), Vector2.ZERO)
+	if type == TYPE_LINE:
+		var start := pivot + turn * (position - pivot)
+		var end := pivot + turn * (get_end() - pivot)
+		position = start
+		size = end - start
+		return
+	var c := pivot + turn * (get_center() - pivot)
+	position = c - size * 0.5
+	if has_own_rotation():
+		rotation = normalize_degrees(rotation + degrees)
+
+
+## Mirrors the layer across the vertical (horizontal=true) or horizontal line
+## through `pivot`.
+func flip_about(pivot: Vector2, horizontal: bool) -> void:
+	var mirror := func(p: Vector2) -> Vector2:
+		return Vector2(2.0 * pivot.x - p.x, p.y) if horizontal else Vector2(p.x, 2.0 * pivot.y - p.y)
+	if type == TYPE_LINE:
+		var start: Vector2 = mirror.call(position)
+		var end: Vector2 = mirror.call(get_end())
+		position = start
+		size = end - start
+		return
+	var c: Vector2 = mirror.call(get_center())
+	position = c - size * 0.5
+	if not has_own_rotation():
+		return
+	# Mirroring a turned box equals turning the other way with the box's own
+	# axis flipped.
+	rotation = normalize_degrees(-rotation)
+	if horizontal:
+		flip_x = not flip_x
+	else:
+		flip_y = not flip_y
+
+
+## Sets the angle shown in the rotation field, turning about the centre.
+func set_rotation_degrees(degrees: float) -> void:
+	rotate_about(get_center(), normalize_degrees(degrees - get_rotation_degrees()))
+
+
+static func normalize_degrees(degrees: float) -> float:
+	var d := fposmod(degrees + 180.0, 360.0) - 180.0
+	if d <= -180.0 + 1e-9:
+		d = 180.0
+	if absf(d) < 1e-9:
+		d = 0.0
+	return d
 
 
 func to_dict() -> Dictionary:
@@ -235,6 +380,9 @@ func to_dict() -> Dictionary:
 		"opacity": opacity,
 		"visible": visible,
 		"locked": locked,
+		"rotation": rotation,
+		"flip_x": flip_x,
+		"flip_y": flip_y,
 		"parent_id": parent_id,
 		"clip_content": clip_content,
 	}
@@ -310,10 +458,20 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		text_resize = _pick(data["text_resize"], [RESIZE_AUTO_WIDTH, RESIZE_AUTO_HEIGHT, RESIZE_FIXED], text_resize)
 	if data.has("auto_name"):
 		auto_name = bool(data["auto_name"])
+	if data.has("rotation"):
+		rotation = normalize_degrees(float(data["rotation"]))
+	if data.has("flip_x"):
+		flip_x = bool(data["flip_x"])
+	if data.has("flip_y"):
+		flip_y = bool(data["flip_y"])
 	if data.has("parent_id"):
 		parent_id = str(data["parent_id"])
 	if data.has("clip_content"):
 		clip_content = bool(data["clip_content"])
+	if not has_own_rotation():
+		rotation = 0.0
+		flip_x = false
+		flip_y = false
 	if type != TYPE_LINE:
 		size = size.max(Vector2.ZERO)
 	if type == TYPE_TEXT:
@@ -359,21 +517,27 @@ func _layout_box_key() -> String:
 
 ## Resizes the box of auto width and auto height text to fit its content.
 ## Auto width text grows away from its alignment edge: left-aligned text
-## grows to the right, centred text both ways, right-aligned text leftwards.
+## grows to the right, centred text both ways, right-aligned text leftwards;
+## text always grows downwards, along its own axes when rotated.
 func fit_text() -> void:
 	if type != TYPE_TEXT or text_resize == RESIZE_FIXED:
 		return
 	var layout := get_text_layout()
+	var new_size := Vector2(size.x, layout.content_size.y)
 	if text_resize == RESIZE_AUTO_WIDTH:
-		var new_w := maxf(ceilf(layout.content_size.x * 100.0) / 100.0, 1.0)
-		if size.x > 0.0 and not is_equal_approx(size.x, new_w):
-			match text_align:
-				ALIGN_CENTER:
-					position.x += (size.x - new_w) * 0.5
-				ALIGN_RIGHT:
-					position.x += size.x - new_w
-		size.x = new_w
-	size.y = layout.content_size.y
+		new_size.x = maxf(ceilf(layout.content_size.x * 100.0) / 100.0, 1.0)
+	if new_size.is_equal_approx(size):
+		size = new_size
+		return
+	# The point on the top edge at the alignment side stays where it is drawn,
+	# also when the layer is rotated or flipped.
+	var ax := 0.0
+	if size.x > 0.0:
+		ax = {ALIGN_CENTER: 0.5, ALIGN_RIGHT: 1.0}.get(text_align, 0.0) if text_resize == RESIZE_AUTO_WIDTH else 0.0
+	var before := get_transform() * (position + Vector2(size.x * ax, 0.0))
+	size = new_size
+	var after := get_transform() * (position + Vector2(size.x * ax, 0.0))
+	position += before - after
 
 
 static func from_dict(data: Dictionary) -> DesignNode:
