@@ -83,6 +83,7 @@ var _crop_shown := Rect2()
 func setup(p_state: AppState) -> void:
 	state = p_state
 	state.document.changed.connect(queue_redraw)
+	state.document.current_page_changed.connect(_restore_page_view)
 	state.selection_changed.connect(queue_redraw)
 	state.tool_changed.connect(func(_t): end_crop_edit(); _update_cursor(); queue_redraw())
 	state.selection_changed.connect(func():
@@ -181,7 +182,26 @@ func zoom_to_rect(bounds: Rect2) -> void:
 	_view_updated()
 
 
+## Each page keeps its own view: return to where you were on that page, or
+## fit its contents on the first visit.
+func _restore_page_view() -> void:
+	var page := state.document.current_page
+	_hover_id = ""
+	if page.has_view:
+		zoom = page.view_zoom
+		pan = page.view_pan
+		_view_updated()
+	elif size.x > 0.0 and not state.document.nodes.is_empty():
+		zoom_to_fit()
+	else:
+		reset_view()
+
+
 func _view_updated() -> void:
+	var page := state.document.current_page
+	page.has_view = true
+	page.view_zoom = zoom
+	page.view_pan = pan
 	queue_redraw()
 	view_changed.emit()
 
