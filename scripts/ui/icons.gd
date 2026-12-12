@@ -301,6 +301,26 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			_stroke_round(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), color, w, 2.5 * s)
 			ci.draw_circle(p.call(10, 6), 1.3 * s, color)
 			ci.draw_line(p.call(5.5, 10.5), p.call(8.5, 7.8), color, w, true)
+		"fx_drop_shadow":
+			ci.draw_rect(Rect2(p.call(5, 5), Vector2(8.5, 8.5) * s), Color(color, 0.35))
+			_stroke_round(ci, Rect2(p.call(2.5, 2.5), Vector2(8.5, 8.5) * s), color, w, 1.5 * s)
+		"fx_inner_shadow":
+			_stroke_round(ci, Rect2(p.call(2.5, 2.5), Vector2(11, 11) * s), color, w, 2.0 * s)
+			ci.draw_polyline(PackedVector2Array([p.call(5, 11), p.call(5, 5), p.call(11, 5)]), Color(color, 0.45), 2.0 * s, true)
+		"fx_layer_blur", "fx_blur_amount":
+			ci.draw_circle(p.call(8, 8), 2.6 * s, color)
+			for i in 8:
+				var a := TAU * i / 8.0
+				ci.draw_circle(p.call(8, 8) + Vector2(cos(a), sin(a)) * 5.4 * s, 0.9 * s, Color(color, 0.6))
+		"fx_background_blur":
+			_stroke_round(ci, Rect2(p.call(2.5, 2.5), Vector2(11, 11) * s), color, w, 2.0 * s)
+			for yy in [5.5, 8.0, 10.5]:
+				for xx in [5.5, 8.0, 10.5]:
+					ci.draw_circle(p.call(xx, yy), 0.8 * s, Color(color, 0.6))
+		"fx_spread":
+			_stroke_round(ci, Rect2(p.call(5.5, 5.5), Vector2(5, 5) * s), color, w, 1.0 * s)
+			for d in [Vector2(-1, -1), Vector2(1, -1), Vector2(1, 1), Vector2(-1, 1)]:
+				ci.draw_line(p.call(8, 8) + d * 4.0 * s, p.call(8, 8) + d * 5.8 * s, color, w, true)
 		"close":
 			ci.draw_line(p.call(4.5, 4.5), p.call(11.5, 11.5), color, w, true)
 			ci.draw_line(p.call(11.5, 4.5), p.call(4.5, 11.5), color, w, true)

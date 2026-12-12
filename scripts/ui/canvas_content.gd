@@ -112,7 +112,9 @@ static func blend_material(blend: String) -> ShaderMaterial:
 ## {"node", "part": "fills" | "strokes" | "text" | "outline", "index": the
 ## fill to draw or -1 for all, "alpha": opacity inherited from containers,
 ## "clip": polygon to clip to or empty, "blend": blend mode to draw with}.
-static func collect(document: DesignDocument, outline_mode := false) -> Array:
+## With `effects`, a layer that has effects becomes one "effects" operation
+## (which also carries "child_map") that EffectsRenderer draws whole.
+static func collect(document: DesignDocument, outline_mode := false, effects: EffectsRenderer = null) -> Array:
 	var ops := []
 	if outline_mode:
 		for node in document.nodes:
@@ -121,7 +123,7 @@ static func collect(document: DesignDocument, outline_mode := false) -> Array:
 		return ops
 	var child_map := document.get_child_map()
 	for node in child_map.get("", []):
-		_collect_tree(node, child_map, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL, ops)
+		collect_tree(node, child_map, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL, ops, effects)
 	return ops
 
 
@@ -132,14 +134,21 @@ static func _op(node: DesignNode, part: String, index: int, alpha: float, clip: 
 ## A container with a blend mode other than Pass through blends its
 ## contents with that mode, one layer at a time (close to blending the
 ## composited group, and exact for a single child).
-static func _collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array, inherited: String, ops: Array) -> void:
+## Pass own_effects = false to draw `node` itself without its effects (its
+## children keep theirs).
+static func collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array, inherited: String, ops: Array, effects: EffectsRenderer = null, own_effects := true) -> void:
 	if not node.visible:
 		return
-	var a := alpha * clampf(node.opacity, 0.0, 1.0)
 	var blend := node.blend_mode if Paint.needs_blending(node.blend_mode) else inherited
+	if own_effects and effects and effects.handles(node):
+		var op := _op(node, "effects", -1, alpha, clip, blend)
+		op["child_map"] = child_map
+		ops.append(op)
+		return
+	var a := alpha * clampf(node.opacity, 0.0, 1.0)
 	if node.is_group():
 		for child in child_map.get(node.id, []):
-			_collect_tree(child, child_map, a, clip, blend, ops)
+			collect_tree(child, child_map, a, clip, blend, ops, effects)
 		return
 	if node.type == DesignNode.TYPE_TEXT:
 		ops.append(_op(node, "text", -1, a, clip, blend))
@@ -159,7 +168,7 @@ static func _collect_tree(node: DesignNode, child_map: Dictionary, alpha: float,
 			inner = parts[0] if not parts.is_empty() else PackedVector2Array()
 	if not (node.clip_content and inner.is_empty()):
 		for child in child_map.get(node.id, []):
-			_collect_tree(child, child_map, a, inner, blend, ops)
+			collect_tree(child, child_map, a, inner, blend, ops, effects)
 	# Frame strokes sit on top of the frame's contents.
 	if node.has_visible_stroke():
 		ops.append(_op(node, "strokes", -1, a, clip, blend))
@@ -197,7 +206,8 @@ static func plan(ops: Array) -> Array:
 ## Re-plans the surfaces and asks each one to redraw. Called from the
 ## canvas's own _draw().
 func update() -> void:
-	_plan = plan(collect(canvas.state.document, canvas.outline_mode))
+	_plan = plan(collect(canvas.state.document, canvas.outline_mode, canvas.effects))
+	canvas.effects.begin_frame()
 	var signature := ""
 	for seg in _plan:
 		signature += seg["blend"] + ","
@@ -245,4 +255,8 @@ func _draw_surface(surface: Control, index: int) -> void:
 		return
 	if index == 0:
 		surface.draw_rect(Rect2(Vector2.ZERO, canvas.size), canvas.state.document.background)
-	canvas.draw_ops(surface, _plan[index]["items"], index == _plan.size() - 1)
+	var last := index == _plan.size() - 1
+	canvas.draw_ops(surface, _plan[index]["items"], last)
+	if last:
+		# Effect chains not drawn this frame are freed once every surface drew.
+		canvas.effects.end_frame()

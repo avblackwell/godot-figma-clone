@@ -187,6 +187,8 @@ var clip_content := true
 ## Export settings shown in the design panel's Export section. Each entry is a
 ## dictionary as made by DesignExporter.make_setting().
 var export_settings: Array = []
+## Shadows and blurs, top row first (see DesignEffect).
+var effects: Array = []
 
 # Text layers only.
 var text := ""
@@ -816,6 +818,7 @@ func to_dict() -> Dictionary:
 		"parent_id": parent_id,
 		"clip_content": clip_content,
 		"exports": export_settings.duplicate(true),
+		"effects": DesignEffect.copy_list(effects),
 	}
 	if type == TYPE_VECTOR:
 		d["points"] = _path_to_array()
@@ -923,6 +926,8 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		parent_id = str(data["parent_id"])
 	if data.has("clip_content"):
 		clip_content = bool(data["clip_content"])
+	if data.has("effects"):
+		effects = DesignEffect.normalize_list(data["effects"])
 	if not has_own_rotation():
 		rotation = 0.0
 		flip_x = false

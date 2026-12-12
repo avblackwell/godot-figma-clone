@@ -45,6 +45,7 @@ func _run() -> void:
 	_test("moving layers between containers", _test_move_layers)
 	_test("copy, duplicate and delete subtrees", _test_subtree_clipboard)
 	_test("ordering and selecting inside containers", _test_nested_ordering)
+	_test("snapping and smart guides", _test_snapping)
 	_test("text layout and sizing", _test_text_layout)
 	_test("text serialization and undo", _test_text_model)
 	_test("text editing session", _test_text_session)
@@ -58,8 +59,11 @@ func _run() -> void:
 	await _test_ui()
 	await _test_containers_ui()
 	await _test_text_ui()
+	await _test_snapping_ui()
 	await _test_path_ui()
 	await _test_export_ui()
+	_test("effects model and files", _test_effects_model)
+	await _test_effects_ui()
 	await load("res://tests/paint_tests.gd").new(self).run()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
@@ -1399,6 +1403,50 @@ func _test_rotate_containers() -> void:
 
 # --- UI smoke test ----------------------------------------------------------
 
+func _test_snapping() -> void:
+	var a := Rect2(0, 0, 100, 100)
+	var b := Rect2(300, 0, 100, 50)
+	var sn := Snapping.new([a, b], 6.0)
+	# Edges and centres snap to edges and centres.
+	check_eq(sn.snap_move(Rect2(103, 200, 50, 50)), Vector2(-3, 0), "left edge snaps to the right edge of A")
+	check_eq(sn.snap_move(Rect2(22, 200, 50, 50)), Vector2(3, 0), "centre snaps to A's centre")
+	check_eq(sn.snap_move(Rect2(500, 47, 50, 50)), Vector2(0, 3), "top snaps to B's bottom and A's centre")
+	check_eq(sn.snap_move(Rect2(500, 200, 50, 50)), Vector2.ZERO, "nothing in reach")
+	check_eq(sn.snap_move(Rect2(103, 47, 50, 50), false, true), Vector2(0, 3), "a locked axis does not snap")
+	check_eq(sn.snap_point(Vector2(298, 52)), Vector2(300, 50), "points snap on both axes")
+	# Guides list every target that lines up, with crosses at the aligned points.
+	var guides := sn.guides_for_rect(Rect2(100, 200, 50, 100))
+	check_eq(guides.size(), 1, "one guide for the shared edge")
+	check_eq(guides[0]["axis"], Snapping.AXIS_X, "a vertical guide")
+	check_eq(guides[0]["value"], 100.0, "at x = 100")
+	check_eq([guides[0]["from"], guides[0]["to"]], [0.0, 300.0], "spanning both layers")
+	check_eq(guides[0]["marks"].size(), 4, "crosses at both layers' corners")
+	check_eq(sn.guides_for_rect(Rect2(100, 200, 50, 100), [Snapping.END], []).size(), 0, "parts filter the guides")
+	check_eq(sn.guides_for_point(Vector2(400, 25)).size(), 2, "a point on B's right edge and A's centre line")
+	# Equal spacing: A and C are 100 apart, so 100 after C is a snap spot.
+	var c := Rect2(200, 0, 50, 100)
+	var row := Snapping.new([a, c], 6.0)
+	check_eq(row.snap_move(Rect2(347, 10, 40, 40)), Vector2(3, 0), "snaps to the same gap after the last layer")
+	var hints := row.spacing_hints(Rect2(350, 10, 40, 40), Snapping.AXIS_X)
+	check_eq(hints.size(), 2, "both equal gaps are hinted")
+	check_eq(hints.map(func(h): return h["value"]), [100.0, 100.0], "each gap is 100")
+	check_eq(row.snap_move(Rect2(128, 10, 40, 40)), Vector2(2, 0), "centres in the gap between two layers")
+	check_eq(row.spacing_hints(Rect2(130, 10, 40, 40), Snapping.AXIS_X).size(), 2, "both sides hinted in the middle")
+	check_eq(row.spacing_hints(Rect2(340, 10, 40, 40), Snapping.AXIS_X).size(), 0, "no hint when the gaps differ")
+	check_eq(row.spacing_hints(Rect2(350, 500, 40, 40), Snapping.AXIS_X).size(), 0, "layers in another row do not count")
+	var chain := Snapping.new([a, c, Rect2(350, 0, 50, 50)], 6.0)
+	check_eq(chain.spacing_hints(Rect2(500, 0, 20, 20), Snapping.AXIS_X).size(), 3, "a chain of equal gaps is hinted")
+	# Measuring with Alt.
+	var m := Snapping.measure(Rect2(0, 0, 100, 100), Rect2(150, 0, 50, 30))
+	check_eq(m["lines"].size(), 1, "one distance to a layer beside the selection")
+	check_eq(m["lines"][0]["value"], 50.0, "the gap is 50")
+	check_eq(m["extensions"].size(), 1, "dashed extension when the line misses the other layer")
+	m = Snapping.measure(Rect2(10, 20, 30, 40), Rect2(0, 0, 100, 100))
+	check_eq(m["lines"].map(func(l): return l["value"]), [10.0, 60.0, 20.0, 40.0], "four distances inside a containing layer")
+	m = Snapping.measure(Rect2(0, 0, 50, 50), Rect2(100, 100, 50, 50))
+	check_eq(m["lines"].size(), 2, "diagonal neighbours get a distance on each axis")
+
+
 func _mouse(canvas: Control, pos: Vector2, pressed: bool, shift := false, double := false, ctrl := false, alt := false) -> void:
 	var ev := InputEventMouseButton.new()
 	ev.button_index = MOUSE_BUTTON_LEFT
@@ -1926,6 +1974,99 @@ func _test_ui_rotation(main: Control, canvas: CanvasView, state: AppState) -> vo
 func _click(canvas: Control, pos: Vector2, shift := false) -> void:
 	_mouse(canvas, pos, true, shift)
 	_mouse(canvas, pos, false, shift)
+
+
+func _test_snapping_ui() -> void:
+	_current = "smart guides UI"
+	print("• smart guides UI")
+	var main: Control = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	await process_frame
+	var sc: CanvasView = main.canvas
+	var ss: AppState = main.state
+	ss.add_new_nodes([_rect(0, 0, 100, 100), _rect(200, 3, 50, 50)], "Sample")
+	var anchor: DesignNode = ss.document.nodes[0]
+	var mover: DesignNode = ss.document.nodes[1]
+	ss.clear_selection()
+	var o := sc.world_to_screen(Vector2.ZERO)
+	_mouse(sc, o + Vector2(225, 28), true)
+	_move(sc, o + Vector2(215, 28))
+	_move(sc, o + Vector2(128, 28))
+	check_eq(mover.position, Vector2(100, 0), "dragging snaps to the other layer's edges")
+	check(sc.get_guides().size() >= 2, "guides show while snapped")
+	_mouse(sc, o + Vector2(128, 28), false)
+	check(sc.get_guides().is_empty(), "guides go away on release")
+	# Ctrl turns snapping off for the drag.
+	_mouse(sc, o + Vector2(125, 25), true)
+	var ev := InputEventMouseMotion.new()
+	ev.ctrl_pressed = true
+	for p in [o + Vector2(130, 25), o + Vector2(128, 27)]:
+		ev.position = p
+		sc._gui_input(ev)
+	check_eq(mover.position, Vector2(103, 2), "Ctrl drag does not snap")
+	_mouse(sc, o + Vector2(128, 27), false)
+	# Drawing snaps the start and end points.
+	ss.set_tool(AppState.Tool.RECT)
+	_drag(sc, o + Vector2(-3, 203), o + Vector2(98, 298))
+	var drawn: DesignNode = ss.document.nodes[2]
+	check_eq(drawn.get_bounds(), Rect2(0, 203, 100, 95), "drawing snaps to the left and right edges above")
+	# Resizing snaps the dragged edge.
+	ss.set_selection([drawn.id])
+	var right_edge := sc.world_to_screen(Vector2(100, 250))
+	_drag(sc, right_edge, right_edge + Vector2(55, 0))
+	check(is_equal_approx(drawn.get_bounds().end.x, 153.0), "the right edge snaps to the layer above (%s)" % drawn.get_bounds().end.x)
+	# Alt measures from the selection to the layer under the pointer.
+	ss.set_selection([mover.id])
+	sc._set_alt_held(true)
+	var hover := InputEventMouseMotion.new()
+	hover.alt_pressed = true
+	hover.position = o + Vector2(50, 50)
+	sc._gui_input(hover)
+	check(sc.get_measure_target() == anchor, "Alt over a layer measures to it")
+	sc._set_alt_held(false)
+	check(sc.get_measure_target() == null, "releasing Alt stops measuring")
+
+	# Inside a frame, children snap to the frame's edges and centre.
+	ss.set_tool(AppState.Tool.FRAME)
+	_drag(sc, o + Vector2(400, 0), o + Vector2(700, 300))
+	var frame: DesignNode = ss.document.get_node_by_id(ss.selection[0])
+	check(frame.is_frame(), "frame drawn")
+	ss.set_tool(AppState.Tool.RECT)
+	_drag(sc, o + Vector2(450, 50), o + Vector2(500, 100))
+	var child: DesignNode = ss.document.get_node_by_id(ss.selection[0])
+	check_eq(child.parent_id, frame.id, "rectangle drawn inside the frame")
+	_drag(sc, o + Vector2(475, 75), o + Vector2(548, 148))
+	check_eq(child.get_bounds().get_center(), frame.get_bounds().get_center(), "child snaps to the frame's centre")
+	sc._set_alt_held(true)
+	hover.position = o + Vector2(650, 250)
+	sc._gui_input(hover)
+	check(sc.get_measure_target() == frame, "Alt inside the parent frame measures to it")
+	sc._set_alt_held(false)
+
+	# Grouped layers do not snap to their own group.
+	ss.set_selection([anchor.id, mover.id])
+	ss.group_selected()
+	ss.set_selection([mover.id])
+	var snapper := sc._make_snapper([mover.id])
+	var group_node: DesignNode = ss.document.get_node_by_id(mover.parent_id)
+	check(group_node != null and group_node.is_group(), "layers grouped")
+	check(not snapper.targets.has(group_node.get_bounds()), "the group around a dragged layer is not a target")
+	check(snapper.targets.has(anchor.get_bounds()), "its sibling still is")
+
+	# Without pixel grid snapping, positions keep fractions.
+	check(_key(main, KEY_APOSTROPHE, true, true), "Ctrl+Shift+' handled")
+	check(not sc.snap_to_pixel_grid, "snap to pixel grid off")
+	main.run_command("toggle_snap_objects")
+	check(not sc.snap_to_objects, "snap to objects off")
+	sc.zoom_at(o, 2.0)
+	ss.set_selection([drawn.id])
+	var ap := sc.world_to_screen(drawn.get_bounds().get_center())
+	_drag(sc, ap, ap + Vector2(7, 0))
+	check_eq(drawn.position.x, 3.5, "half-pixel move without pixel snapping")
+	await process_frame
+	main.queue_free()
+	await process_frame
 
 
 func _test_containers_ui() -> void:
@@ -2704,5 +2845,158 @@ func _test_export_ui() -> void:
 	state.clear_selection()
 	await process_frame
 	check_eq(exports.get_export_button_text(), "Export Page 1", "nothing selected exports the page")
+	main.queue_free()
+	await process_frame
+
+
+# --- Effects ----------------------------------------------------------------
+
+func _test_effects_model() -> void:
+	var shadow := DesignEffect.create(DesignEffect.DROP_SHADOW)
+	check_eq(shadow["y"], 4.0, "drop shadow defaults to 4 px down")
+	check_eq(shadow["blur"], 4.0, "drop shadow defaults to a blur of 4")
+	check_eq(shadow["color"], "00000040", "drop shadow defaults to 25% black")
+	check_eq(DesignEffect.create(DesignEffect.LAYER_BLUR).keys().size(), 3, "blurs only carry type, visible and blur")
+
+	check(DesignEffect.normalize({"type": "glow"}).is_empty(), "unknown effect types are dropped")
+	check(DesignEffect.normalize("nonsense").is_empty(), "non-dictionaries are dropped")
+	var cleaned := DesignEffect.normalize({"type": DesignEffect.INNER_SHADOW, "blur": -5, "x": "3", "show_behind": true})
+	check_eq(cleaned["blur"], 0.0, "negative blur clamps to 0")
+	check_eq(cleaned["x"], 3.0, "numeric strings are read")
+	check_eq(cleaned["show_behind"], false, "only drop shadows can show behind")
+
+	var converted := DesignEffect.change_type(DesignEffect.normalize({"type": DesignEffect.DROP_SHADOW, "x": 7, "blur": 9, "visible": false}), DesignEffect.INNER_SHADOW)
+	check_eq(converted["type"], DesignEffect.INNER_SHADOW, "type changed")
+	check_eq(converted["x"], 7.0, "shadow values kept when switching shadow kinds")
+	check_eq(converted["visible"], false, "visibility kept when switching")
+	var blur := DesignEffect.change_type(converted, DesignEffect.BACKGROUND_BLUR)
+	check_eq(blur["blur"], 9.0, "blur kept when switching to a blur")
+	check(not blur.has("x"), "blurs drop shadow values")
+
+	var hidden := DesignEffect.create()
+	hidden["visible"] = false
+	check(DesignEffect.active([hidden, DesignEffect.normalize({"type": DesignEffect.LAYER_BLUR, "blur": 0})]).is_empty(), "hidden effects and zero blurs are inactive")
+	var b := DesignEffect.visual_bounds([DesignEffect.normalize({"type": DesignEffect.DROP_SHADOW, "x": 10, "y": 0, "blur": 0, "spread": 5})], Rect2(0, 0, 100, 100))
+	check_eq(b, Rect2(0, -5, 115, 110), "drop shadow bounds include offset and spread")
+
+	var r := _rect(0, 0, 50, 50)
+	r.effects = [DesignEffect.create(DesignEffect.DROP_SHADOW), DesignEffect.create(DesignEffect.BACKGROUND_BLUR)]
+	var d := r.to_dict()
+	d["effects"][0]["x"] = 99.0
+	check_eq(r.effects[0]["x"], 0.0, "to_dict copies effects")
+	var copy := DesignNode.from_dict(r.to_dict())
+	check_eq(copy.effects, r.effects, "effects round-trip through a dictionary")
+	check_eq(r.clone_with_new_id().effects.size(), 2, "duplicates keep effects")
+
+	var doc := DesignDocument.new()
+	doc.add_node(r)
+	var path := OS.get_cache_dir().path_join("effects_test.gdesign")
+	check_eq(doc.save_to_file(path), OK, "document with effects saves")
+	var loaded := DesignDocument.new()
+	check_eq(loaded.load_from_file(path), OK, "document with effects loads")
+	check_eq(loaded.nodes[0].effects, r.effects, "effects survive save and load")
+	DirAccess.remove_absolute(path)
+
+	var old := DesignNode.from_dict({"type": "rect", "id": "a"})
+	check(old.effects.is_empty(), "files without effects load with none")
+
+
+func _test_effects_ui() -> void:
+	_current = "effects UI"
+	print("• effects UI")
+	var main: Control = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	await process_frame
+	var canvas: CanvasView = main.canvas
+	var state: AppState = main.state
+	var a := _rect(0, 0, 100, 80)
+	var b := _rect(200, 0, 100, 80)
+	state.add_new_nodes([a, b], "Add")
+	a = state.document.get_node_by_id(a.id)
+	b = state.document.get_node_by_id(b.id)
+	state.set_selection([a.id])
+	await process_frame
+	var section: EffectsSection = main.properties.effects_section
+	check(section.is_visible_in_tree(), "effects section shown for a selection")
+	check_eq(section._rows.get_child_count(), 0, "no effect rows yet")
+
+	section._add_button.pressed.emit()
+	check_eq(a.effects.size(), 1, "+ adds an effect")
+	check_eq(a.effects[0]["type"], DesignEffect.DROP_SHADOW, "the first effect is a drop shadow")
+	await process_frame
+	check_eq(section._rows.get_child_count(), 1, "a row per effect")
+	section.add_effect()
+	section.set_effect_type(0, DesignEffect.LAYER_BLUR)
+	check_eq(a.effects[0]["type"], DesignEffect.LAYER_BLUR, "new effects go on top and change type")
+	check_eq(a.effects[1]["type"], DesignEffect.DROP_SHADOW, "older effect moves down")
+
+	section.toggle_visible(1)
+	check(not a.effects[1]["visible"], "eye hides an effect")
+	_key(main, KEY_Z, true)
+	check(a.effects[1]["visible"], "hiding an effect undoes")
+	_key(main, KEY_Z, true, true)
+	check(not a.effects[1]["visible"], "and redoes")
+	section.toggle_visible(1)
+
+	# Settings popover.
+	await process_frame
+	section.open_settings(1)
+	await process_frame
+	var pop: EffectPopover = section._popover
+	check(pop.visible, "settings button opens the popover")
+	check(pop._shadow_box.visible and pop._behind.visible, "drop shadow settings show position and show-behind")
+	var x: NumberField = pop._fields["x"]
+	x.text = "12"
+	x._commit_text()
+	check_eq(a.effects[1]["x"], 12.0, "typing X moves the shadow")
+	var blur_field: NumberField = pop._fields["blur"]
+	blur_field.scrub_started.emit()
+	blur_field.value_scrubbed.emit(10.0)
+	check_eq(a.effects[1]["blur"], 10.0, "scrubbing blur updates live")
+	blur_field.value_committed.emit(20.0)
+	check_eq(a.effects[1]["blur"], 20.0, "scrub end commits")
+	_key(main, KEY_Z, true)
+	check_eq(a.effects[1]["blur"], 4.0, "a whole scrub undoes in one step")
+	pop._fields["opacity"].text = "50"
+	pop._fields["opacity"]._commit_text()
+	check_eq(a.effects[1]["color"], "00000080", "opacity sets the shadow colour's alpha")
+	pop._hex.text = "ff0000"
+	pop._on_hex()
+	check_eq(a.effects[1]["color"], "ff000080", "hex keeps the opacity")
+	pop._behind.button_pressed = true
+	check(a.effects[1]["show_behind"], "show behind transparent areas toggles")
+	section.open_settings(0)
+	await process_frame
+	check(not pop._shadow_box.visible, "blur settings hide shadow values")
+
+	# Canvas renders the effect chains.
+	canvas.queue_redraw()
+	await process_frame
+	await process_frame
+	check(canvas.effects._entries.has(a.id), "canvas builds an effect chain for the layer")
+	check(not canvas.effects._entries.has(b.id), "layers without effects get no chain")
+
+	# Multi-selection.
+	state.set_selection([a.id, b.id])
+	await process_frame
+	check(not pop.visible, "changing the selection closes the popover")
+	check(section._mixed_label.visible, "different effects show as mixed")
+	section.add_effect()
+	check_eq(a.effects.size(), 1, "+ replaces mixed effects")
+	check_eq(a.effects, b.effects, "both layers get the same effects")
+	section.set_values(0, {"y": 8.0})
+	check(a.effects[0]["y"] == 8.0 and b.effects[0]["y"] == 8.0, "edits apply to every selected layer")
+	section.remove_effect(0)
+	check(a.effects.is_empty() and b.effects.is_empty(), "minus removes the effect from both")
+	_key(main, KEY_Z, true)
+	check_eq(b.effects.size(), 1, "removal undoes")
+
+	# Hidden layers and deleted layers drop their chains.
+	state.delete_nodes([a.id])
+	canvas.queue_redraw()
+	await process_frame
+	await process_frame
+	check(not canvas.effects._entries.has(a.id), "deleted layers free their effect chain")
 	main.queue_free()
 	await process_frame
