@@ -67,6 +67,7 @@ func _run() -> void:
 	load("res://tests/library_tests.gd").new(self).run_unit()
 	_test("variants and component properties", func(): load("res://tests/variant_tests.gd").new(self).run())
 	_test("masks, sections and slices", func(): load("res://tests/region_tests.gd").new(self).run())
+	_test("scale tool, selection colors and bulk rename", func(): load("res://tests/editing_tools_tests.gd").new(self).run())
 	_boolean_tests = load("res://tests/boolean_tests.gd").new(self)
 	_boolean_tests.run_unit()
 	await _test_ui()
@@ -96,6 +97,9 @@ func _run() -> void:
 	print("• masks, sections and slices UI")
 	await load("res://tests/region_tests.gd").new(self).run_ui()
 	await _boolean_tests.run_ui()
+	_current = "scale tool, selection colors and bulk rename UI"
+	print("• scale tool, selection colors and bulk rename UI")
+	await load("res://tests/editing_tools_tests.gd").new(self).run_ui()
 	_test("dev mode inspect", func(): load("res://tests/dev_mode_tests.gd").new(self).run())
 	_current = "dev mode UI"
 	print("• dev mode UI")
