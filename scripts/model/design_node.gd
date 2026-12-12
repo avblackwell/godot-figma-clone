@@ -34,6 +34,11 @@ extends RefCounted
 ## sync, so like a line a group stores no rotation of its own: turning it turns
 ## its children. A frame has its own geometry, fill, stroke and rotation, and
 ## can clip its children.
+##
+## A layer's fill is either a solid colour or an image. With an image fill,
+## `fill_image` holds the image's hash in the document's image store and the
+## alpha of `fill` is the image's opacity (its colour is kept for switching
+## back to solid).
 
 const TYPE_RECT := "rect"
 const TYPE_ELLIPSE := "ellipse"
@@ -99,6 +104,12 @@ var corner_radius := 0.0
 var fill := DEFAULT_FILL
 var stroke := Color(0, 0, 0, 0)
 var stroke_width := 1.0
+var fill_image := ""
+var image_mode := ImagePaint.MODE_FILL
+var image_rotation := 0
+var image_scale := 1.0
+## Visible part of the image in crop mode, in image units (0..1).
+var image_crop := Rect2(0, 0, 1, 1)
 ## Polygons: number of corners. Stars: number of points.
 var point_count := DEFAULT_POLYGON_POINTS
 ## Stars: inner radius as a fraction of the outer radius (0..1).
@@ -121,6 +132,9 @@ var flip_y := false
 var parent_id := ""
 ## Frames only: hide the parts of children outside the frame.
 var clip_content := true
+## Export settings shown in the design panel's Export section. Each entry is a
+## dictionary as made by DesignExporter.make_setting().
+var export_settings: Array = []
 
 # Text layers only.
 var text := ""
@@ -189,6 +203,8 @@ func is_arrow() -> bool:
 
 ## Icon name for this layer in the layers panel.
 func get_icon() -> String:
+	if has_image_fill():
+		return "image"
 	return "arrow" if is_arrow() else type
 
 
@@ -252,6 +268,19 @@ func is_frame() -> bool:
 
 func is_group() -> bool:
 	return type == TYPE_GROUP
+
+
+func has_fill() -> bool:
+	return type != TYPE_LINE and (fill_image != "" or fill.a > 0.0)
+
+
+func has_image_fill() -> bool:
+	return accepts_image_fill() and fill_image != ""
+
+
+## Text and lines have no area for an image (groups have no fill at all).
+func accepts_image_fill() -> bool:
+	return not (type in [TYPE_LINE, TYPE_TEXT, TYPE_GROUP])
 
 
 func get_end() -> Vector2:
@@ -672,6 +701,11 @@ func to_dict() -> Dictionary:
 		"height": size.y,
 		"corner_radius": corner_radius,
 		"fill": fill.to_html(true),
+		"fill_image": fill_image,
+		"image_mode": image_mode,
+		"image_rotation": image_rotation,
+		"image_scale": image_scale,
+		"image_crop": [image_crop.position.x, image_crop.position.y, image_crop.size.x, image_crop.size.y],
 		"stroke": stroke.to_html(true),
 		"stroke_width": stroke_width,
 		"point_count": point_count,
@@ -686,6 +720,7 @@ func to_dict() -> Dictionary:
 		"flip_y": flip_y,
 		"parent_id": parent_id,
 		"clip_content": clip_content,
+		"exports": export_settings.duplicate(true),
 	}
 	if type == TYPE_VECTOR:
 		d["points"] = _path_to_array()
@@ -717,6 +752,8 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		type = str(data["type"])
 	if data.has("name"):
 		name = str(data["name"])
+	if data.has("exports"):
+		export_settings = DesignExporter.normalize_settings(data["exports"])
 	if data.has("x"):
 		position.x = float(data["x"])
 	if data.has("y"):
@@ -729,6 +766,17 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		corner_radius = maxf(0.0, float(data["corner_radius"]))
 	if data.has("fill"):
 		fill = parse_color(data["fill"], fill)
+	if data.has("fill_image"):
+		fill_image = str(data["fill_image"]) if data["fill_image"] != null else ""
+	if data.has("image_mode"):
+		var mode := str(data["image_mode"])
+		image_mode = mode if ImagePaint.MODES.has(mode) else ImagePaint.MODE_FILL
+	if data.has("image_rotation"):
+		image_rotation = posmod(snappedi(int(data["image_rotation"]), 90), 360)
+	if data.has("image_scale"):
+		image_scale = maxf(ImagePaint.MIN_TILE_SCALE, float(data["image_scale"]))
+	if data.has("image_crop"):
+		image_crop = _parse_crop(data["image_crop"])
 	if data.has("stroke"):
 		stroke = parse_color(data["stroke"], stroke)
 	if data.has("stroke_width"):
@@ -875,6 +923,16 @@ func clone_with_new_id() -> DesignNode:
 	var copy := DesignNode.from_dict(to_dict())
 	copy.id = generate_id()
 	return copy
+
+
+static func _parse_crop(value: Variant) -> Rect2:
+	if value is Rect2:
+		return value
+	if value is Array and value.size() == 4:
+		var r := Rect2(float(value[0]), float(value[1]), float(value[2]), float(value[3]))
+		if r.size.x > 0.0 and r.size.y > 0.0:
+			return r
+	return Rect2(0, 0, 1, 1)
 
 
 static func _parse_cap(value: Variant) -> String:

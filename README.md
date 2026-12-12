@@ -30,7 +30,9 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 - **Pages:** a Pages section above the layers. Add a page with +, click to switch, double-click to rename, drag to reorder, right-click to duplicate or delete, and Page Up / Page Down to step through pages. Each page has its own layers, background, selection and view position. Collapse the section to just the open page's name, or drag its bottom edge to resize it. Layers copy and paste between pages, and undo returns to the page an edit was made on.
 - **Layers panel:** frontmost first, with children indented under their frame or group and arrows to expand or collapse them (selecting a nested layer on the canvas reveals it). Rename by double-click, drag to reorder, drop onto the middle of a frame or group row to move layers into it, hover to show and toggle visibility and lock.
 - **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection (X and Y measured from the parent frame; for one rotated layer, X/Y is its turned top-left corner and W/H its own size), rotation, opacity, corner radius, point count and star ratio, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
+- **Images:** place images from the file picker (Ctrl + Shift + K, or the shape tool menu), by dragging files onto the window, or by pasting an image. With the place tool, click to drop each image at its natural size, drag to size it (proportions kept), or click a shape to fill it with the image. An image is a fill on a layer: the fill swatch opens a Solid / Image editor with Fill, Fit, Crop and Tile modes, tile scale, 90° rotation and Replace image. Double-click an image layer (or use Adjust crop) to move and scale the image inside it; Esc or Enter finishes. Images are stored once per document, inside the `.gdesign` file, and travel with copy and paste.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
+- **Export:** an Export section at the bottom of the design panel adds export settings to the selected layers (or the page when nothing is selected), each with a scale (`0.5x` to `4x`, any typed multiplier, or a fixed width or height such as `512w`), a file-name suffix and a format (PNG, JPG or SVG). The Export button writes every selected layer with its own settings; File ▸ Export… (Ctrl+Shift+E) lists everything on the page that has export settings. Settings are saved with the file and undoable. Every layer type exports: frames clip their children, groups export their children, rotation and flips are kept, text goes out as outlines, and image fills are embedded. Layer exports include strokes and have a transparent background; page exports include the page background.
 - **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt. Files saved before pages existed open as a single page.
 
 ## Keyboard shortcuts
@@ -42,6 +44,7 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Move / Hand tool | V / H |
 | Frame | F or A |
 | Rectangle / Ellipse / Line / Arrow | R / O / L / Shift + L |
+| Place image | Ctrl + Shift + K |
 | Pen / Pencil | P / Shift + P |
 | Edit points / stop editing | Enter / Enter or Esc |
 | Text tool / edit selected text | T / Enter |
@@ -72,17 +75,20 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Minimize UI / Hide UI | Shift + \\ / Ctrl + \\ |
 | New tab / Close tab / Next tab | Ctrl + N / Ctrl + W / Ctrl + Tab |
 | New / Open / Save / Save as | Ctrl + N / O / S / Shift + S |
+| Export… | Ctrl + Shift + E |
 
 ## Project layout
 
 ```
 scripts/model/      DesignNode (a layer), DesignPage (one page's layer tree), DesignDocument
-                    (pages, file format), TextLayout (line wrapping, carets), FontLibrary (fonts),
+                    (pages, image store, file format), ImagePaint (image fill geometry),
+                    TextLayout (line wrapping, carets), FontLibrary (fonts),
                     PathGeometry (bezier math)
+scripts/export/     DesignExporter: export settings, SVG writer, PNG/JPG rasterizing
 scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state;
                     TextEditSession: editing a text layer on the canvas
 assets/fonts/       Inter, bundled under the SIL Open Font License
-scripts/ui/         CanvasView, PathTools (pen, pencil, point editing), PagesPanel, LayersPanel, PropertiesPanel, NumberField, theme and icons
+scripts/ui/         CanvasView, PathTools (pen, pencil, point editing), PagesPanel, LayersPanel, PropertiesPanel, ExportSection, ExportDialog, NumberField, theme and icons
 scripts/main.gd     Window layout, menus, shortcuts, dialogs
 tests/run_tests.gd  Headless tests (model, undo, and a scripted UI session)
 tools/screenshot.gd Renders the screenshot above
@@ -99,6 +105,8 @@ godot --headless --path . --script res://tests/run_tests.gd
 
 The same commands run in GitHub Actions on every pull request.
 
+Export writes every layer as SVG and rasterizes PNG and JPG from that SVG with Godot's built-in SVG renderer, so bitmap and vector output match and export works without a GPU (the tests run it headless). A new layer type exports by adding a branch to `DesignExporter.node_to_svg()` (or `_geometry()` for a closed shape) and, if it paints outside its box, to `render_bounds()`.
+
 ## Not built yet
 
-Auto layout and constraints, boolean operations, mixed styles inside one text layer, text decoration and case, images, components, export, and real-time collaboration.
+Auto layout and constraints, boolean operations, mixed styles inside one text layer, text decoration and case, image adjustments (exposure, contrast and so on), components, and real-time collaboration.

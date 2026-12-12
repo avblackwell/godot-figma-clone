@@ -6,6 +6,8 @@ extends Control
 
 ## The document name or unsaved-changes state changed.
 signal title_changed
+## The Export section asked to export these targets (see DesignExporter).
+signal export_requested(targets: Array)
 
 const RAIL_WIDTH := 48.0
 
@@ -114,7 +116,10 @@ func run_command(command: String) -> void:
 		"cut":
 			state.cut_selected()
 		"paste":
-			state.paste()
+			# Layers copied in the editor win; otherwise an image on the
+			# system clipboard is placed in the middle of the view.
+			if state.clipboard_has_layers() or not state.paste_clipboard_image(canvas.get_view_center()):
+				state.paste()
 		"duplicate":
 			state.duplicate_selected()
 		"delete":
@@ -376,6 +381,8 @@ func _build() -> void:
 	layers.setup(state)
 	pages.setup(state)
 	properties.setup(state)
+	properties.export_section.export_requested.connect(func(t): export_requested.emit(t))
+	properties.crop_requested.connect(canvas.begin_crop_edit)
 
 	_context_menu = Commands.make_menu([], _send)
 	add_child(_context_menu)
@@ -394,7 +401,7 @@ func _header_margin() -> MarginContainer:
 func _main_menu() -> PopupMenu:
 	var menu := PopupMenu.new()
 	for entry in [
-		["File", ["new", "open", "-", "save", "save_as", "-", "close_tab", "quit"]],
+		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "export", "-", "close_tab", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui"]],
 		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_bigger", "text_smaller"]],
@@ -451,7 +458,7 @@ func _build_file_header() -> Control:
 	_subtitle_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	titles.add_child(_subtitle_label)
 	title_button.add_child(titles)
-	var file_menu := Commands.make_menu(["new", "open", "-", "save", "save_as", "-", "close_tab"], _send)
+	var file_menu := Commands.make_menu(["new", "open", "-", "save", "save_as", "-", "export", "-", "close_tab"], _send)
 	title_button.add_child(file_menu)
 	title_button.pressed.connect(func(): _popup_below(file_menu, title_button))
 	row.add_child(title_button)
@@ -540,6 +547,9 @@ func _build_toolbar() -> PanelContainer:
 	# The menu marks the shape the button currently shows.
 	for i in _shape_menu.item_count:
 		_shape_menu.set_item_as_radio_checkable(i, true)
+	_shape_menu.add_separator()
+	_shape_menu.add_item(Commands.label("tool_image"), -1, Commands.accel("tool_image"))
+	_shape_menu.set_item_metadata(_shape_menu.item_count - 1, "tool_image")
 	var shape_menu := _shape_menu
 	shape_more.add_child(shape_menu)
 	shape_more.pressed.connect(func(): _popup_above(shape_menu, _shape_button))
@@ -684,7 +694,7 @@ func _update_tool_buttons() -> void:
 	_pen_button.icon_name = "pencil" if pencil else "pen"
 	_pen_button.tooltip_text = "Pencil (Shift+P)" if pencil else "Pen (P)"
 	_pen_button.active = t == AppState.Tool.PEN or t == AppState.Tool.PENCIL
-	_shape_button.active = t in AppState.SHAPE_TOOLS
+	_shape_button.active = t in AppState.SHAPE_TOOLS or t == AppState.Tool.IMAGE
 	_frame_button.active = t == AppState.Tool.FRAME
 	_text_button.active = t == AppState.Tool.TEXT
 

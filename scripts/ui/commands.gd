@@ -16,6 +16,7 @@ static func table() -> Dictionary:
 			"open": ["Open…", c | KEY_O],
 			"save": ["Save", c | KEY_S],
 			"save_as": ["Save as…", c | s | KEY_S],
+			"export": ["Export…", c | s | KEY_E],
 			"close_tab": ["Close tab", c | KEY_W],
 			"next_tab": ["Next tab", c | KEY_TAB],
 			"previous_tab": ["Previous tab", c | s | KEY_TAB],
@@ -70,6 +71,7 @@ static func table() -> Dictionary:
 			"tool_rect": ["Rectangle", KEY_R],
 			"tool_ellipse": ["Ellipse", KEY_O],
 			"tool_line": ["Line", KEY_L],
+			"tool_image": ["Place image…", c | s | KEY_K],
 			"tool_arrow": ["Arrow", s | KEY_L],
 			"tool_polygon": ["Polygon", 0],
 			"tool_star": ["Star", 0],
@@ -148,6 +150,8 @@ static func for_event(k: InputEventKey) -> String:
 				return "save_as" if shift else "save"
 			KEY_O:
 				return "open"
+			KEY_E:
+				return "export" if shift else ""
 			KEY_N:
 				return "new"
 			KEY_W:
@@ -168,7 +172,9 @@ static func for_event(k: InputEventKey) -> String:
 				return "select_all"
 			KEY_F:
 				return "find"
-			KEY_K, KEY_SLASH:
+			KEY_K:
+				return "tool_image" if shift else "quick_actions"
+			KEY_SLASH:
 				return "quick_actions"
 			KEY_EQUAL, KEY_PLUS, KEY_KP_ADD:
 				return "zoom_in"
