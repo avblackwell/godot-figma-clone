@@ -136,6 +136,16 @@ var _crop_id := ""
 var _ci: CanvasItem = self
 var _content: CanvasContent
 var _gradient: GradientHandles
+## Prototype connections, flow tags and the connection handle.
+var prototype_overlay: PrototypeOverlay
+## True while the Prototype tab is open: the canvas shows connections.
+var prototype_mode := false:
+	set(v):
+		prototype_mode = v
+		queue_redraw()
+## Present mode: draw only this top-level frame (and what is in it), with
+## no page background, overlays or editing.
+var present_root_id := ""
 var _crop_shown := Rect2()
 
 
@@ -143,6 +153,7 @@ func setup(p_state: AppState) -> void:
 	state = p_state
 	_content = CanvasContent.new(self)
 	_gradient = GradientHandles.new(self)
+	prototype_overlay = PrototypeOverlay.new(self)
 	state.paint_focus_changed.connect(queue_redraw)
 	effects = EffectsRenderer.new()
 	effects.name = "Effects"
@@ -308,6 +319,10 @@ func _view_updated() -> void:
 # --- Input ------------------------------------------------------------------
 
 func _gui_input(event: InputEvent) -> void:
+	if prototype_mode and _drag == Drag.NONE and prototype_overlay.handle_input(event):
+		queue_redraw()
+		accept_event()
+		return
 	if _drag == Drag.NONE and _gradient.handle_input(event):
 		queue_redraw()
 		accept_event()
@@ -1426,11 +1441,15 @@ func _draw() -> void:
 	# The background and layers are drawn by CanvasContent's surfaces, which
 	# sit behind this control; everything drawn here is overlay.
 	_content.update()
+	if present_root_id != "":
+		return
 	_draw_frame_labels(state.document.get_child_map()[""])
 	if show_pixel_grid and zoom >= PIXEL_GRID_MIN_ZOOM:
 		_draw_pixel_grid()
 	_draw_overlay()
 	_gradient.draw()
+	if prototype_mode:
+		prototype_overlay.draw()
 	if show_rulers:
 		_draw_rulers()
 

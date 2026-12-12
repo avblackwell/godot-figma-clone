@@ -900,6 +900,16 @@ static func _copy_dicts(data: Array, parent_id: String, offset: Vector2) -> Arra
 		node.id = new_ids[str(d.get("id", ""))]
 		node.parent_id = new_ids.get(node.parent_id, parent_id)
 		node.position += offset
+		# Interactions that point inside the copied layers point at the
+		# copies; a copy is never another flow starting point.
+		if not node.interactions.is_empty():
+			var list := node.interactions.duplicate(true)
+			for i in list:
+				if new_ids.has(i["destination"]):
+					i["destination"] = new_ids[i["destination"]]
+			node.interactions = list
+		node.flow_name = ""
+		node.flow_description = ""
 		out.append(node)
 	return out
 
@@ -2099,3 +2109,142 @@ func _keep_cut_component_ids(copies: Array) -> void:
 	for c in copies:
 		if rename.has(c.id):
 			c.id = rename[c.id]
+
+
+# --- Prototype --------------------------------------------------------------
+
+## The top-level frame `id` sits in (or the layer itself when it is one), or
+## null for layers outside frames.
+func top_frame_of(id: String) -> DesignNode:
+	var node := document.get_node_by_id(id)
+	if node == null:
+		return null
+	var ancestors := document.get_ancestors(id)
+	var top: DesignNode = ancestors[ancestors.size() - 1] if not ancestors.is_empty() else node
+	return top if top.is_frame() and top.parent_id == "" else null
+
+
+## Top-level frames on the active page in reading order: rows top to
+## bottom, left to right within a row (the order Present mode steps through).
+func get_screens() -> Array:
+	var frames := document.get_children("").filter(func(n): return n.is_frame() and n.visible)
+	return PrototypePlayer.reading_order(frames)
+
+
+## Flow starting points on the active page, in layer order (back to front).
+func get_flows() -> Array:
+	return document.get_children("").filter(func(n): return n.is_frame() and n.flow_name != "")
+
+
+func _next_flow_name() -> String:
+	var highest := 0
+	for f in get_flows():
+		var parts: PackedStringArray = f.flow_name.split(" ")
+		if parts.size() == 2 and parts[0] == "Flow" and parts[1].is_valid_int():
+			highest = maxi(highest, parts[1].to_int())
+	return "Flow %d" % (highest + 1)
+
+
+## Makes a top-level frame a flow starting point.
+func add_flow_start(frame_id: String) -> void:
+	var frame := document.get_node_by_id(frame_id)
+	if frame == null or not frame.is_frame() or frame.parent_id != "" or frame.flow_name != "":
+		return
+	set_props([frame_id], {"flow_name": _next_flow_name(), "flow_description": ""}, "Add flow starting point")
+
+
+func remove_flow_start(frame_id: String) -> void:
+	set_props([frame_id], {"flow_name": "", "flow_description": ""}, "Remove flow starting point")
+
+
+func rename_flow(frame_id: String, new_name: String) -> void:
+	var n := new_name.strip_edges()
+	var frame := document.get_node_by_id(frame_id)
+	if frame == null or n == "" or n == frame.flow_name:
+		return
+	set_props([frame_id], {"flow_name": n}, "Rename flow")
+
+
+## Changes the Present mode device or background of the active page.
+func set_prototype_settings(props: Dictionary, action := "Change prototype settings") -> void:
+	var before := document.current_page.prototype_dict()
+	var after := before.duplicate()
+	after.merge(props, true)
+	var scratch := DesignPage.new()
+	scratch.apply_prototype_dict(after)
+	after = scratch.prototype_dict()
+	if after == before:
+		return
+	undo_redo.create_action(action)
+	undo_redo.add_do_method(on_page(document.set_prototype_settings.bind(after)))
+	undo_redo.add_undo_method(on_page(document.set_prototype_settings.bind(before)))
+	undo_redo.commit_action()
+
+
+## Replaces the interaction list of every editable selected layer with
+## fn(list) (fn gets a deep copy) as one undo step.
+func edit_interactions(fn: Callable, action: String, merge := false, ids: Array = []) -> void:
+	var targets := ids if not ids.is_empty() else get_editable_ids()
+	var before := snapshot(targets)
+	var after := {}
+	for id in before:
+		var data: Dictionary = before[id].duplicate()
+		var list: Array = data.get("interactions", []).duplicate(true)
+		var result: Variant = fn.call(list)
+		data["interactions"] = Prototype.normalize_list(result if result is Array else list)
+		after[id] = data
+	commit_props(action, before, after, false, merge)
+
+
+func add_interaction(interaction: Dictionary, ids: Array = []) -> void:
+	edit_interactions(func(list): list.append(Prototype.normalize(interaction)); return list, "Add interaction", false, ids)
+
+
+func set_interaction(index: int, interaction: Dictionary, action := "Change interaction", merge := false) -> void:
+	var fn := func(list: Array) -> Array:
+		if index >= 0 and index < list.size():
+			list[index] = Prototype.normalize(interaction)
+		return list
+	edit_interactions(fn, action, merge)
+
+
+func remove_interaction(index: int) -> void:
+	var fn := func(list: Array) -> Array:
+		if index >= 0 and index < list.size():
+			list.remove_at(index)
+		return list
+	edit_interactions(fn, "Remove interaction")
+
+
+## Connects `source_id` to the frame `dest_id`, as dragging a connection on
+## the canvas does: the layer's first click interaction that shows a frame
+## gets the new destination, otherwise an On click, Navigate to interaction
+## is added. Returns false when the layers cannot be connected.
+func connect_layers(source_id: String, dest_id: String) -> bool:
+	var source := document.get_node_by_id(source_id)
+	var dest := document.get_node_by_id(dest_id)
+	if source == null or dest == null or not dest.is_frame() or source_id == dest_id:
+		return false
+	var list := source.interactions.duplicate(true)
+	for i in list.size():
+		if list[i]["trigger"] == Prototype.ON_CLICK and Prototype.FRAME_ACTIONS.has(list[i]["action"]):
+			list[i]["destination"] = dest_id
+			edit_interactions(func(_l): return list, "Change connection", false, [source_id])
+			return true
+	edit_interactions(func(l): l.append(Prototype.create(dest_id)); return l, "Add connection", false, [source_id])
+	return true
+
+
+## Where Present mode starts: the top-level frame of the selection, else
+## the first flow's frame, else the first frame in reading order. "" when
+## the page has no frames.
+func present_start_frame() -> String:
+	for id in selection:
+		var top := top_frame_of(id)
+		if top and top.visible:
+			return top.id
+	var flows := get_flows().filter(func(n): return n.visible)
+	if not flows.is_empty():
+		return flows[0].id
+	var screens := get_screens()
+	return screens[0].id if not screens.is_empty() else ""

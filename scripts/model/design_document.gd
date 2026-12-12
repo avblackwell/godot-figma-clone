@@ -468,6 +468,12 @@ func set_background(color: Color) -> void:
 	changed.emit()
 
 
+## Sets the active page's Present mode settings (see DesignPage).
+func set_prototype_settings(data: Dictionary) -> void:
+	current_page.apply_prototype_dict(data)
+	changed.emit()
+
+
 ## Deepest visible, unlocked layer under `point`, front to back. Children of
 ## a clipping frame only count inside the frame. Groups are never returned
 ## themselves, only their children; frames are returned when the point is on
@@ -1039,7 +1045,7 @@ func _sync_instance(inst: DesignNode, main: DesignNode, main_data: Array) -> voi
 		return
 	# The instance itself: everything but its place, turn and overrides.
 	var root: Dictionary = main_data[0].duplicate()
-	for k in ["id", "x", "y", "rotation", "flip_x", "flip_y", "parent_id", "component_role", "component_id", "source_id", "overrides", "visible", "locked", "exports"]:
+	for k in ["id", "x", "y", "rotation", "flip_x", "flip_y", "parent_id", "component_role", "component_id", "source_id", "overrides", "visible", "locked", "exports", "flow_name", "flow_description"]:
 		root.erase(k)
 	for k in inst.overrides:
 		root.erase(k)
