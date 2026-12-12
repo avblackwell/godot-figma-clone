@@ -370,6 +370,38 @@ func set_background(color: Color, before: Color, already_applied := false) -> vo
 	undo_redo.commit_action(not already_applied)
 
 
+## Aligns the editable selection to its own bounding box.
+## mode: left, hcenter, right, top, vcenter, bottom.
+func align_selection(mode: String) -> void:
+	var ids := get_editable_ids()
+	if ids.size() < 2:
+		return
+	var bounds := get_selection_bounds()
+	var before := snapshot(ids)
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		var r := Rect2(float(d["x"]), float(d["y"]), float(d["width"]), float(d["height"])).abs()
+		var shift := Vector2.ZERO
+		match mode:
+			"left":
+				shift.x = bounds.position.x - r.position.x
+			"hcenter":
+				shift.x = bounds.get_center().x - r.get_center().x
+			"right":
+				shift.x = bounds.end.x - r.end.x
+			"top":
+				shift.y = bounds.position.y - r.position.y
+			"vcenter":
+				shift.y = bounds.get_center().y - r.get_center().y
+			"bottom":
+				shift.y = bounds.end.y - r.end.y
+		d["x"] = roundf(float(d["x"]) + shift.x)
+		d["y"] = roundf(float(d["y"]) + shift.y)
+		after[id] = d
+	commit_props("Align " + mode, before, after)
+
+
 # --- Layer order ------------------------------------------------------------
 
 func set_order(new_order: Array, action := "Reorder layers") -> void:

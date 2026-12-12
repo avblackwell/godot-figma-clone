@@ -10,6 +10,10 @@ var _rows := {}
 var _rebuild_queued := false
 var _drop_row: LayerRow
 var _drop_side := 0
+var _title: Label
+var _search: LineEdit
+var _filter := ""
+var _empty_hint: Label
 
 
 func setup(p_state: AppState) -> void:
@@ -20,11 +24,32 @@ func setup(p_state: AppState) -> void:
 	header.add_theme_constant_override("margin_left", 16)
 	header.add_theme_constant_override("margin_top", 10)
 	header.add_theme_constant_override("margin_bottom", 6)
-	var title := Label.new()
-	title.text = "Layers"
-	title.theme_type_variation = "SectionLabel"
-	header.add_child(title)
+	header.add_theme_constant_override("margin_right", 12)
+	var header_box := VBoxContainer.new()
+	header.add_child(header_box)
+	_title = Label.new()
+	_title.text = "Layers"
+	_title.theme_type_variation = "SectionLabel"
+	header_box.add_child(_title)
+	_search = LineEdit.new()
+	_search.placeholder_text = "Find layers"
+	_search.clear_button_enabled = true
+	_search.visible = false
+	_search.text_changed.connect(set_filter)
+	_search.gui_input.connect(func(e):
+		if e is InputEventKey and e.pressed and e.keycode == KEY_ESCAPE:
+			show_search(false))
+	header_box.add_child(_search)
 	add_child(header)
+	_empty_hint = Label.new()
+	_empty_hint.theme_type_variation = "SecondaryLabel"
+	_empty_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_empty_hint.custom_minimum_size = Vector2(0, 0)
+	var hint_margin := MarginContainer.new()
+	hint_margin.add_theme_constant_override("margin_left", 16)
+	hint_margin.add_theme_constant_override("margin_right", 16)
+	hint_margin.add_child(_empty_hint)
+	add_child(hint_margin)
 
 	_scroll = ScrollContainer.new()
 	_scroll.size_flags_vertical = SIZE_EXPAND_FILL
@@ -75,12 +100,53 @@ func _rebuild() -> void:
 		var row := LayerRow.new(self, nodes[i].id)
 		_list.add_child(row)
 		_rows[nodes[i].id] = row
+	_apply_filter()
+
+
+## Find mode: a search field that filters the list by layer name.
+func show_search(on: bool) -> void:
+	_search.visible = on
+	_title.visible = not on
+	if on:
+		_search.grab_focus()
+		_search.select_all()
+	else:
+		_search.text = ""
+		set_filter("")
+
+
+func is_searching() -> bool:
+	return _search.visible
+
+
+func set_filter(text: String) -> void:
+	_filter = text.strip_edges().to_lower()
+	_apply_filter()
+
+
+func _apply_filter() -> void:
+	var shown := 0
+	for id in _rows:
+		var node := state.document.get_node_by_id(id)
+		var row: LayerRow = _rows[id]
+		row.visible = _filter == "" or (node and node.name.to_lower().contains(_filter))
+		if row.visible:
+			shown += 1
+	if state.document.get_node_count() == 0:
+		_empty_hint.text = "Draw a shape with the tools at the bottom, or press R, O or L."
+	elif shown == 0:
+		_empty_hint.text = "No layers match \"%s\"." % _filter
+	else:
+		_empty_hint.text = ""
+	_empty_hint.get_parent().visible = _empty_hint.text != ""
 
 
 func _on_node_changed(id: String) -> void:
 	var row: LayerRow = _rows.get(id)
 	if row:
 		row.queue_redraw()
+		if _filter != "":
+			_apply_filter()
 
 
 func _on_selection_changed() -> void:
