@@ -505,7 +505,7 @@ func _begin_move(mb: InputEventMouseButton) -> void:
 ## Top-level frames with children act like artboards: clicking their empty
 ## background does not grab them.
 func _is_see_through_frame(node: DesignNode) -> bool:
-	return node.is_frame() and node.parent_id == "" and not state.document.get_children(node.id).is_empty()
+	return node.is_frame() and not node.is_instance() and node.parent_id == "" and not state.document.get_children(node.id).is_empty()
 
 
 func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
@@ -577,7 +577,8 @@ func _finish_drag() -> void:
 			if was_active:
 				_reparent_dragged()
 				state.commit_structure("Duplicate" if _duplicating else "Move", _structure_before)
-				state.set_selection(_roots)
+				if not _roots.is_empty():
+					state.set_selection(_roots)
 		Drag.RESIZE:
 			if was_active:
 				state.commit_props("Resize", _before, state.snapshot(_before.keys()), true)
@@ -1211,11 +1212,24 @@ func _adopt_enclosed(frame: DesignNode) -> void:
 
 # --- Frame labels -----------------------------------------------------------
 
+## Components, instances and the layers inside them are outlined in the
+## component colour.
+func _outline_color(node: DesignNode) -> Color:
+	if node.is_component() or node.is_instance() or state.document.is_inside_instance(node.id):
+		return UiTheme.COMPONENT
+	return ACCENT
+
+
+## Width of the icon in front of a component's or instance's name label.
+func _label_icon_width(frame: DesignNode) -> float:
+	return FRAME_LABEL_SIZE + 3.0 if frame.is_component() or frame.is_instance() else 0.0
+
+
 ## Name labels above top-level frames, in screen space.
 func _frame_label_rect(frame: DesignNode) -> Rect2:
 	var font := get_theme_default_font()
 	var r := _bounds_to_screen(frame.get_bounds())
-	var text_w := font.get_string_size(frame.name, HORIZONTAL_ALIGNMENT_LEFT, -1, FRAME_LABEL_SIZE).x
+	var text_w := font.get_string_size(frame.name, HORIZONTAL_ALIGNMENT_LEFT, -1, FRAME_LABEL_SIZE).x + _label_icon_width(frame)
 	var h := font.get_height(FRAME_LABEL_SIZE)
 	var w := minf(text_w, maxf(r.size.x, 24.0))
 	return Rect2(Vector2(r.position.x, r.position.y - FRAME_LABEL_GAP - h), Vector2(w, h))
@@ -1485,7 +1499,11 @@ func _draw_frame_labels(roots: Array) -> void:
 		var r := _frame_label_rect(node)
 		var selected := state.is_selected(node.id)
 		var color := ACCENT if selected or node.id == _hover_id else UiTheme.TEXT_SECONDARY
-		draw_string(font, r.position + Vector2(0, font.get_ascent(FRAME_LABEL_SIZE)), node.name, HORIZONTAL_ALIGNMENT_LEFT, r.size.x, FRAME_LABEL_SIZE, color, TextServer.JUSTIFICATION_NONE)
+		var icon_w := _label_icon_width(node)
+		if icon_w > 0.0:
+			color = UiTheme.COMPONENT
+			Icons.draw(self, node.get_icon(), Rect2(r.position + Vector2(0, (r.size.y - FRAME_LABEL_SIZE) * 0.5), Vector2(FRAME_LABEL_SIZE, FRAME_LABEL_SIZE)), color)
+		draw_string(font, r.position + Vector2(icon_w, font.get_ascent(FRAME_LABEL_SIZE)), node.name, HORIZONTAL_ALIGNMENT_LEFT, maxf(r.size.x - icon_w, 1.0), FRAME_LABEL_SIZE, color, TextServer.JUSTIFICATION_NONE)
 
 
 func _draw_vector(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
@@ -1619,7 +1637,7 @@ func _draw_overlay() -> void:
 	elif _hover_id != "" and _drag == Drag.NONE and not state.is_selected(_hover_id):
 		var hovered := state.document.get_node_by_id(_hover_id)
 		if hovered and hovered.visible:
-			_draw_outline(hovered, ACCENT, 2.0)
+			_draw_outline(hovered, _outline_color(hovered), 2.0)
 	var moving := (_drag == Drag.MOVE or _drag == Drag.ROTATE) and _drag_active
 	if _drag == Drag.MOVE and _drag_active and _drop_target_id != "":
 		var target := state.document.get_node_by_id(_drop_target_id)
@@ -1627,7 +1645,7 @@ func _draw_overlay() -> void:
 			_draw_outline(target, ACCENT, 1.0)
 	for node in state.get_selected_nodes():
 		if node.visible:
-			_draw_outline(node, ACCENT, 1.0)
+			_draw_outline(node, _outline_color(node), 1.0)
 	var ids := state.get_editable_ids()
 	if not ids.is_empty() and _crop_id == "":
 		var bounds := state.get_selection_bounds()
@@ -1923,6 +1941,19 @@ func _layer_rect_to_screen(node: DesignNode, r: Rect2) -> PackedVector2Array:
 ## A screen point in the layer's unrotated box space.
 func _screen_to_layer(node: DesignNode, screen: Vector2) -> Vector2:
 	return node.get_transform().affine_inverse() * screen_to_world(screen)
+
+
+# --- Dropping components from the Assets panel --------------------------------
+
+func _can_drop_data(_at_position: Vector2, data: Variant) -> bool:
+	return data is Dictionary and data.get("type") == "design_component"
+
+
+func _drop_data(at_position: Vector2, data: Variant) -> void:
+	var world := screen_to_world(at_position).round()
+	var frame := state.frame_at(world)
+	state.create_instance(str(data.get("id", "")), world, frame.id if frame else "")
+	grab_focus()
 
 
 ## Screen position for dropping or pasting: the pointer if it is over the

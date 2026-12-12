@@ -54,14 +54,15 @@ func _draw() -> void:
 		return
 	var selected := panel.state.is_selected(node_id)
 	var r := Rect2(Vector2(6, 1), size - Vector2(12, 2))
+	var linked := node.is_component() or node.is_instance()
 	if selected:
-		draw_style_box(UiTheme.box(UiTheme.ACCENT_SOFT, 5), r)
+		draw_style_box(UiTheme.box(UiTheme.COMPONENT_SOFT if linked else UiTheme.ACCENT_SOFT, 5), r)
 	elif panel.is_inside_selection(node_id):
 		draw_style_box(UiTheme.box(Color(UiTheme.ACCENT_SOFT, 0.45), 0), Rect2(Vector2(6, 0), size - Vector2(12, 0)))
 	elif _hovered:
 		draw_style_box(UiTheme.box(UiTheme.HOVER, 5), r)
 	var dim := 0.4 if not node.visible else 1.0
-	var icon_color := Color(UiTheme.TEXT_SECONDARY, dim)
+	var icon_color := Color(UiTheme.COMPONENT if linked else UiTheme.TEXT_SECONDARY, dim)
 	var x := _indent()
 	if has_children:
 		Icons.draw(self, "chevron_down" if panel.is_expanded(node_id) else "chevron_right", _arrow_rect(), UiTheme.TEXT_SECONDARY)
@@ -71,7 +72,7 @@ func _draw() -> void:
 		var fs := get_theme_font_size("font_size", "Label")
 		var y := (size.y - font.get_height(fs)) * 0.5 + font.get_ascent(fs)
 		var max_w := size.x - (x + 40) - 60
-		draw_string(font, Vector2(x + 40, y), node.name, HORIZONTAL_ALIGNMENT_LEFT, max_w, fs, Color(UiTheme.TEXT, dim))
+		draw_string(font, Vector2(x + 40, y), node.name, HORIZONTAL_ALIGNMENT_LEFT, max_w, fs, Color(UiTheme.COMPONENT if linked else UiTheme.TEXT, dim))
 	if _hovered or node.locked:
 		Icons.draw(self, "lock" if node.locked else "unlock", _lock_rect(), UiTheme.TEXT if _hovered else UiTheme.TEXT_SECONDARY)
 	if _hovered or not node.visible:
@@ -130,7 +131,7 @@ func _can_drop_data(at_position: Vector2, data: Variant) -> bool:
 ## Above or below the row; the middle of a frame or group row means "into".
 func _drop_zone(at_position: Vector2) -> int:
 	var node := _node()
-	if node and node.is_container() and at_position.y > size.y * 0.25 and at_position.y < size.y * 0.75:
+	if node and node.is_container() and not node.is_instance() and not panel.state.document.is_inside_instance(node_id) and at_position.y > size.y * 0.25 and at_position.y < size.y * 0.75:
 		return DROP_INTO
 	return -1 if at_position.y < size.y * 0.5 else 1
 

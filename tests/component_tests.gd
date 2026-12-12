@@ -502,3 +502,88 @@ func _test_transformed_instances() -> void:
 	for i in 4:
 		same = same and corners_before[i].distance_to(corners_after[i]) < 0.01
 	check(same, "sync keeps layers where the rotated instance shows them")
+
+
+# --- UI -------------------------------------------------------------------------
+
+func run_ui() -> void:
+	var main: Control = load("res://main.tscn").instantiate()
+	t.root.add_child(main)
+	await t.process_frame
+	await t.process_frame
+	var canvas: CanvasView = main.canvas
+	var state: AppState = main.state
+	var o := canvas.world_to_screen(Vector2.ZERO)
+
+	# Draw a rectangle and make it a component with Ctrl+Alt+K.
+	state.set_tool(AppState.Tool.RECT)
+	t._drag(canvas, o + Vector2(20, 20), o + Vector2(120, 80))
+	var rect_id: String = state.selection[0]
+	check(t._key(main, KEY_K, true, false, true), "Ctrl+Alt+K handled")
+	var comp := state.document.get_node_by_id(state.selection[0])
+	check(comp != null and comp.is_component(), "component made from the canvas")
+	await t.process_frame
+	var row: LayerRow = main.layers.get_row(comp.id)
+	check(row != null, "component has a layer row")
+	check_eq(main.properties.component_section.get_kind(), "component", "design panel shows the component section")
+	check_eq(main.properties._title.text, "Component", "design panel title")
+
+	# Copy and paste makes an instance; nudge it away.
+	t._key(main, KEY_C, true)
+	t._key(main, KEY_V, true)
+	var inst := state.document.get_node_by_id(state.selection[0])
+	check(inst.is_instance(), "Ctrl+C, Ctrl+V on a main component pastes an instance")
+	state.nudge_selected(Vector2(200, 0))
+	await t.process_frame
+	check_eq(main.properties.component_section.get_kind(), "instance", "instance section shown")
+	check_eq(main.properties._title.text, "Instance", "instance title")
+
+	# A click picks the whole instance; double-click goes in.
+	state.clear_selection()
+	var inside := canvas.world_to_screen(inst.get_bounds().get_center())
+	t._tap(canvas, inside)
+	check_eq(state.selection, [inst.id], "click selects the instance")
+	t._mouse(canvas, inside, true, false, true)
+	t._mouse(canvas, inside, false)
+	var child := state.document.get_node_by_id(state.selection[0]) if not state.selection.is_empty() else null
+	check(child != null and child.parent_id == inst.id, "double-click selects the layer inside")
+	# Dragging a layer inside an instance does not move it.
+	var before := child.position
+	t._drag(canvas, inside, inside + Vector2(40, 40))
+	check_eq(child.position, before, "layers inside an instance stay put")
+	check_eq(state.selection, [child.id], "and stay selected")
+	await t.process_frame
+	check(not main.properties._fields["x"].editable, "X is read-only inside an instance")
+
+	# Assets tab lists the component; dropping it places an instance.
+	main.active().run_command("assets")
+	await t.process_frame
+	var assets: AssetsPanel = main.active().assets
+	check(assets.is_visible_in_tree(), "Assets tab shown")
+	check(not main.layers.is_visible_in_tree(), "layers hidden while Assets is open")
+	assets.rebuild()
+	check_eq(assets.get_listed_ids(), [comp.id], "Assets lists the component")
+	var drop_at := o + Vector2(500, 300)
+	var data := {"type": "design_component", "id": comp.id}
+	check(canvas._can_drop_data(drop_at, data), "canvas accepts a component")
+	canvas._drop_data(drop_at, data)
+	var dropped := state.document.get_node_by_id(state.selection[0])
+	check(dropped.is_instance() and dropped.component_id == comp.id, "dropping from Assets places an instance")
+	check_eq(dropped.get_bounds().get_center(), canvas.screen_to_world(drop_at).round(), "where it was dropped")
+	main.active()._rail_pressed("layers")
+	await t.process_frame
+	check(main.layers.is_visible_in_tree(), "back to layers")
+	check(not assets.is_visible_in_tree(), "Assets hidden again")
+
+	# Edit the main and see instances follow; go to main; detach.
+	state.set_props([rect_id], {"fill": Color.RED.to_html(true)}, "Fill")
+	var copy: DesignNode = state.document.get_children(dropped.id)[0]
+	check_eq(copy.fill, Color.RED, "instances follow edits to the main")
+	state.set_selection([dropped.id])
+	main.active().run_command("go_to_main")
+	check_eq(state.selection, [comp.id], "go to main component selects it")
+	state.set_selection([dropped.id])
+	check(t._key(main, KEY_B, true, false, true), "Ctrl+Alt+B handled")
+	check(not dropped.is_instance(), "Ctrl+Alt+B detaches")
+	main.queue_free()
+	await t.process_frame

@@ -289,6 +289,29 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			_stroke_round(ci, Rect2(p.call(5.5, 5.5), Vector2(5, 5) * s), color, w, 1.0 * s)
 			for d in [Vector2(-1, -1), Vector2(1, -1), Vector2(1, 1), Vector2(-1, 1)]:
 				ci.draw_line(p.call(8, 8) + d * 4.0 * s, p.call(8, 8) + d * 5.8 * s, color, w, true)
+		"component":
+			# A diamond outline holding a smaller solid diamond.
+			var outer := PackedVector2Array([p.call(8, 1.8), p.call(14.2, 8), p.call(8, 14.2), p.call(1.8, 8), p.call(8, 1.8)])
+			ci.draw_polyline(outer, color, w, true)
+			ci.draw_colored_polygon(PackedVector2Array([p.call(8, 5.2), p.call(10.8, 8), p.call(8, 10.8), p.call(5.2, 8)]), color)
+		"instance":
+			# A single diamond outline.
+			var d := PackedVector2Array([p.call(8, 2.5), p.call(13.5, 8), p.call(8, 13.5), p.call(2.5, 8), p.call(8, 2.5)])
+			ci.draw_polyline(d, color, w, true)
+		"assets":
+			# Two diamonds side by side, one solid.
+			ci.draw_polyline(PackedVector2Array([p.call(5, 4), p.call(8.5, 7.5), p.call(5, 11), p.call(1.5, 7.5), p.call(5, 4)]), color, w, true)
+			ci.draw_colored_polygon(PackedVector2Array([p.call(11, 5), p.call(14.5, 8.5), p.call(11, 12), p.call(7.5, 8.5)]), color)
+		"go_to_main":
+			# An arrow pointing into a diamond.
+			ci.draw_polyline(PackedVector2Array([p.call(10, 4), p.call(14, 8), p.call(10, 12), p.call(6, 8), p.call(10, 4)]), color, w, true)
+			ci.draw_line(p.call(1.5, 8), p.call(8, 8), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(5.5, 5.5), p.call(8, 8), p.call(5.5, 10.5)]), color, w, true)
+		"reset":
+			# An open circle with an arrow head at its start.
+			ci.draw_arc(p.call(8, 8.5), 5.0 * s, -PI * 0.35, PI * 1.45, 28, color, w, true)
+			var tip: Vector2 = p.call(8, 8.5) + Vector2(cos(-PI * 0.35), sin(-PI * 0.35)) * 5.0 * s
+			ci.draw_polyline(PackedVector2Array([tip + Vector2(-3.2, -0.4) * s, tip, tip + Vector2(-0.2, 3.0) * s]), color, w, true)
 		"close":
 			ci.draw_line(p.call(4.5, 4.5), p.call(11.5, 11.5), color, w, true)
 			ci.draw_line(p.call(11.5, 4.5), p.call(4.5, 11.5), color, w, true)

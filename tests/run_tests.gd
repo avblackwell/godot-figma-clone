@@ -65,6 +65,9 @@ func _run() -> void:
 	await _test_export_ui()
 	_test("effects model and files", _test_effects_model)
 	await _test_effects_ui()
+	_current = "components UI"
+	print("• components UI")
+	await load("res://tests/component_tests.gd").new(self).run_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
 
