@@ -28,6 +28,18 @@ var zoom := 1.0
 var pan := Vector2.ZERO
 ## Called with each key event the canvas receives; returns true if handled.
 var shortcut_handler: Callable
+var show_rulers := false:
+	set(v):
+		show_rulers = v
+		_view_updated()
+var outline_mode := false:
+	set(v):
+		outline_mode = v
+		_view_updated()
+var show_pixel_grid := true:
+	set(v):
+		show_pixel_grid = v
+		_view_updated()
 
 var _drag := Drag.NONE
 var _drag_active := false
@@ -622,14 +634,21 @@ func _draw() -> void:
 	if state == null:
 		return
 	draw_rect(Rect2(Vector2.ZERO, size), state.document.background)
-	draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
-	for node in state.document.nodes:
-		if node.visible:
-			_draw_node(node)
-	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-	if zoom >= PIXEL_GRID_MIN_ZOOM:
+	if outline_mode:
+		for node in state.document.nodes:
+			if node.visible:
+				_draw_outline(node, Color(0, 0, 0, 0.85), 1.0)
+	else:
+		draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
+		for node in state.document.nodes:
+			if node.visible:
+				_draw_node(node)
+		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	if show_pixel_grid and zoom >= PIXEL_GRID_MIN_ZOOM:
 		_draw_pixel_grid()
 	_draw_overlay()
+	if show_rulers:
+		_draw_rulers()
 
 
 func _draw_pixel_grid() -> void:
@@ -739,3 +758,54 @@ func _draw_size_label(bounds: Rect2, text: String) -> void:
 	var box := Rect2(Vector2(r.get_center().x - box_size.x * 0.5, r.end.y + 8.0).round(), box_size)
 	draw_style_box(UiTheme.box(ACCENT, 3, 0, 0), box)
 	draw_string(font, box.position + Vector2(5, 2 + font.get_ascent(fs)), text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Color.WHITE)
+
+
+# --- Rulers -----------------------------------------------------------------
+
+const RULER_SIZE := 20.0
+
+
+static func _ruler_step(z: float) -> float:
+	for step in [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0, 50000.0]:
+		if step * z >= 60.0:
+			return step
+	return 100000.0
+
+
+func _draw_rulers() -> void:
+	var font := get_theme_default_font()
+	var fs := 9
+	var bg := Color(1, 1, 1, 0.96)
+	var tick := Color(0, 0, 0, 0.35)
+	var text_color := Color(0, 0, 0, 0.55)
+	draw_rect(Rect2(0, 0, size.x, RULER_SIZE), bg)
+	draw_rect(Rect2(0, 0, RULER_SIZE, size.y), bg)
+	# Selection extent bands.
+	if not state.selection.is_empty():
+		var b := _bounds_to_screen(state.get_selection_bounds(false))
+		draw_rect(Rect2(b.position.x, 0, b.size.x, RULER_SIZE), Color(ACCENT, 0.15))
+		draw_rect(Rect2(0, b.position.y, RULER_SIZE, b.size.y), Color(ACCENT, 0.15))
+	var step := _ruler_step(zoom)
+	var minor := step / 5.0
+	var w0 := screen_to_world(Vector2(RULER_SIZE, RULER_SIZE))
+	var w1 := screen_to_world(size)
+	for i in range(int(floorf(w0.x / minor)), int(ceilf(w1.x / minor)) + 1):
+		var x := i * minor
+		var sx := roundf(world_to_screen(Vector2(x, 0)).x) + 0.5
+		var major := posmod(i, 5) == 0
+		draw_line(Vector2(sx, RULER_SIZE - (8.0 if major else 4.0)), Vector2(sx, RULER_SIZE), tick, 1.0)
+		if major:
+			draw_string(font, Vector2(sx + 3, 10), NumberField.format_number(x, 0), HORIZONTAL_ALIGNMENT_LEFT, -1, fs, text_color)
+	for i in range(int(floorf(w0.y / minor)), int(ceilf(w1.y / minor)) + 1):
+		var y := i * minor
+		var sy := roundf(world_to_screen(Vector2(0, y)).y) + 0.5
+		var major := posmod(i, 5) == 0
+		draw_line(Vector2(RULER_SIZE - (8.0 if major else 4.0), sy), Vector2(RULER_SIZE, sy), tick, 1.0)
+		if major:
+			# Vertical labels, reading bottom to top.
+			draw_set_transform(Vector2(10, sy - 3), -PI * 0.5, Vector2.ONE)
+			draw_string(font, Vector2.ZERO, NumberField.format_number(y, 0), HORIZONTAL_ALIGNMENT_LEFT, -1, fs, text_color)
+			draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	draw_rect(Rect2(0, 0, RULER_SIZE, RULER_SIZE), Color.WHITE)
+	draw_line(Vector2(0, RULER_SIZE - 0.5), Vector2(size.x, RULER_SIZE - 0.5), UiTheme.BORDER, 1.0)
+	draw_line(Vector2(RULER_SIZE - 0.5, 0), Vector2(RULER_SIZE - 0.5, size.y), UiTheme.BORDER, 1.0)

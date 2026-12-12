@@ -28,7 +28,7 @@ var _scrub_value := 0.0
 func _init(p_label := "", p_icon := "") -> void:
 	label_text = p_label
 	icon_name = p_icon
-	custom_minimum_size = Vector2(0, 28)
+	custom_minimum_size = Vector2(0, 26)
 	size_flags_horizontal = SIZE_EXPAND_FILL
 	select_all_on_focus = true
 	context_menu_enabled = false

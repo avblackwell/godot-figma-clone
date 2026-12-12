@@ -11,13 +11,17 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 
 ## What works today
 
+- **Window chrome:** a dark tab strip along the top with a Home tab (recent files with thumbnails, new and open) and one tab per open file (each its own document and undo history; hover to close, middle-click to close, drag to reorder, unsaved files marked with a dot), a navigation rail on the left (Layers, Find), a file header with the main menu and file actions, Minimize UI (Shift + \\) and Show/Hide UI (Ctrl + \\), and side panels you can resize by dragging their inner edge.
+- **Quick actions:** the Actions button in the tool bar, or Ctrl + K / Ctrl + /, opens a searchable list of every command.
+- **View options** in the zoom menu: pixel grid, rulers (Shift + R) and outline mode (Ctrl + Y).
+
 - **Infinite canvas** with scroll to pan, Ctrl/Cmd+scroll or pinch to zoom around the pointer, Space-drag, middle-drag or the Hand tool to pan, and a pixel grid from 800% zoom.
 - **Shapes:** rectangles (with corner radius), ellipses and lines. Drag to draw, click to place a default size, Shift to constrain, Alt to draw from the centre. The tool returns to Move after drawing.
 - **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label.
 - **Move and resize:** drag to move (Shift locks the axis, Alt-drag duplicates), corner and edge handles to resize one or many layers (Shift keeps proportions, Alt resizes from the centre), line end points with 45° snapping, arrow-key nudges (Shift for 10 px).
 - **Pages:** a Pages section above the layers. Add a page with +, click to switch, double-click to rename, drag to reorder, right-click to duplicate or delete, and Page Up / Page Down to step through pages. Each page has its own layers, background, selection and view position. Collapse the section to just the open page's name, or drag its bottom edge to resize it. Layers copy and paste between pages, and undo returns to the page an edit was made on.
 - **Layers panel:** frontmost first, rename by double-click, drag to reorder, hover to show and toggle visibility and lock.
-- **Design panel:** X, Y, W and H for one layer or a whole selection, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
+- **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
 - **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt. Files saved before pages existed open as a single page.
 
@@ -40,7 +44,12 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Bring to front / back | Ctrl + Alt + ] / Ctrl + Alt + [ |
 | Previous / next page | Page Up / Page Down |
 | Show/hide, lock/unlock | Ctrl + Shift + H / Ctrl + Shift + L |
-| Hide panels | Ctrl + \\ |
+| Align left / h-center / right | Alt + A / Alt + H / Alt + D |
+| Align top / v-center / bottom | Alt + W / Alt + V / Alt + S |
+| Rulers / Outlines / Pixel grid | Shift + R / Ctrl + Y / Shift + ' |
+| Find layers / Quick actions | Ctrl + F / Ctrl + K |
+| Minimize UI / Hide UI | Shift + \\ / Ctrl + \\ |
+| New tab / Close tab / Next tab | Ctrl + N / Ctrl + W / Ctrl + Tab |
 | New / Open / Save / Save as | Ctrl + N / O / S / Shift + S |
 
 ## Project layout
