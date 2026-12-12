@@ -57,11 +57,14 @@ var _hover_id := ""
 var _space_held := false
 var _centered := false
 var _content: CanvasContent
+var _gradient: GradientHandles
 
 
 func setup(p_state: AppState) -> void:
 	state = p_state
 	_content = CanvasContent.new(self)
+	_gradient = GradientHandles.new(self)
+	state.paint_focus_changed.connect(queue_redraw)
 	state.document.changed.connect(queue_redraw)
 	state.selection_changed.connect(queue_redraw)
 	state.tool_changed.connect(func(_t): _update_cursor(); queue_redraw())
@@ -164,6 +167,10 @@ func _view_updated() -> void:
 # --- Input ------------------------------------------------------------------
 
 func _gui_input(event: InputEvent) -> void:
+	if _drag == Drag.NONE and _gradient.handle_input(event):
+		queue_redraw()
+		accept_event()
+		return
 	if event is InputEventMouseButton:
 		_on_mouse_button(event)
 		accept_event()
@@ -621,6 +628,7 @@ func _draw() -> void:
 	if show_pixel_grid and zoom >= PIXEL_GRID_MIN_ZOOM:
 		_draw_pixel_grid()
 	_draw_overlay()
+	_gradient.draw()
 	if show_rulers:
 		_draw_rulers()
 

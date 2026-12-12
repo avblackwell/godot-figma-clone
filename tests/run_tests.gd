@@ -24,6 +24,7 @@ func _run() -> void:
 	_test("clipboard and duplicate", _test_clipboard)
 	_test("bounds mapping", _test_map_props)
 	await _test_ui()
+	await load("res://tests/paint_tests.gd").new(self).run()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
 
