@@ -76,9 +76,15 @@ func _init() -> void:
 	wrap_controls = true
 	visible = false
 	min_size = Vector2i(WIDTH, 0)
+	UiTheme.round_window(self)
 
 	var panel := PanelContainer.new()
-	panel.add_theme_stylebox_override("panel", UiTheme.floating(UiTheme.PANEL, 10, 0.0))
+	# The picker is its own window, which would cut a shadow off square at
+	# its edges: a slightly stronger outline stands in for it.
+	var frame_style := UiTheme.floating(UiTheme.PANEL, UiTheme.POPOVER_RADIUS, 0.0)
+	frame_style.shadow_size = 0
+	frame_style.border_color = Color(0, 0, 0, 0.14)
+	panel.add_theme_stylebox_override("panel", frame_style)
 	panel.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add_child(panel)
 	_box = VBoxContainer.new()

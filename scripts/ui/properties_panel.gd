@@ -588,7 +588,7 @@ func _build_typography_section() -> void:
 	_text_style_fields.append(metrics_row)
 
 	var align_row := HBoxContainer.new()
-	align_row.add_theme_constant_override("separation", 8)
+	align_row.add_theme_constant_override("separation", 6)
 	align_row.add_child(_segmented("text_align", [
 		[DesignNode.ALIGN_LEFT, "align_left", "Align left"],
 		[DesignNode.ALIGN_CENTER, "align_center", "Align center"],
@@ -601,6 +601,7 @@ func _build_typography_section() -> void:
 		[DesignNode.ALIGN_BOTTOM, "align_bottom", "Align bottom"],
 	], "Change vertical alignment"))
 	_type_settings_button = ToolbarButton.new("type_settings", "Type settings", Vector2(28, 28))
+	_type_settings_button.size_flags_vertical = SIZE_SHRINK_CENTER
 	_type_settings_button.pressed.connect(_open_type_settings)
 	align_row.add_child(_type_settings_button)
 	_typography_box.add_child(align_row)
@@ -613,16 +614,22 @@ func _build_type_settings() -> void:
 	_type_settings = PopupPanel.new()
 	_type_settings.popup_hide.connect(func(): _type_settings_button.active = false)
 	var margin := MarginContainer.new()
-	_margins(margin, 12, 10, 12, 12)
+	_margins(margin, 8, 4, 4, 8)
 	_type_settings.add_child(margin)
 	var box := VBoxContainer.new()
 	box.add_theme_constant_override("separation", 8)
 	box.custom_minimum_size = Vector2(240, 0)
 	margin.add_child(box)
+	var header := HBoxContainer.new()
 	var title := Label.new()
 	title.text = "Type settings"
 	title.theme_type_variation = "SectionLabel"
-	box.add_child(title)
+	title.size_flags_horizontal = SIZE_EXPAND_FILL
+	header.add_child(title)
+	var close := ToolbarButton.new("close", "Close", Vector2(24, 24))
+	close.pressed.connect(_type_settings.hide)
+	header.add_child(close)
+	box.add_child(header)
 	box.add_child(_setting_row("Decoration", _segmented("text_decoration", [
 		[TextStyles.DECORATION_NONE, "minus", "None"],
 		[TextStyles.DECORATION_UNDERLINE, "underline", "Underline"],
@@ -684,7 +691,7 @@ func _segmented(key: String, options: Array, action: String) -> Control:
 	panel.add_child(row)
 	_segments[key] = {}
 	for option in options:
-		var b := ToolbarButton.new(option[1], option[2], Vector2(24, 24))
+		var b := ToolbarButton.new(option[1], option[2], Vector2(20, 24))
 		b.segment = true
 		b.icon_size = 14
 		b.size_flags_horizontal = SIZE_EXPAND_FILL

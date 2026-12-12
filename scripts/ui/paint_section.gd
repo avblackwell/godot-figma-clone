@@ -375,17 +375,25 @@ class PaintRow extends HBoxContainer:
 
 	func _init(p_section: PaintSection) -> void:
 		section = p_section
-		add_theme_constant_override("separation", 2)
+		add_theme_constant_override("separation", 0)
 		mouse_filter = MOUSE_FILTER_PASS
+		# The grip hangs in the panel's left margin (shown on hover), so the
+		# paint field lines up with the other fields of the panel.
+		var grip_slot := Control.new()
+		grip_slot.mouse_filter = MOUSE_FILTER_IGNORE
+		add_child(grip_slot)
 		grip = Control.new()
-		grip.custom_minimum_size = Vector2(12, 26)
+		grip.position = Vector2(-13, 1)
+		grip.size = Vector2(12, 26)
 		grip.mouse_default_cursor_shape = CURSOR_MOVE
 		grip.tooltip_text = "Drag to reorder"
 		grip.draw.connect(func():
-			if get_global_rect().has_point(get_global_mouse_position()):
+			if get_global_rect().grow_side(SIDE_LEFT, 14).has_point(get_global_mouse_position()):
 				Icons.draw(grip, "grip", Rect2(Vector2(-2, 5), Vector2(16, 16)), UiTheme.TEXT_SECONDARY))
+		grip.mouse_entered.connect(grip.queue_redraw)
+		grip.mouse_exited.connect(grip.queue_redraw)
 		grip.set_drag_forwarding(_drag_data, Callable(), Callable())
-		add_child(grip)
+		grip_slot.add_child(grip)
 		set_drag_forwarding(Callable(), _can_drop, _drop)
 		mouse_entered.connect(grip.queue_redraw)
 		mouse_exited.connect(grip.queue_redraw)
@@ -430,6 +438,9 @@ class PaintRow extends HBoxContainer:
 		opacity.value_scrubbed.connect(func(v): section.set_opacity(index, v, true))
 		opacity.value_committed.connect(func(v): section.set_opacity(index, v, false))
 		inner.add_child(opacity)
+		var gap := Control.new()
+		gap.custom_minimum_size = Vector2(4, 0)
+		add_child(gap)
 		eye = ToolbarButton.new("eye", "Show/hide", Vector2(24, 24))
 		eye.pressed.connect(func(): section.toggle_visible(index))
 		add_child(eye)

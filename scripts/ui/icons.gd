@@ -476,9 +476,14 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			var d := PackedVector2Array([p.call(8, 2.5), p.call(13.5, 8), p.call(8, 13.5), p.call(2.5, 8), p.call(8, 2.5)])
 			ci.draw_polyline(d, color, w, true)
 		"assets":
-			# Two diamonds side by side, one solid.
-			ci.draw_polyline(PackedVector2Array([p.call(5, 4), p.call(8.5, 7.5), p.call(5, 11), p.call(1.5, 7.5), p.call(5, 4)]), color, w, true)
-			ci.draw_colored_polygon(PackedVector2Array([p.call(11, 5), p.call(14.5, 8.5), p.call(11, 12), p.call(7.5, 8.5)]), color)
+			# A 2 x 2 set of pieces: square, circle, triangle and a diamond.
+			_stroke_round(ci, Rect2(p.call(2.5, 2.5), Vector2(4.5, 4.5) * s), color, w, 1.2 * s)
+			ci.draw_arc(p.call(11.25, 4.75), 2.4 * s, 0.0, TAU, 20, color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(4.75, 9.2), p.call(7.2, 13.5), p.call(2.3, 13.5), p.call(4.75, 9.2)]), color, w, true)
+			ci.draw_colored_polygon(PackedVector2Array([p.call(11.25, 8.8), p.call(13.7, 11.25), p.call(11.25, 13.7), p.call(8.8, 11.25)]), color)
+		"folder":
+			ci.draw_polyline(PackedVector2Array([p.call(2, 12.5), p.call(2, 3.5), p.call(6, 3.5), p.call(7.5, 5), p.call(14, 5), p.call(14, 12.5), p.call(2, 12.5)]), color, w, true)
+			ci.draw_line(p.call(2, 7.2), p.call(14, 7.2), color, w * 0.8, true)
 		"go_to_main":
 			# An arrow pointing into a diamond.
 			ci.draw_polyline(PackedVector2Array([p.call(10, 4), p.call(14, 8), p.call(10, 12), p.call(6, 8), p.call(10, 4)]), color, w, true)

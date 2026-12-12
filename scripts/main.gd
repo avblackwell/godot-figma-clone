@@ -51,6 +51,10 @@ var present_view: PresentView
 
 func _ready() -> void:
 	theme = UiTheme.build()
+	# Every dialog gets the filled main action and outlined Cancel.
+	get_tree().node_added.connect(func(n):
+		if n is AcceptDialog and is_ancestor_of(n):
+			UiTheme.style_dialog(n))
 	get_tree().set_auto_accept_quit(false)
 	_build_ui()
 	_build_dialogs()

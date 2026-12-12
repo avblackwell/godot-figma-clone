@@ -47,6 +47,7 @@ func _init(p_state: AppState) -> void:
 	tokens.add_child(_token_button("Current name", "Insert the layer's current name ($&)", func(): return BulkRename.CURRENT_NAME))
 	tokens.add_child(_token_button("Number", "Insert a number ($n counts up, $N counts down)", func(): return BulkRename.NUMBER_DOWN if descending else BulkRename.NUMBER_UP))
 	_order_button = Button.new()
+	_order_button.theme_type_variation = "ChipButton"
 	_order_button.focus_mode = Control.FOCUS_NONE
 	_order_button.tooltip_text = "Number order"
 	_order_button.pressed.connect(func():
@@ -90,6 +91,7 @@ func _caption(text: String) -> Label:
 
 func _token_button(text: String, tip: String, token: Callable) -> Button:
 	var b := Button.new()
+	b.theme_type_variation = "ChipButton"
 	b.text = text
 	b.tooltip_text = tip
 	b.focus_mode = Control.FOCUS_NONE
