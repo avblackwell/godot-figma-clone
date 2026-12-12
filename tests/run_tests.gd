@@ -63,6 +63,7 @@ func _run() -> void:
 	_test("export of every layer type", _test_export_layer_types)
 	_test("export settings are saved and undoable", _test_export_model)
 	_test("auto layout and constraints", load("res://tests/auto_layout_tests.gd").new(self).run_unit)
+	_test("auto layout options", load("res://tests/auto_layout_options_tests.gd").new(self).run_unit)
 	_test("components and instances", func(): load("res://tests/component_tests.gd").new(self).run())
 	load("res://tests/library_tests.gd").new(self).run_unit()
 	_test("variants and component properties", func(): load("res://tests/variant_tests.gd").new(self).run())
@@ -74,6 +75,7 @@ func _run() -> void:
 	_boolean_tests.run_unit()
 	_test("version history", func(): load("res://tests/version_tests.gd").new(self).run())
 	_test("rough edges", func(): load("res://tests/rough_edges_tests.gd").new(self).run())
+	load("res://tests/image_adjust_tests.gd").new(self).run()
 	await _test_ui()
 	await _test_containers_ui()
 	await _test_text_ui()
@@ -85,6 +87,7 @@ func _run() -> void:
 	_test("effects in exports", _test_effects_export)
 	await _test_effects_ui()
 	await load("res://tests/auto_layout_tests.gd").new(self).run_ui()
+	await load("res://tests/auto_layout_options_tests.gd").new(self).run_ui()
 	_current = "components UI"
 	print("• components UI")
 	await load("res://tests/component_tests.gd").new(self).run_ui()
@@ -96,6 +99,10 @@ func _run() -> void:
 	_current = "prototyping UI"
 	print("• prototyping UI")
 	await load("res://tests/prototype_tests.gd").new(self).run_ui()
+	_test("interactive components and variable actions", func(): load("res://tests/interactive_tests.gd").new(self).run())
+	_current = "interactive components and variable actions UI"
+	print("• interactive components and variable actions UI")
+	await load("res://tests/interactive_tests.gd").new(self).run_ui()
 	await load("res://tests/library_tests.gd").new(self).run_ui()
 	_current = "masks, sections and slices UI"
 	print("• masks, sections and slices UI")
@@ -116,6 +123,7 @@ func _run() -> void:
 	await load("res://tests/dev_mode_tests.gd").new(self).run_ui()
 	await load("res://tests/svg_tests.gd").new(self).run_ui()
 	await load("res://tests/rough_edges_tests.gd").new(self).run_ui()
+	await load("res://tests/image_adjust_tests.gd").new(self).run_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
 

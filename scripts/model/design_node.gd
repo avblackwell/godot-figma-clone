@@ -173,7 +173,10 @@ const CONSTRAINTS := [CONSTRAINT_MIN, CONSTRAINT_MAX, CONSTRAINT_STRETCH, CONSTR
 ## Properties that can change how an auto layout frame places its children.
 const LAYOUT_KEYS := ["layout_mode", "layout_wrap", "layout_gap", "layout_gap_auto", "layout_counter_gap",
 	"padding_left", "padding_top", "padding_right", "padding_bottom", "layout_align_x", "layout_align_y",
-	"layout_sizing_h", "layout_sizing_v", "layout_absolute"]
+	"layout_sizing_h", "layout_sizing_v", "layout_absolute", "min_width", "max_width", "min_height", "max_height",
+	"layout_strokes_included", "layout_first_on_top", "layout_align_baseline", "layout_counter_gap_auto"]
+## Min / max size values meaning "no limit".
+const NO_LIMIT := -1.0
 const ROLE_COMPONENT := "component"
 const ROLE_INSTANCE := "instance"
 const ROLE_COMPONENT_SET := "component_set"
@@ -297,8 +300,16 @@ var layout_wrap := false
 ## the children reach both ends (space between).
 var layout_gap := 0.0
 var layout_gap_auto := false
-## Space between rows (or columns) of wrapped children.
+## Space between rows (or columns) of wrapped children; with
+## layout_counter_gap_auto the rows are spread to reach both ends.
 var layout_counter_gap := 0.0
+var layout_counter_gap_auto := false
+## Strokes (the frame's own and its children's) take up room in the layout.
+var layout_strokes_included := false
+## Canvas stacking: true draws the first child in the flow on top.
+var layout_first_on_top := false
+## Horizontal layouts: children line up on the first baseline of their text.
+var layout_align_baseline := false
 var padding_left := 0.0
 var padding_top := 0.0
 var padding_right := 0.0
@@ -314,6 +325,12 @@ var layout_sizing_v := SIZING_FIXED
 ## Children of auto layout frames: true keeps the layer out of the flow, where
 ## its constraints apply as in an ordinary frame.
 var layout_absolute := false
+## Smallest and largest size auto layout may give the layer (NO_LIMIT for
+## none). They apply to auto layout frames and children of them.
+var min_width := NO_LIMIT
+var max_width := NO_LIMIT
+var min_height := NO_LIMIT
+var max_height := NO_LIMIT
 ## How the layer follows its frame when the frame is resized (CONSTRAINTS):
 ## min is left / top, max is right / bottom, stretch is left and right / top
 ## and bottom.
@@ -650,6 +667,27 @@ func get_sizing(horizontal: bool) -> String:
 	if stored == SIZING_HUG and not has_auto_layout():
 		return SIZING_FIXED
 	return stored
+## The (min, max) auto layout may size the layer to along one axis; max is
+## INF when there is no limit. A max below the min gives way to the min.
+func get_size_limits(horizontal: bool) -> Vector2:
+	var lo := min_width if horizontal else min_height
+	var hi := max_width if horizontal else max_height
+	var out := Vector2(maxf(lo, 0.0), INF if hi < 0.0 else hi)
+	out.y = maxf(out.y, out.x)
+	return out
+
+
+## True when the layer has any min or max size.
+func has_size_limits() -> bool:
+	return min_width >= 0.0 or max_width >= 0.0 or min_height >= 0.0 or max_height >= 0.0
+
+
+## Clamps `value` (a size along one axis) to the layer's min and max.
+func clamp_size(value: float, horizontal: bool) -> float:
+	var lim := get_size_limits(horizontal)
+	return clampf(value, lim.x, lim.y)
+
+
 ## A main component.
 func is_component() -> bool:
 	return type == TYPE_FRAME and component_role == ROLE_COMPONENT
@@ -1313,6 +1351,14 @@ func to_dict() -> Dictionary:
 		"layout_sizing_h": layout_sizing_h,
 		"layout_sizing_v": layout_sizing_v,
 		"layout_absolute": layout_absolute,
+		"layout_counter_gap_auto": layout_counter_gap_auto,
+		"layout_strokes_included": layout_strokes_included,
+		"layout_first_on_top": layout_first_on_top,
+		"layout_align_baseline": layout_align_baseline,
+		"min_width": min_width,
+		"max_width": max_width,
+		"min_height": min_height,
+		"max_height": max_height,
 		"constraint_h": constraint_h,
 		"constraint_v": constraint_v,
 		"component_role": component_role,
@@ -1506,6 +1552,13 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		layout_sizing_v = _pick(data["layout_sizing_v"], SIZINGS, layout_sizing_v)
 	if data.has("layout_absolute"):
 		layout_absolute = bool(data["layout_absolute"])
+	for key in ["layout_counter_gap_auto", "layout_strokes_included", "layout_first_on_top", "layout_align_baseline"]:
+		if data.has(key):
+			set(key, bool(data[key]))
+	for key in ["min_width", "max_width", "min_height", "max_height"]:
+		if data.has(key):
+			var v = data[key]
+			set(key, NO_LIMIT if v == null or float(v) < 0.0 else float(v))
 	if data.has("constraint_h"):
 		constraint_h = _pick(data["constraint_h"], CONSTRAINTS, constraint_h)
 	if data.has("constraint_v"):

@@ -166,7 +166,7 @@ static func draw_image(ci: CanvasItem, paint: Dictionary, pts: PackedVector2Arra
 		return
 	var hash := str(paint.get("image", ""))
 	var mode := str(paint.get("mode", ImagePaint.MODE_FILL))
-	var tex: Texture2D = doc.get_image_texture(hash, mode == ImagePaint.MODE_TILE) if hash != "" else null
+	var tex: Texture2D = doc.get_image_texture(hash, mode == ImagePaint.MODE_TILE, Paint.get_filters(paint)) if hash != "" else null
 	if tex == null:
 		# Missing image: a neutral placeholder so the layer stays visible.
 		ci.draw_colored_polygon(pts, Color(0.85, 0.85, 0.85, opacity))

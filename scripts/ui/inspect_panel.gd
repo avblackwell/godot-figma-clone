@@ -376,7 +376,12 @@ func _build_layout(node: DesignNode) -> void:
 		_value_row(box, "Gap", "Auto (space between)" if node.layout_gap_auto else DevInspect.num(node.layout_gap) + "px")
 		_value_row(box, "Padding", "%s %s %s %s" % [DevInspect.num(node.padding_top), DevInspect.num(node.padding_right), DevInspect.num(node.padding_bottom), DevInspect.num(node.padding_left)])
 		if node.layout_wrap:
-			_value_row(box, "Wrap gap", DevInspect.num(node.layout_counter_gap) + "px")
+			_value_row(box, "Wrap gap", "Auto (space between)" if node.layout_counter_gap_auto else DevInspect.num(node.layout_counter_gap) + "px")
+		if node.is_horizontal_layout() and node.layout_align_baseline:
+			_value_row(box, "Align", "Text baseline")
+	for pair in [["min_width", "Min width"], ["max_width", "Max width"], ["min_height", "Min height"], ["max_height", "Max height"]]:
+		if float(node.get(pair[0])) >= 0.0:
+			_value_row(box, pair[1], DevInspect.num(float(node.get(pair[0]))) + "px")
 	var parent := doc.get_parent(node)
 	if parent and (parent.has_auto_layout() or node.has_auto_layout()):
 		_value_row(box, "Width sizing", node.get_sizing(true).capitalize())

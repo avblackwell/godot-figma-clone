@@ -393,6 +393,12 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			ci.draw_polyline(PackedVector2Array([p.call(6, 6), p.call(4, 8), p.call(6, 10)]), color, w, true)
 			ci.draw_polyline(PackedVector2Array([p.call(10, 6), p.call(12, 8), p.call(10, 10)]), color, w, true)
 			ci.draw_line(p.call(4, 8), p.call(12, 8), color, w, true)
+		"gap_auto_v":
+			ci.draw_line(p.call(4, 2), p.call(12, 2), color, w, true)
+			ci.draw_line(p.call(4, 14), p.call(12, 14), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(6, 6), p.call(8, 4), p.call(10, 6)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(6, 10), p.call(8, 12), p.call(10, 10)]), color, w, true)
+			ci.draw_line(p.call(8, 4), p.call(8, 12), color, w, true)
 		"padding_h", "padding_v", "padding_left", "padding_top", "padding_right", "padding_bottom":
 			# A box with the padded sides drawn solid.
 			_stroke_rect(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), Color(color, 0.45), w * 0.8)

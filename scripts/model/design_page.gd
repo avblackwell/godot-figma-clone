@@ -76,11 +76,7 @@ func remap_interactions(renamed: Dictionary) -> void:
 	for node in nodes:
 		if node.interactions.is_empty():
 			continue
-		var list := node.interactions.duplicate(true)
-		for i in list:
-			if renamed.has(i["destination"]):
-				i["destination"] = renamed[i["destination"]]
-		node.interactions = list
+		node.interactions = node.interactions.map(func(i): return Prototype.remap_destinations(i, renamed))
 
 
 ## Builds a page from saved data. Layer ids already in `taken` (used on other
