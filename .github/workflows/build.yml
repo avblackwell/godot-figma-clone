@@ -1,0 +1,108 @@
+name: Build
+
+# Packages the editor for Linux, Windows and macOS on every push to main,
+# on demand (Actions > Build > Run workflow), and on pull requests that change
+# the packaging itself. The builds are attached to the run as downloads.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - export_presets.cfg
+      - .github/workflows/build.yml
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    env:
+      GODOT_VERSION: "4.8"
+      TEMPLATES_DIR: ~/.local/share/godot/export_templates/4.8.stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Godot
+        run: |
+          curl -sSL -o godot.zip "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q godot.zip
+          mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" godot
+          rm godot.zip
+
+      # The full template archive is about 1.3 GB, so only the templates these
+      # presets use are kept, and they are cached between runs.
+      - name: Cache export templates
+        id: templates-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TEMPLATES_DIR }}
+          key: godot-templates-${{ env.GODOT_VERSION }}-stable-v1
+
+      - name: Install export templates
+        if: steps.templates-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -sSL -o templates.tpz "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          dir="${TEMPLATES_DIR/#\~/$HOME}"
+          mkdir -p "$dir"
+          unzip -oqj templates.tpz -d "$dir" \
+            templates/version.txt \
+            templates/linux_release.x86_64 \
+            templates/windows_release_x86_64.exe \
+            templates/windows_release_x86_64_console.exe \
+            templates/macos.zip
+          rm templates.tpz
+          ls -la "$dir"
+
+      - name: Import project
+        run: ./godot --headless --path . --import
+
+      - name: Export
+        run: |
+          set -euo pipefail
+          mkdir -p build/linux build/windows build/macos dist
+          # Godot can print an error and still exit 0, so check each file too.
+          export_preset() {
+            ./godot --headless --path . --export-release "$1" "$2" 2>&1 | tee "build/$1.log"
+            if grep -q "ERROR" "build/$1.log" || [ ! -s "$2" ]; then
+              echo "::error::Export of the $1 preset failed"; exit 1
+            fi
+          }
+          export_preset Linux build/linux/GodotDesignEditor.x86_64
+          export_preset Windows build/windows/GodotDesignEditor.exe
+          export_preset macOS build/macos/GodotDesignEditor.zip
+
+          sha="${GITHUB_SHA::7}"
+          echo "SHA_SHORT=$sha" >> "$GITHUB_ENV"
+          # tar keeps the Linux binary executable; a zip download would not.
+          tar -C build/linux -czf "dist/GodotDesignEditor-linux-x86_64-$sha.tar.gz" GodotDesignEditor.x86_64
+          (cd build/windows && zip -q "../../dist/GodotDesignEditor-windows-x86_64-$sha.zip" GodotDesignEditor.exe)
+          # Godot already zips the macOS app (ad-hoc signed, universal).
+          cp build/macos/GodotDesignEditor.zip "dist/GodotDesignEditor-macos-universal-$sha.zip"
+          ls -la dist
+
+      # archive: false uploads each file as it is, so a download is the
+      # archive itself rather than a zip wrapped around it.
+      - name: Upload Linux build
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/GodotDesignEditor-linux-x86_64-${{ env.SHA_SHORT }}.tar.gz
+          archive: false
+          retention-days: 30
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/GodotDesignEditor-windows-x86_64-${{ env.SHA_SHORT }}.zip
+          archive: false
+          retention-days: 30
+
+      - name: Upload macOS build
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/GodotDesignEditor-macos-universal-${{ env.SHA_SHORT }}.zip
+          archive: false
+          retention-days: 30
