@@ -234,7 +234,7 @@ func cursor_at(screen: Vector2) -> int:
 ## Layout grids of every visible frame, over the frames' contents.
 func draw_layout_grids() -> void:
 	var doc := _state().document
-	for node in doc.nodes:
+	for node in canvas.overlay_nodes("grids"):
 		if node.layout_grids.is_empty() or not node.is_frame() or not doc.is_effectively_visible(node):
 			continue
 		for g in node.layout_grids:

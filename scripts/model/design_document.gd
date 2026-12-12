@@ -53,6 +53,7 @@ var nodes: Array[DesignNode]:
 		return current_page.nodes
 	set(value):
 		current_page.nodes = value
+		_structure_version += 1
 ## Background of the active page.
 var background: Color:
 	get:
@@ -103,11 +104,59 @@ var bake_in_background := true
 var _bake_serial := 0
 ## Boolean groups waiting for end_batch() to work out their result.
 var _pending_refit := {}
+## Whether derived data (child map, layer data, indices) is kept between
+## calls. Off for copies whose layers are changed directly rather than
+## through the document (Present mode).
+var caches_enabled := true
+## Counts changes to the layer tree (layers added, removed, reordered or
+## moved to another parent), so get_child_map() can reuse its last result.
+var _structure_version := 0
+## Page -> [structure version, child map] (see get_child_map()).
+var _child_maps := {}
+## Layer id -> [layer, its to_dict()], until the layer changes (see
+## get_node_dict()).
+var _dicts := {}
+## [[page, structure version], id -> index] (see get_index_map()).
+var _index_map := []
 
 
 func _init() -> void:
 	current_page = DesignPage.create(PAGE_LABEL + " 1")
 	pages.append(current_page)
+
+
+## The layer's data (DesignNode.to_dict()), kept until the document changes
+## the layer. Read-only, so it can be shared: duplicate it to change it.
+## Layers must only be changed through the document (set_node_props() and
+## the like) for this to stay current.
+func get_node_dict(node: DesignNode) -> Dictionary:
+	if not caches_enabled:
+		return node.to_dict()
+	var cached: Array = _dicts.get(node.id, [])
+	if not cached.is_empty() and cached[0] == node:
+		return cached[1]
+	var d := node.to_dict()
+	_make_read_only(d)
+	_dicts[node.id] = [node, d]
+	return d
+
+
+static func _make_read_only(v: Variant) -> void:
+	if v is Dictionary:
+		for k in v:
+			_make_read_only(v[k])
+		v.make_read_only()
+	elif v is Array:
+		for e in v:
+			_make_read_only(e)
+		v.make_read_only()
+
+
+## Every change to a layer's own data goes through here (or add_node() and
+## remove_node()), also while signals are blocked.
+func _emit_node_changed(id: String) -> void:
+	_dicts.erase(id)
+	node_changed.emit(id)
 
 
 func get_node_count() -> int:
@@ -123,10 +172,18 @@ func get_node_by_id(id: String) -> DesignNode:
 
 
 func index_of(id: String) -> int:
+	return get_index_map().get(id, -1)
+
+
+## Layer id -> its index in `nodes`, kept until the layer tree changes.
+func get_index_map() -> Dictionary:
+	if caches_enabled and _index_map.size() == 2 and _index_map[0] == [current_page, _structure_version]:
+		return _index_map[1]
+	var out := {}
 	for i in nodes.size():
-		if nodes[i].id == id:
-			return i
-	return -1
+		out[nodes[i].id] = i
+	_index_map = [[current_page, _structure_version], out]
+	return out
 
 
 func get_order() -> Array:
@@ -144,6 +201,8 @@ func add_node(node: DesignNode, index := -1) -> void:
 		index = nodes.size()
 	nodes.insert(index, node)
 	_by_id[node.id] = node
+	_dicts.erase(node.id)
+	_structure_version += 1
 	if node.has_links():
 		var linked := _link_props(node, {}, true)
 		if not linked.is_empty():
@@ -161,6 +220,8 @@ func remove_node(id: String) -> int:
 	var parent := nodes[index].parent_id
 	nodes.remove_at(index)
 	_by_id.erase(id)
+	_dicts.erase(id)
+	_structure_version += 1
 	node_removed.emit(id)
 	_refit_groups_from(parent)
 	changed.emit()
@@ -173,11 +234,14 @@ func set_node_props(id: String, props: Dictionary) -> void:
 	if node == null:
 		return
 	var old_parent := node.parent_id
+	_dicts.erase(id)
 	var tracked := node.is_instance() or node.source_id != ""
 	var old_data := node.to_dict() if tracked or node.has_links() or DesignLibrary.data_has_links(props) or props.has("variable_modes") else {}
 	node.apply_dict(props, false)
 	if node.parent_id != old_parent and not _is_valid_parent(node, node.parent_id):
 		node.parent_id = old_parent
+	if node.parent_id != old_parent:
+		_structure_version += 1
 	var modes_moved: bool = node.parent_id != old_parent or (props.has("variable_modes") and old_data.get("variable_modes", {}) != node.variable_modes)
 	if node.has_links():
 		var relinked := DesignLibrary.link_signature(old_data) != DesignLibrary.link_signature(node.to_dict())
@@ -186,7 +250,7 @@ func set_node_props(id: String, props: Dictionary) -> void:
 			node.apply_dict(linked, false)
 	if tracked and not _syncing:
 		_track_overrides(node, props, old_data)
-	node_changed.emit(id)
+	_emit_node_changed(id)
 	if node.parent_id != old_parent:
 		_refit_groups_from(old_parent)
 		order_changed.emit()
@@ -219,8 +283,21 @@ func get_parent(node: DesignNode) -> DesignNode:
 	return _by_id.get(node.parent_id) if node.parent_id != "" else null
 
 
+## Counts changes to the layer tree: layers added, removed, reordered or
+## moved to another container.
+func get_structure_version() -> int:
+	if not caches_enabled:
+		_structure_version += 1
+	return _structure_version
+
+
 ## Children of `parent_id` ("" for the page), back to front.
 func get_children(parent_id: String) -> Array:
+	if parent_id != "" and _by_id.has(parent_id):
+		return get_child_map().get(parent_id, []).duplicate()
+	if parent_id == "":
+		get_child_map()
+		return _child_maps[current_page][2].duplicate()
 	var out := []
 	for node in nodes:
 		if node.parent_id == parent_id:
@@ -229,13 +306,29 @@ func get_children(parent_id: String) -> Array:
 
 
 ## parent id ("" for the page) -> children back to front, in one pass.
+## The map is kept until the layer tree changes, so it is read-only: copy a
+## list before changing it.
 func get_child_map() -> Dictionary:
+	var cached: Array = _child_maps.get(current_page, [])
+	if caches_enabled and not cached.is_empty() and cached[0] == _structure_version:
+		return cached[1]
 	var out := {"": []}
+	# Layers whose parent_id is "" (the page's own layers, without the
+	# orphans that out[""] also takes in), for get_children("").
+	var roots := []
 	for node in nodes:
 		var key := node.parent_id if _by_id.has(node.parent_id) else ""
 		if not out.has(key):
 			out[key] = []
 		out[key].append(node)
+		if node.parent_id == "":
+			roots.append(node)
+	for key in out:
+		out[key].make_read_only()
+	out.make_read_only()
+	if _child_maps.size() > pages.size() + 1:
+		_child_maps.clear()
+	_child_maps[current_page] = [_structure_version, out, roots]
 	return out
 
 
@@ -359,7 +452,7 @@ func _refit_group(group: DesignNode) -> void:
 	if group.position != bounds.position or group.size != bounds.size:
 		group.position = bounds.position
 		group.size = bounds.size
-		node_changed.emit(group.id)
+		_emit_node_changed(group.id)
 
 
 ## The box (unturned, as `position` and `size` store it) that fits a turned
@@ -529,7 +622,7 @@ func _layout_frame(frame: DesignNode, old_rect := Rect2(), depth := 0) -> void:
 		var new_size: Vector2 = result["size"]
 		if not new_size.is_equal_approx(frame.size):
 			frame.size = new_size
-			node_changed.emit(frame.id)
+			_emit_node_changed(frame.id)
 		for i in kids.size():
 			if layout_floating.has(kids[i].id):
 				continue
@@ -634,7 +727,7 @@ func _place_node(node: DesignNode, target: Rect2, depth := 0) -> void:
 		_:
 			node.position = target.position
 			node.size = target.size.max(Vector2.ZERO)
-	node_changed.emit(node.id)
+	_emit_node_changed(node.id)
 	if node.is_frame():
 		if node.has_auto_layout():
 			_layout_frame(node, old_rect, depth + 1)
@@ -646,11 +739,11 @@ func _place_node(node: DesignNode, target: Rect2, depth := 0) -> void:
 
 func _translate_subtree(node: DesignNode, delta: Vector2) -> void:
 	node.position += delta
-	node_changed.emit(node.id)
+	_emit_node_changed(node.id)
 	for id in get_descendant_ids(node.id):
 		var each := get_node_by_id(id)
 		each.position += delta
-		node_changed.emit(id)
+		_emit_node_changed(id)
 
 
 ## Lays out every auto layout frame on the page, innermost first.
@@ -677,19 +770,39 @@ func set_order(order: Array) -> void:
 	for node in nodes:
 		if not used.has(node.id):
 			new_list.append(node)
+	var before := get_child_map()
 	nodes = new_list
-	relayout_all()
-	# Reordering can change what a mask covers, and so a mask group's box.
-	var mask_groups := {}
-	for node in nodes:
-		if node.is_mask and node.parent_id != "":
-			mask_groups[node.parent_id] = true
-	for id in mask_groups:
-		_refit_groups_from(id)
+	var after := get_child_map()
+	# Only containers whose children changed order need work: auto layout
+	# frames lay out again, mask groups refit (reordering can change what a
+	# mask covers, and so the group's box), and main components around them
+	# update their instances.
+	var reordered := []
+	for parent_id in after:
+		if parent_id != "" and before.get(parent_id, []) != after[parent_id]:
+			reordered.append(parent_id)
+	for parent_id in before:
+		if parent_id != "" and not after.has(parent_id) and _by_id.has(parent_id):
+			reordered.append(parent_id)
+	var frames := reordered.map(func(id): return get_node_by_id(id)).filter(func(n): return n != null and n.has_auto_layout())
+	frames.sort_custom(func(a, b): return get_depth(a.id) > get_depth(b.id))
+	for frame in frames:
+		_refit_groups_from(frame.id)
+	for parent_id in reordered:
+		if after.get(parent_id, []).any(func(n): return n.is_mask):
+			_refit_groups_from(parent_id)
 	order_changed.emit()
 	changed.emit()
-	for id in nodes.filter(func(n): return n.is_component()).map(func(n): return n.id):
-		_after_change(id)
+	var components := {}
+	for parent_id in reordered:
+		var n := get_node_by_id(parent_id)
+		while n:
+			if n.is_component():
+				components[n.id] = true
+			n = get_node_by_id(n.parent_id) if n.parent_id != "" else null
+	if not components.is_empty():
+		for id in nodes.filter(func(n): return components.has(n.id)).map(func(n): return n.id):
+			_after_change(id)
 
 
 ## Sets a page's export settings (the active page when `page_id` is "").
@@ -819,6 +932,7 @@ func next_name(node_type: String, label := "") -> String:
 
 
 func clear() -> void:
+	_dicts.clear()
 	current_page = DesignPage.create(PAGE_LABEL + " 1")
 	pages = [current_page]
 	library = DesignLibrary.new()
@@ -988,6 +1102,7 @@ func load_dict(data: Variant) -> Error:
 	if new_pages.is_empty():
 		new_pages.append(DesignPage.create(PAGE_LABEL + " 1"))
 	pages = new_pages
+	_dicts.clear()
 	library = DesignLibrary.new()
 	library.load_dict(data.get("library", {}))
 	_clear_images()
@@ -1030,9 +1145,13 @@ func _repair_tree() -> void:
 				break
 			walked[current.parent_id] = true
 			current = seen[current.parent_id]
+	_structure_version += 1
 	# Fit groups to their children, innermost first.
 	var by_depth := nodes.duplicate()
-	by_depth.sort_custom(func(a, b): return get_depth(a.id) > get_depth(b.id))
+	var depths := {}
+	for node in nodes:
+		depths[node.id] = get_depth(node.id)
+	by_depth.sort_custom(func(a, b): return depths[a.id] > depths[b.id])
 	for node in by_depth:
 		if node.fits_children():
 			_refit_group(node)
@@ -1761,19 +1880,21 @@ func _sync_instance(inst: DesignNode, main: DesignNode, main_data: Array) -> voi
 			full += get_order().filter(func(x): return tree.has(x))
 	wanted = full
 	# Same stacking order as in the main component.
-	var order := get_order()
-	var inside := {}
-	for each in get_descendant_ids(inst.id):
-		inside[each] = true
-	var current := order.filter(func(each): return inside.has(each))
+	var current := get_descendant_ids(inst.id)
+	var index := get_index_map()
+	current.sort_custom(func(a, b): return index[a] < index[b])
 	if current != wanted:
+		var order := get_order()
+		var inside := {}
+		for each in current:
+			inside[each] = true
 		var rest := order.filter(func(each): return not inside.has(each))
 		var at := rest.find(inst.id) + 1
 		set_order(rest.slice(0, at) + wanted + rest.slice(at))
 
 
 func _set_if_different(node: DesignNode, data: Dictionary) -> void:
-	var now := node.to_dict()
+	var now := get_node_dict(node)
 	var scratch := DesignNode.from_dict(now)
 	scratch.apply_dict(data, false)
 	# Values that come from variables may differ (the instance can use

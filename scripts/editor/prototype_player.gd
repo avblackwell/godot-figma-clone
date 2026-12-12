@@ -86,6 +86,8 @@ static func copy_page_into(target: DesignDocument, source: DesignDocument) -> vo
 		if p == source.current_page:
 			active = page
 	target.sync_enabled = false
+	# Playing changes layers directly, so the copy keeps no derived data.
+	target.caches_enabled = false
 	target.library = DesignLibrary.new()
 	target.library.load_dict(source.library.to_dict())
 	target.pages = copies

@@ -420,7 +420,10 @@ var style_runs: Array = []
 ## While true the layer's name follows its text (until it is renamed).
 var auto_name := true
 var _layout: TextLayout
-var _layout_key := ""
+## What _layout was built from (see get_text_layout()).
+var _layout_key := []
+## [what the outline was made from, outline] (see get_local_outline()).
+var _outline_cache := []
 
 
 static func create(node_type: String) -> DesignNode:
@@ -1083,14 +1086,23 @@ func get_outline() -> PackedVector2Array:
 
 ## Outline of the unrotated shape.
 func get_local_outline() -> PackedVector2Array:
+	if type == TYPE_VECTOR:
+		return get_path_polyline()
+	if type == TYPE_LINE:
+		return PackedVector2Array([position, get_end()])
+	# Shapes are kept until their box or shape settings change.
+	var key := [type, position, size, corner_radius, point_count, star_ratio]
+	if _outline_cache.size() == 2 and _outline_cache[0] == key:
+		return _outline_cache[1]
+	var pts := _make_local_outline()
+	_outline_cache = [key, pts]
+	return pts
+
+
+func _make_local_outline() -> PackedVector2Array:
 	var pts := PackedVector2Array()
 	var b := get_rect()
 	match type:
-		TYPE_VECTOR:
-			return get_path_polyline()
-		TYPE_LINE:
-			pts.append(position)
-			pts.append(get_end())
 		TYPE_ELLIPSE:
 			var c := b.get_center()
 			var r := b.size * 0.5
@@ -1773,12 +1785,15 @@ static func name_for_text(content: String) -> String:
 ## Line layout for a text layer, cached until a property it depends on
 ## changes.
 func get_text_layout() -> TextLayout:
-	var key := "%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%d|%s|%s|%s" % [text, font_family, font_weight, font_italic, font_size,
+	# Compared as values (cheaper than formatting them into a string each
+	# time); the runs are kept as a deep copy, since they change in place.
+	var key := [text, font_family, font_weight, font_italic, font_size,
 		line_height, line_height_unit, letter_spacing, text_align, text_align_vertical, text_resize,
-		_layout_box_key(), text_display_color().to_html(true), text_decoration, text_case, list_type, list_level, paragraph_spacing, paragraph_indent,
-		str(style_runs)]
+		_layout_box_key(), text_display_color(), text_decoration, text_case, list_type, list_level, paragraph_spacing, paragraph_indent,
+		style_runs]
 	if _layout == null or key != _layout_key:
 		_layout = TextLayout.build(self)
+		key[key.size() - 1] = style_runs.duplicate(true)
 		_layout_key = key
 	return _layout
 
@@ -1893,13 +1908,13 @@ static func whole_text_style_data(data: Dictionary, props: Dictionary) -> Dictio
 	return d
 
 
-func _layout_box_key() -> String:
+func _layout_box_key() -> Variant:
 	match text_resize:
 		RESIZE_AUTO_WIDTH:
-			return ""
+			return null
 		RESIZE_AUTO_HEIGHT:
-			return str(size.x)
-	return str(size)
+			return size.x
+	return size
 
 
 ## Resizes the box of auto width and auto height text to fit its content.

@@ -42,6 +42,8 @@ var _position_row: Control
 var _position_menu: OptionButton
 var _refresh_queued := false
 var _updating := false
+## Set when a refresh was skipped while the panel was hidden.
+var _stale := false
 
 
 func setup(p_state: AppState) -> void:
@@ -317,7 +319,22 @@ func layer_names() -> Dictionary:
 func _queue_refresh() -> void:
 	if not _refresh_queued:
 		_refresh_queued = true
-		_refresh.call_deferred()
+		_refresh_if_shown.call_deferred()
+
+
+## While the Design tab is showing, the panel waits until it is shown.
+func _refresh_if_shown() -> void:
+	if is_visible_in_tree() or not is_inside_tree():
+		_refresh()
+	else:
+		_refresh_queued = false
+		_stale = true
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_VISIBILITY_CHANGED and _stale and is_visible_in_tree() and state:
+		_stale = false
+		_refresh()
 
 
 func _refresh() -> void:
