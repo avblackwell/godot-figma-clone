@@ -508,9 +508,8 @@ func _drag_marquee(pos: Vector2) -> void:
 # --- Create -----------------------------------------------------------------
 
 func _begin_create(screen: Vector2) -> void:
-	var node_type := AppState.node_type_for_tool(state.tool)
-	var node := DesignNode.create(node_type)
-	node.name = state.document.next_name(node_type)
+	var node := AppState.create_node_for_tool(state.tool)
+	node.name = state.document.next_name(node.type, AppState.tool_label(state.tool) if state.tool == AppState.Tool.ARROW else "")
 	node.position = screen_to_world(screen).round()
 	node.size = Vector2.ZERO
 	state.document.add_node(node)
@@ -554,7 +553,7 @@ func _finish_create(was_dragged: bool) -> void:
 		state.document.set_node_props(node.id, {"width": default_size.x, "height": default_size.y})
 	elif node.type != DesignNode.TYPE_LINE:
 		state.document.set_node_props(node.id, {"width": maxf(node.size.x, 1.0), "height": maxf(node.size.y, 1.0)})
-	state.commit_live_insert([node.id], "Add " + DesignNode.type_label(node.type).to_lower())
+	state.commit_live_insert([node.id], "Add " + ("arrow" if node.is_arrow() else DesignNode.type_label(node.type).to_lower()))
 	state.set_tool(AppState.Tool.MOVE)
 
 
@@ -628,7 +627,7 @@ func _draw_node(node: DesignNode) -> void:
 	var has_stroke := node.stroke.a > 0.0 and node.stroke_width > 0.0
 	if node.type == DesignNode.TYPE_LINE:
 		if has_stroke:
-			draw_line(node.position, node.get_end(), _fade(node.stroke, alpha), node.stroke_width, true)
+			_draw_line_node(node, _fade(node.stroke, alpha))
 		return
 	var b := node.get_bounds()
 	if b.size.x <= 0.0 or b.size.y <= 0.0:
@@ -645,6 +644,17 @@ func _draw_node(node: DesignNode) -> void:
 	if has_stroke:
 		# Strokes are centred on the outline.
 		draw_polyline(_closed(pts), _fade(node.stroke, alpha), node.stroke_width, true)
+
+
+func _draw_line_node(node: DesignNode, color: Color) -> void:
+	var geo := node.get_line_geometry()
+	var shaft: PackedVector2Array = geo["shaft"]
+	draw_line(shaft[0], shaft[1], color, node.stroke_width, true)
+	for pts in geo["fills"]:
+		draw_colored_polygon(pts, color)
+		draw_polyline(_closed(pts), color, 1.0 / zoom, true)
+	for pts in geo["strokes"]:
+		draw_polyline(pts, color, node.stroke_width, true)
 
 
 static func _fade(c: Color, alpha: float) -> Color:

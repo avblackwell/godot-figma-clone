@@ -12,11 +12,11 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 ## What works today
 
 - **Infinite canvas** with scroll to pan, Ctrl/Cmd+scroll or pinch to zoom around the pointer, Space-drag, middle-drag or the Hand tool to pan, and a pixel grid from 800% zoom.
-- **Shapes:** rectangles (with corner radius), ellipses and lines. Drag to draw, click to place a default size, Shift to constrain, Alt to draw from the centre. The tool returns to Move after drawing.
+- **Shapes:** rectangles, ellipses, lines, arrows, polygons and stars, all from the shape tool menu in the tool bar. Polygons and stars have a point count (3 to 60), stars an inner radius ratio, and rectangles, polygons and stars take a corner radius. Lines have start and end points (line, triangle, reversed triangle, circle and diamond arrows, round and square caps) with a swap button; the Arrow tool draws a line with a line arrow at its end. Drag to draw, click to place a default size, Shift to constrain, Alt to draw from the centre. The tool returns to Move after drawing.
 - **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label.
 - **Move and resize:** drag to move (Shift locks the axis, Alt-drag duplicates), corner and edge handles to resize one or many layers (Shift keeps proportions, Alt resizes from the centre), line end points with 45° snapping, arrow-key nudges (Shift for 10 px).
 - **Layers panel:** frontmost first, rename by double-click, drag to reorder, hover to show and toggle visibility and lock.
-- **Design panel:** X, Y, W and H for one layer or a whole selection, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
+- **Design panel:** X, Y, W and H for one layer or a whole selection, opacity, corner radius, point count and star ratio, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
 - **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt.
 
@@ -27,7 +27,7 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Action | Shortcut |
 | --- | --- |
 | Move / Hand tool | V / H |
-| Rectangle / Ellipse / Line | R / O / L |
+| Rectangle / Ellipse / Line / Arrow | R / O / L / Shift + L |
 | Pan | Space + drag, middle-drag, scroll |
 | Zoom | Ctrl + scroll, pinch, Ctrl + = / Ctrl + - |
 | Zoom to 100% / fit / selection | Shift + 0 / Shift + 1 / Shift + 2 |

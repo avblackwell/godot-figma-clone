@@ -91,6 +91,9 @@ func _define_commands() -> void:
 		"tool_rect": ["Rectangle", KEY_R],
 		"tool_ellipse": ["Ellipse", KEY_O],
 		"tool_line": ["Line", KEY_L],
+		"tool_arrow": ["Arrow", KEY_MASK_SHIFT | KEY_L],
+		"tool_polygon": ["Polygon", 0],
+		"tool_star": ["Star", 0],
 	}
 
 
@@ -172,6 +175,12 @@ func run_command(command: String) -> void:
 			state.set_tool(AppState.Tool.ELLIPSE)
 		"tool_line":
 			state.set_tool(AppState.Tool.LINE)
+		"tool_arrow":
+			state.set_tool(AppState.Tool.ARROW)
+		"tool_polygon":
+			state.set_tool(AppState.Tool.POLYGON)
+		"tool_star":
+			state.set_tool(AppState.Tool.STAR)
 
 
 ## Keyboard shortcuts. Called for keys the canvas receives and for keys no
@@ -240,7 +249,7 @@ func handle_shortcut(event: InputEvent) -> bool:
 			KEY_O:
 				command = "tool_ellipse"
 			KEY_L:
-				command = "tool_line"
+				command = "tool_arrow" if shift else "tool_line"
 			KEY_DELETE, KEY_BACKSPACE:
 				command = "delete"
 			KEY_ESCAPE:
@@ -425,7 +434,10 @@ func _build_toolbar() -> PanelContainer:
 	var shape_more := ToolbarButton.new("chevron_down", "Shape tools", Vector2(16, 32))
 	shape_more.icon_size = 12
 	row.add_child(shape_more)
-	_shape_menu = _make_menu(["tool_rect", "tool_line", "tool_ellipse"])
+	_shape_menu = _make_menu(["tool_rect", "tool_line", "tool_arrow", "tool_ellipse", "tool_polygon", "tool_star"])
+	# The menu marks the shape the button currently shows.
+	for i in _shape_menu.item_count:
+		_shape_menu.set_item_as_radio_checkable(i, true)
 	shape_more.add_child(_shape_menu)
 	shape_more.pressed.connect(func(): _popup_above(_shape_menu, _shape_button))
 	return panel
@@ -476,9 +488,20 @@ func _update_tool_buttons() -> void:
 	_move_button.tooltip_text = "Hand tool (H)" if t == AppState.Tool.HAND else "Move (V)"
 	_move_button.active = t == AppState.Tool.MOVE or t == AppState.Tool.HAND
 	var shape := state.last_shape_tool
-	_shape_button.icon_name = AppState.node_type_for_tool(shape)
-	_shape_button.tooltip_text = {AppState.Tool.RECT: "Rectangle (R)", AppState.Tool.ELLIPSE: "Ellipse (O)", AppState.Tool.LINE: "Line (L)"}[shape]
+	var command := "tool_" + AppState.tool_icon(shape)
+	_shape_button.icon_name = AppState.tool_icon(shape)
+	_shape_button.tooltip_text = _command_tooltip(command)
 	_shape_button.active = AppState.is_shape_tool(t)
+	for i in _shape_menu.item_count:
+		_shape_menu.set_item_checked(i, _shape_menu.get_item_metadata(i) == command)
+
+
+## "Arrow (Shift+L)", or just "Polygon" for commands without a shortcut.
+func _command_tooltip(command: String) -> String:
+	var entry: Array = _commands[command]
+	if entry[1] == 0:
+		return entry[0]
+	return "%s (%s)" % [entry[0], OS.get_keycode_string(entry[1])]
 
 
 func _update_zoom_label() -> void:

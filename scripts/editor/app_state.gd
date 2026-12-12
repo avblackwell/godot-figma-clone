@@ -13,7 +13,10 @@ signal tool_changed(tool: int)
 ## The file path or the unsaved-changes flag changed.
 signal file_state_changed
 
-enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE }
+enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, ARROW, POLYGON, STAR }
+
+## Shape tools in the order the toolbar's shape menu lists them.
+const SHAPE_TOOLS := [Tool.RECT, Tool.LINE, Tool.ARROW, Tool.ELLIPSE, Tool.POLYGON, Tool.STAR]
 
 const CLIPBOARD_FORMAT := "godot-design-clipboard"
 
@@ -47,9 +50,42 @@ static func node_type_for_tool(t: int) -> String:
 			return DesignNode.TYPE_RECT
 		Tool.ELLIPSE:
 			return DesignNode.TYPE_ELLIPSE
-		Tool.LINE:
+		Tool.LINE, Tool.ARROW:
 			return DesignNode.TYPE_LINE
+		Tool.POLYGON:
+			return DesignNode.TYPE_POLYGON
+		Tool.STAR:
+			return DesignNode.TYPE_STAR
 	return ""
+
+
+## A new, unnamed layer of the kind `t` draws.
+static func create_node_for_tool(t: int) -> DesignNode:
+	if t == Tool.ARROW:
+		return DesignNode.create_arrow()
+	return DesignNode.create(node_type_for_tool(t))
+
+
+static func tool_label(t: int) -> String:
+	match t:
+		Tool.MOVE:
+			return "Move"
+		Tool.HAND:
+			return "Hand tool"
+		Tool.ARROW:
+			return "Arrow"
+	return DesignNode.type_label(node_type_for_tool(t))
+
+
+static func tool_icon(t: int) -> String:
+	match t:
+		Tool.MOVE:
+			return "move"
+		Tool.HAND:
+			return "hand"
+		Tool.ARROW:
+			return "arrow"
+	return node_type_for_tool(t)
 
 
 static func is_shape_tool(t: int) -> bool:
