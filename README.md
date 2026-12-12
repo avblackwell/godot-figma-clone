@@ -11,6 +11,10 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 
 ## What works today
 
+- **Window chrome:** a dark tab strip along the top with a Home tab (recent files with thumbnails, new and open) and one tab per open file (each its own document and undo history; hover to close, middle-click to close, drag to reorder, unsaved files marked with a dot), a navigation rail on the left (Layers, Find), a file header with the main menu and file actions, Minimize UI (Shift + \\) and Show/Hide UI (Ctrl + \\), and side panels you can resize by dragging their inner edge.
+- **Quick actions:** the Actions button in the tool bar, or Ctrl + K / Ctrl + /, opens a searchable list of every command.
+- **View options** in the zoom menu: pixel grid, rulers (Shift + R) and outline mode (Ctrl + Y).
+
 - **Infinite canvas** with scroll to pan, Ctrl/Cmd+scroll or pinch to zoom around the pointer, Space-drag, middle-drag or the Hand tool to pan, and a pixel grid from 800% zoom.
 - **Shapes:** rectangles (with corner radius), ellipses and lines. Drag to draw, click to place a default size, Shift to constrain, Alt to draw from the centre. The tool returns to Move after drawing.
 - **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label.
@@ -18,7 +22,7 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 - **Text:** the Text tool (T) makes auto width text with a click or a fixed-size box with a drag. Double-click a text layer (or press Enter) to edit it on the canvas, with caret, mouse and keyboard selection, word jumps, clipboard and its own undo while typing; Escape or a click outside finishes, and text left empty is removed. Auto width text grows as you type, auto height text wraps at its width, and fixed boxes keep their size. Dragging a text layer's side switches it to auto height and dragging its height fixes the box, as in other design tools. Text layers are named after their content until renamed.
 - **Typography:** font family (Inter is bundled, plus any installed font, with search), style (Thin to Black, with italics), size, line height (Auto, px or %), letter spacing, horizontal alignment including justify, vertical alignment, and auto width / auto height / fixed resizing in the Layout section. Text is drawn sharp at every zoom level.
 - **Layers panel:** frontmost first, rename by double-click, drag to reorder, hover to show and toggle visibility and lock.
-- **Design panel:** X, Y, W and H for one layer or a whole selection, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
+- **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
 - **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt.
 
@@ -43,7 +47,12 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Bring forward / backward | Ctrl + ] / Ctrl + [ |
 | Bring to front / back | Ctrl + Alt + ] / Ctrl + Alt + [ |
 | Show/hide, lock/unlock | Ctrl + Shift + H / Ctrl + Shift + L |
-| Hide panels | Ctrl + \\ |
+| Align left / h-center / right | Alt + A / Alt + H / Alt + D |
+| Align top / v-center / bottom | Alt + W / Alt + V / Alt + S |
+| Rulers / Outlines / Pixel grid | Shift + R / Ctrl + Y / Shift + ' |
+| Find layers / Quick actions | Ctrl + F / Ctrl + K |
+| Minimize UI / Hide UI | Shift + \\ / Ctrl + \\ |
+| New tab / Close tab / Next tab | Ctrl + N / Ctrl + W / Ctrl + Tab |
 | New / Open / Save / Save as | Ctrl + N / O / S / Shift + S |
 
 ## Project layout
