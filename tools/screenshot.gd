@@ -60,6 +60,10 @@ func _run() -> void:
 	nodes.append(button)
 	state.add_new_nodes(nodes, "Sample")
 	state.set_selection([avatar.id])
+	main.active().canvas.show_rulers = true
+	main.new_tab()
+	main.new_tab()
+	main._select(0)
 	for i in 6:
 		await process_frame
 	var img := root.get_texture().get_image()

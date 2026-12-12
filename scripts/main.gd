@@ -1,30 +1,30 @@
 extends Control
-## Builds the editor window: layers panel on the left, canvas in the middle
-## with a floating tool bar, design panel on the right. Owns menus, keyboard
-## shortcuts and file dialogs.
+## The app window: file tabs along the top, one EditorWorkspace per tab
+## below. Handles app-level commands (new, open, save, tabs, quit), keyboard
+## routing, quick actions and file dialogs.
 
 const APP_NAME := "Godot Design Editor"
 
-var state: AppState
-var canvas: CanvasView
-var layers: LayersPanel
-var properties: PropertiesPanel
+var workspaces: Array[EditorWorkspace] = []
+var current_index := -1
 
-var _commands := {}
-var _left_panel: Control
-var _right_panel: Control
-var _left_sep: Control
-var _right_sep: Control
-var _title_label: Label
-var _status_label: Label
-var _zoom_button: Button
-var _move_button: ToolbarButton
-var _shape_button: ToolbarButton
-var _main_menu: PopupMenu
-var _zoom_menu: PopupMenu
-var _move_menu: PopupMenu
-var _shape_menu: PopupMenu
-var _context_menu: PopupMenu
+## The active tab's pieces, for convenience (and tests).
+var state: AppState:
+	get:
+		return active().state
+var canvas: CanvasView:
+	get:
+		return active().canvas
+var layers: LayersPanel:
+	get:
+		return active().layers
+var properties: PropertiesPanel:
+	get:
+		return active().properties
+
+var _tabs: TabBar
+var _stack: Control
+var _quick_actions: QuickActions
 var _file_dialog: FileDialog
 var _confirm: ConfirmationDialog
 var _error: AcceptDialog
@@ -33,19 +33,10 @@ var _pending_after_confirm := Callable()
 
 func _ready() -> void:
 	theme = UiTheme.build()
-	state = AppState.new()
-	state.name = "AppState"
-	add_child(state)
 	get_tree().set_auto_accept_quit(false)
-	_define_commands()
 	_build_ui()
 	_build_dialogs()
-	state.tool_changed.connect(func(_t): _update_tool_buttons())
-	state.file_state_changed.connect(_update_title)
-	canvas.view_changed.connect(_update_zoom_label)
-	_update_tool_buttons()
-	_update_title()
-	_update_zoom_label()
+	new_tab()
 
 
 func _notification(what: int) -> void:
@@ -53,129 +44,161 @@ func _notification(what: int) -> void:
 		run_command("quit")
 
 
-# --- Commands ---------------------------------------------------------------
+func active() -> EditorWorkspace:
+	return workspaces[current_index] if current_index >= 0 and current_index < workspaces.size() else null
 
-func _define_commands() -> void:
-	var cmd := KEY_MASK_CMD_OR_CTRL
-	_commands = {
-		"new": ["New", cmd | KEY_N],
-		"open": ["Open…", cmd | KEY_O],
-		"save": ["Save", cmd | KEY_S],
-		"save_as": ["Save as…", cmd | KEY_MASK_SHIFT | KEY_S],
-		"quit": ["Quit", cmd | KEY_Q],
-		"undo": ["Undo", cmd | KEY_Z],
-		"redo": ["Redo", cmd | KEY_MASK_SHIFT | KEY_Z],
-		"copy": ["Copy", cmd | KEY_C],
-		"cut": ["Cut", cmd | KEY_X],
-		"paste": ["Paste", cmd | KEY_V],
-		"duplicate": ["Duplicate", cmd | KEY_D],
-		"delete": ["Delete", KEY_DELETE],
-		"select_all": ["Select all", cmd | KEY_A],
-		"deselect": ["Select none", KEY_ESCAPE],
-		"zoom_in": ["Zoom in", cmd | KEY_EQUAL],
-		"zoom_out": ["Zoom out", cmd | KEY_MINUS],
-		"zoom_fit": ["Zoom to fit", KEY_MASK_SHIFT | KEY_1],
-		"zoom_selection": ["Zoom to selection", KEY_MASK_SHIFT | KEY_2],
-		"zoom_50": ["Zoom to 50%", 0],
-		"zoom_100": ["Zoom to 100%", KEY_MASK_SHIFT | KEY_0],
-		"zoom_200": ["Zoom to 200%", 0],
-		"toggle_ui": ["Show/Hide UI", cmd | KEY_BACKSLASH],
-		"bring_to_front": ["Bring to front", cmd | KEY_MASK_ALT | KEY_BRACKETRIGHT],
-		"bring_forward": ["Bring forward", cmd | KEY_BRACKETRIGHT],
-		"send_backward": ["Send backward", cmd | KEY_BRACKETLEFT],
-		"send_to_back": ["Send to back", cmd | KEY_MASK_ALT | KEY_BRACKETLEFT],
-		"toggle_visible": ["Show/Hide", cmd | KEY_MASK_SHIFT | KEY_H],
-		"toggle_lock": ["Lock/Unlock", cmd | KEY_MASK_SHIFT | KEY_L],
-		"tool_move": ["Move", KEY_V],
-		"tool_hand": ["Hand tool", KEY_H],
-		"tool_rect": ["Rectangle", KEY_R],
-		"tool_ellipse": ["Ellipse", KEY_O],
-		"tool_line": ["Line", KEY_L],
-	}
 
+# --- Tabs -------------------------------------------------------------------
+
+func _build_ui() -> void:
+	var root := VBoxContainer.new()
+	root.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	root.add_theme_constant_override("separation", 0)
+	add_child(root)
+
+	var bar := PanelContainer.new()
+	var bar_style := UiTheme.box(UiTheme.TAB_BAR, 0, 8, 5)
+	bar.add_theme_stylebox_override("panel", bar_style)
+	root.add_child(bar)
+	var bar_row := HBoxContainer.new()
+	bar_row.add_theme_constant_override("separation", 6)
+	bar.add_child(bar_row)
+	_tabs = TabBar.new()
+	_tabs.tab_close_display_policy = TabBar.CLOSE_BUTTON_SHOW_ACTIVE_ONLY
+	_tabs.drag_to_rearrange_enabled = true
+	_tabs.clip_tabs = true
+	_tabs.max_tab_width = 220
+	_tabs.focus_mode = FOCUS_NONE
+	_tabs.size_flags_horizontal = SIZE_EXPAND_FILL
+	_tabs.tab_changed.connect(_on_tab_changed)
+	_tabs.tab_close_pressed.connect(close_tab)
+	_tabs.active_tab_rearranged.connect(_on_tab_moved)
+	bar_row.add_child(_tabs)
+	var add := Button.new()
+	add.text = "+"
+	add.flat = true
+	add.focus_mode = FOCUS_NONE
+	add.tooltip_text = "New design file (%s)" % Commands.shortcut_text("new")
+	add.custom_minimum_size = Vector2(28, 28)
+	add.add_theme_color_override("font_color", Color(1, 1, 1, 0.7))
+	add.add_theme_color_override("font_hover_color", Color.WHITE)
+	add.add_theme_stylebox_override("hover", UiTheme.box(Color(1, 1, 1, 0.1), 6))
+	add.add_theme_font_size_override("font_size", 16)
+	add.pressed.connect(func(): new_tab())
+	bar_row.add_child(add)
+
+	_stack = Control.new()
+	_stack.size_flags_vertical = SIZE_EXPAND_FILL
+	root.add_child(_stack)
+
+	_quick_actions = QuickActions.new()
+	_quick_actions.command_chosen.connect(run_command)
+	add_child(_quick_actions)
+
+
+func new_tab() -> EditorWorkspace:
+	var ws := EditorWorkspace.new()
+	ws.command_sink = run_command
+	ws.shortcut_handler = handle_shortcut
+	ws.visible = false
+	_stack.add_child(ws)
+	workspaces.append(ws)
+	_tabs.add_tab(ws.get_title())
+	ws.title_changed.connect(_on_workspace_title_changed.bind(ws))
+	_select(workspaces.size() - 1)
+	return ws
+
+
+func _select(index: int) -> void:
+	if _tabs.current_tab != index:
+		_tabs.current_tab = index # emits tab_changed
+	else:
+		_on_tab_changed(index)
+
+
+func _on_tab_changed(index: int) -> void:
+	current_index = index
+	for i in workspaces.size():
+		workspaces[i].visible = i == index
+	_update_window_title()
+
+
+func _on_tab_moved(to_index: int) -> void:
+	var ws := workspaces[current_index]
+	workspaces.remove_at(current_index)
+	workspaces.insert(to_index, ws)
+	current_index = to_index
+
+
+func close_tab(index: int) -> void:
+	var ws := workspaces[index]
+	var close := func():
+		workspaces.remove_at(index)
+		_tabs.remove_tab(index)
+		ws.queue_free()
+		if workspaces.is_empty():
+			new_tab()
+		else:
+			_select(clampi(_tabs.current_tab, 0, workspaces.size() - 1))
+	if ws.state.is_dirty():
+		_select(index)
+		_confirm_discard(close, "%s has unsaved changes. Close it anyway?" % ws.get_title())
+	else:
+		close.call()
+
+
+func _on_workspace_title_changed(ws: EditorWorkspace) -> void:
+	var i := workspaces.find(ws)
+	if i < 0:
+		return
+	_tabs.set_tab_title(i, ws.get_title() + ("  •" if ws.state.is_dirty() else ""))
+	_tabs.set_tab_tooltip(i, ws.state.file_path if ws.state.file_path != "" else ws.get_title())
+	if i == current_index:
+		_update_window_title()
+
+
+func _update_window_title() -> void:
+	var ws := active()
+	if ws:
+		get_window().title = "%s%s – %s" % [ws.get_title(), " •" if ws.state.is_dirty() else "", APP_NAME]
+
+
+# --- Commands and shortcuts -------------------------------------------------
 
 func run_command(command: String) -> void:
-	if canvas.is_dragging() and command != "quit":
-		return
 	match command:
 		"new":
-			_confirm_discard(func(): state.new_document(); canvas.reset_view())
+			new_tab()
 		"open":
-			_confirm_discard(_show_open_dialog)
+			_show_open_dialog()
 		"save":
 			if state.file_path == "":
 				_show_save_dialog()
 			else:
-				_save_to(state.file_path)
+				_save_to(active(), state.file_path)
 		"save_as":
 			_show_save_dialog()
+		"close_tab":
+			close_tab(current_index)
+		"next_tab":
+			_select((current_index + 1) % workspaces.size())
+		"previous_tab":
+			_select((current_index - 1 + workspaces.size()) % workspaces.size())
+		"quick_actions":
+			_quick_actions.open_centered_in(Rect2(get_screen_position(), size))
 		"quit":
-			_confirm_discard(func(): get_tree().quit())
-		"undo":
-			state.undo_redo.undo()
-		"redo":
-			state.undo_redo.redo()
-		"copy":
-			state.copy_selected()
-		"cut":
-			state.cut_selected()
-		"paste":
-			state.paste()
-		"duplicate":
-			state.duplicate_selected()
-		"delete":
-			state.delete_selected()
-		"select_all":
-			state.select_all()
-		"deselect":
-			if state.tool != AppState.Tool.MOVE:
-				state.set_tool(AppState.Tool.MOVE)
+			var dirty := workspaces.filter(func(w): return w.state.is_dirty())
+			if dirty.is_empty():
+				get_tree().quit()
 			else:
-				state.clear_selection()
-		"zoom_in":
-			canvas.zoom_in()
-		"zoom_out":
-			canvas.zoom_out()
-		"zoom_fit":
-			canvas.zoom_to_fit()
-		"zoom_selection":
-			canvas.zoom_to_selection()
-		"zoom_50":
-			canvas.set_zoom_centered(0.5)
-		"zoom_100":
-			canvas.set_zoom_centered(1.0)
-		"zoom_200":
-			canvas.set_zoom_centered(2.0)
-		"toggle_ui":
-			var show := not _left_panel.visible
-			for c in [_left_panel, _right_panel, _left_sep, _right_sep]:
-				c.visible = show
-		"bring_to_front":
-			state.bring_to_front()
-		"bring_forward":
-			state.bring_forward()
-		"send_backward":
-			state.send_backward()
-		"send_to_back":
-			state.send_to_back()
-		"toggle_visible":
-			state.toggle_visible_selected()
-		"toggle_lock":
-			state.toggle_locked_selected()
-		"tool_move":
-			state.set_tool(AppState.Tool.MOVE)
-		"tool_hand":
-			state.set_tool(AppState.Tool.HAND)
-		"tool_rect":
-			state.set_tool(AppState.Tool.RECT)
-		"tool_ellipse":
-			state.set_tool(AppState.Tool.ELLIPSE)
-		"tool_line":
-			state.set_tool(AppState.Tool.LINE)
+				var msg := "%s has unsaved changes. Quit anyway?" % dirty[0].get_title() if dirty.size() == 1 else "%d files have unsaved changes. Quit anyway?" % dirty.size()
+				_confirm_discard(func(): get_tree().quit(), msg)
+		_:
+			active().run_command(command)
 
 
-## Keyboard shortcuts. Called for keys the canvas receives and for keys no
-## focused control used. Returns true when the key was handled.
+## Keyboard shortcuts, for keys the canvas receives and keys no focused
+## control used. Returns true when the key was handled.
 func handle_shortcut(event: InputEvent) -> bool:
 	var k := event as InputEventKey
 	if k == null:
@@ -185,82 +208,12 @@ func handle_shortcut(event: InputEvent) -> bool:
 		return true
 	if not k.pressed:
 		return false
-	var cmd := k.is_command_or_control_pressed()
-	var shift := k.shift_pressed
-	var alt := k.alt_pressed
-	var command := ""
-	if cmd:
-		match k.keycode:
-			KEY_Z:
-				command = "redo" if shift else "undo"
-			KEY_Y:
-				command = "redo"
-			KEY_S:
-				command = "save_as" if shift else "save"
-			KEY_O:
-				command = "open"
-			KEY_N:
-				command = "new"
-			KEY_Q:
-				command = "quit"
-			KEY_C:
-				command = "copy"
-			KEY_X:
-				command = "cut"
-			KEY_V:
-				command = "paste"
-			KEY_D:
-				command = "duplicate"
-			KEY_A:
-				command = "select_all"
-			KEY_EQUAL, KEY_PLUS, KEY_KP_ADD:
-				command = "zoom_in"
-			KEY_MINUS, KEY_KP_SUBTRACT:
-				command = "zoom_out"
-			KEY_0:
-				command = "zoom_100"
-			KEY_BACKSLASH:
-				command = "toggle_ui"
-			KEY_BRACKETRIGHT:
-				command = "bring_to_front" if alt else "bring_forward"
-			KEY_BRACKETLEFT:
-				command = "send_to_back" if alt else "send_backward"
-			KEY_H:
-				command = "toggle_visible" if shift else ""
-			KEY_L:
-				command = "toggle_lock" if shift else ""
-	else:
-		match k.keycode:
-			KEY_V:
-				command = "tool_move"
-			KEY_H:
-				command = "tool_hand"
-			KEY_R:
-				command = "tool_rect"
-			KEY_O:
-				command = "tool_ellipse"
-			KEY_L:
-				command = "tool_line"
-			KEY_DELETE, KEY_BACKSPACE:
-				command = "delete"
-			KEY_ESCAPE:
-				command = "deselect"
-			KEY_1:
-				command = "zoom_fit" if shift else ""
-			KEY_2:
-				command = "zoom_selection" if shift else ""
-			KEY_0:
-				command = "zoom_100" if shift else ""
-			KEY_EQUAL, KEY_PLUS, KEY_KP_ADD:
-				command = "zoom_in"
-			KEY_MINUS, KEY_KP_SUBTRACT:
-				command = "zoom_out"
-			KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN:
-				if not canvas.is_dragging():
-					var step := 10.0 if shift else 1.0
-					var dir := {KEY_LEFT: Vector2.LEFT, KEY_RIGHT: Vector2.RIGHT, KEY_UP: Vector2.UP, KEY_DOWN: Vector2.DOWN}
-					state.nudge_selected(dir[k.keycode] * step)
-				return true
+	if not k.is_command_or_control_pressed() and not k.alt_pressed:
+		var dirs := {KEY_LEFT: Vector2.LEFT, KEY_RIGHT: Vector2.RIGHT, KEY_UP: Vector2.UP, KEY_DOWN: Vector2.DOWN}
+		if dirs.has(k.keycode):
+			active().nudge(dirs[k.keycode] * (10.0 if k.shift_pressed else 1.0))
+			return true
+	var command := Commands.for_event(k)
 	if command == "":
 		return false
 	if k.echo and not command in ["undo", "redo", "zoom_in", "zoom_out"]:
@@ -272,223 +225,6 @@ func handle_shortcut(event: InputEvent) -> bool:
 func _unhandled_key_input(event: InputEvent) -> void:
 	if handle_shortcut(event):
 		get_viewport().set_input_as_handled()
-
-
-# --- UI ---------------------------------------------------------------------
-
-func _build_ui() -> void:
-	var body := HBoxContainer.new()
-	body.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
-	body.add_theme_constant_override("separation", 0)
-	add_child(body)
-
-	# Left: file header + layers.
-	var left := PanelContainer.new()
-	left.custom_minimum_size = Vector2(UiTheme.PANEL_WIDTH, 0)
-	body.add_child(left)
-	_left_panel = left
-	var left_box := VBoxContainer.new()
-	left_box.add_theme_constant_override("separation", 0)
-	left.add_child(left_box)
-	left_box.add_child(_build_file_header())
-	left_box.add_child(HSeparator.new())
-	layers = LayersPanel.new()
-	layers.size_flags_vertical = SIZE_EXPAND_FILL
-	left_box.add_child(layers)
-	_left_sep = VSeparator.new()
-	body.add_child(_left_sep)
-
-	# Centre: canvas with the floating tool bar.
-	var center := Control.new()
-	center.size_flags_horizontal = SIZE_EXPAND_FILL
-	center.clip_contents = true
-	body.add_child(center)
-	canvas = CanvasView.new()
-	canvas.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
-	center.add_child(canvas)
-	var toolbar := _build_toolbar()
-	center.add_child(toolbar)
-	toolbar.set_anchors_and_offsets_preset(PRESET_CENTER_BOTTOM, PRESET_MODE_MINSIZE, 16)
-	toolbar.grow_horizontal = GROW_DIRECTION_BOTH
-	toolbar.grow_vertical = GROW_DIRECTION_BEGIN
-
-	# Right: zoom + design panel.
-	_right_sep = VSeparator.new()
-	body.add_child(_right_sep)
-	var right := PanelContainer.new()
-	right.custom_minimum_size = Vector2(UiTheme.PANEL_WIDTH, 0)
-	body.add_child(right)
-	_right_panel = right
-	var right_box := VBoxContainer.new()
-	right_box.add_theme_constant_override("separation", 0)
-	right.add_child(right_box)
-	right_box.add_child(_build_right_header())
-	right_box.add_child(HSeparator.new())
-	var scroll := ScrollContainer.new()
-	scroll.size_flags_vertical = SIZE_EXPAND_FILL
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	right_box.add_child(scroll)
-	properties = PropertiesPanel.new()
-	properties.size_flags_horizontal = SIZE_EXPAND_FILL
-	scroll.add_child(properties)
-
-	canvas.setup(state)
-	canvas.shortcut_handler = handle_shortcut
-	canvas.context_menu_requested.connect(_show_context_menu)
-	layers.setup(state)
-	properties.setup(state)
-
-	_context_menu = PopupMenu.new()
-	_context_menu.index_pressed.connect(func(i): run_command(_context_menu.get_item_metadata(i)))
-	add_child(_context_menu)
-
-
-func _build_file_header() -> Control:
-	var margin := MarginContainer.new()
-	margin.add_theme_constant_override("margin_left", 8)
-	margin.add_theme_constant_override("margin_right", 8)
-	margin.add_theme_constant_override("margin_top", 8)
-	margin.add_theme_constant_override("margin_bottom", 8)
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 6)
-	margin.add_child(row)
-	var menu_button := ToolbarButton.new("menu", "Main menu")
-	row.add_child(menu_button)
-	_main_menu = PopupMenu.new()
-	for entry in [
-		["File", ["new", "open", "-", "save", "save_as", "-", "quit"]],
-		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect"]],
-		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "toggle_ui"]],
-		["Object", ["bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]],
-	]:
-		var sub := _make_menu(entry[1])
-		_main_menu.add_submenu_node_item(entry[0], sub)
-	menu_button.add_child(_main_menu)
-	menu_button.pressed.connect(func(): _popup_below(_main_menu, menu_button))
-	var titles := VBoxContainer.new()
-	titles.add_theme_constant_override("separation", 0)
-	titles.size_flags_horizontal = SIZE_EXPAND_FILL
-	_title_label = Label.new()
-	_title_label.theme_type_variation = "SectionLabel"
-	_title_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	titles.add_child(_title_label)
-	_status_label = Label.new()
-	_status_label.theme_type_variation = "SecondaryLabel"
-	titles.add_child(_status_label)
-	row.add_child(titles)
-	return margin
-
-
-func _build_right_header() -> Control:
-	var margin := MarginContainer.new()
-	margin.add_theme_constant_override("margin_left", 8)
-	margin.add_theme_constant_override("margin_right", 8)
-	margin.add_theme_constant_override("margin_top", 8)
-	margin.add_theme_constant_override("margin_bottom", 8)
-	var row := HBoxContainer.new()
-	margin.add_child(row)
-	var spacer := Control.new()
-	spacer.size_flags_horizontal = SIZE_EXPAND_FILL
-	row.add_child(spacer)
-	_zoom_button = Button.new()
-	_zoom_button.focus_mode = FOCUS_NONE
-	_zoom_button.custom_minimum_size = Vector2(64, 32)
-	_zoom_button.tooltip_text = "Zoom and view options"
-	row.add_child(_zoom_button)
-	_zoom_menu = _make_menu(["zoom_in", "zoom_out", "-", "zoom_fit", "zoom_selection", "-", "zoom_50", "zoom_100", "zoom_200"])
-	_zoom_button.add_child(_zoom_menu)
-	_zoom_button.pressed.connect(func(): _popup_below(_zoom_menu, _zoom_button))
-	return margin
-
-
-func _build_toolbar() -> PanelContainer:
-	var panel := PanelContainer.new()
-	panel.add_theme_stylebox_override("panel", UiTheme.floating(UiTheme.PANEL, 12, 6))
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 2)
-	panel.add_child(row)
-
-	_move_button = ToolbarButton.new("move", "Move (V)")
-	_move_button.pressed.connect(func():
-		state.set_tool(state.tool if state.tool in [AppState.Tool.MOVE, AppState.Tool.HAND] else AppState.Tool.MOVE))
-	row.add_child(_move_button)
-	var move_more := ToolbarButton.new("chevron_down", "Move tools", Vector2(16, 32))
-	move_more.icon_size = 12
-	row.add_child(move_more)
-	_move_menu = _make_menu(["tool_move", "tool_hand"])
-	move_more.add_child(_move_menu)
-	move_more.pressed.connect(func(): _popup_above(_move_menu, _move_button))
-
-	_shape_button = ToolbarButton.new("rect", "Rectangle (R)")
-	_shape_button.pressed.connect(func(): state.set_tool(state.last_shape_tool))
-	row.add_child(_shape_button)
-	var shape_more := ToolbarButton.new("chevron_down", "Shape tools", Vector2(16, 32))
-	shape_more.icon_size = 12
-	row.add_child(shape_more)
-	_shape_menu = _make_menu(["tool_rect", "tool_line", "tool_ellipse"])
-	shape_more.add_child(_shape_menu)
-	shape_more.pressed.connect(func(): _popup_above(_shape_menu, _shape_button))
-	return panel
-
-
-func _make_menu(commands: Array) -> PopupMenu:
-	var menu := PopupMenu.new()
-	for c in commands:
-		if c == "-":
-			menu.add_separator()
-			continue
-		menu.add_item(_commands[c][0], -1, _commands[c][1])
-		menu.set_item_metadata(menu.item_count - 1, c)
-	menu.index_pressed.connect(func(i): run_command(menu.get_item_metadata(i)))
-	return menu
-
-
-func _popup_below(menu: PopupMenu, anchor: Control) -> void:
-	menu.reset_size()
-	var pos := anchor.get_screen_position() + Vector2(0, anchor.size.y + 4)
-	menu.popup(Rect2i(Vector2i(pos), Vector2i.ZERO))
-
-
-func _popup_above(menu: PopupMenu, anchor: Control) -> void:
-	menu.reset_size()
-	var pos := anchor.get_screen_position() - Vector2(0, menu.get_contents_minimum_size().y + 8)
-	menu.popup(Rect2i(Vector2i(pos), Vector2i.ZERO))
-
-
-func _show_context_menu(screen_position: Vector2) -> void:
-	_context_menu.clear()
-	var items := ["paste", "-", "select_all", "-", "zoom_fit"]
-	if not state.selection.is_empty():
-		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]
-	for c in items:
-		if c == "-":
-			_context_menu.add_separator()
-		else:
-			_context_menu.add_item(_commands[c][0], -1, _commands[c][1])
-			_context_menu.set_item_metadata(_context_menu.item_count - 1, c)
-	_context_menu.reset_size()
-	_context_menu.popup(Rect2i(Vector2i(screen_position), Vector2i.ZERO))
-
-
-func _update_tool_buttons() -> void:
-	var t := state.tool
-	_move_button.icon_name = "hand" if t == AppState.Tool.HAND else "move"
-	_move_button.tooltip_text = "Hand tool (H)" if t == AppState.Tool.HAND else "Move (V)"
-	_move_button.active = t == AppState.Tool.MOVE or t == AppState.Tool.HAND
-	var shape := state.last_shape_tool
-	_shape_button.icon_name = AppState.node_type_for_tool(shape)
-	_shape_button.tooltip_text = {AppState.Tool.RECT: "Rectangle (R)", AppState.Tool.ELLIPSE: "Ellipse (O)", AppState.Tool.LINE: "Line (L)"}[shape]
-	_shape_button.active = AppState.is_shape_tool(t)
-
-
-func _update_zoom_label() -> void:
-	_zoom_button.text = "%d%%" % roundi(canvas.zoom * 100.0)
-
-
-func _update_title() -> void:
-	_title_label.text = state.get_document_title()
-	_status_label.text = "Unsaved changes" if state.is_dirty() else ("Saved" if state.file_path != "" else "Not saved yet")
-	get_window().title = "%s%s – %s" % [state.get_document_title(), " •" if state.is_dirty() else "", APP_NAME]
 
 
 # --- Files ------------------------------------------------------------------
@@ -503,7 +239,6 @@ func _build_dialogs() -> void:
 
 	_confirm = ConfirmationDialog.new()
 	_confirm.title = "Unsaved changes"
-	_confirm.dialog_text = "You have unsaved changes. Discard them?"
 	_confirm.ok_button_text = "Discard"
 	_confirm.confirmed.connect(func():
 		var then := _pending_after_confirm
@@ -517,11 +252,9 @@ func _build_dialogs() -> void:
 	add_child(_error)
 
 
-func _confirm_discard(then: Callable) -> void:
-	if not state.is_dirty():
-		then.call()
-		return
+func _confirm_discard(then: Callable, message: String) -> void:
 	_pending_after_confirm = then
+	_confirm.dialog_text = message
 	_confirm.popup_centered()
 
 
@@ -542,21 +275,28 @@ func _on_file_selected(path: String) -> void:
 	if _file_dialog.file_mode == FileDialog.FILE_MODE_SAVE_FILE:
 		if path.get_extension() != DesignDocument.FILE_EXTENSION:
 			path += "." + DesignDocument.FILE_EXTENSION
-		_save_to(path)
+		_save_to(active(), path)
 	else:
 		open_path(path)
 
 
+## Opens a file in a new tab (or in the current tab if it's untouched), or
+## switches to the tab that already has it open.
 func open_path(path: String) -> void:
-	var err := state.open_file(path)
+	for i in workspaces.size():
+		if workspaces[i].state.file_path == path:
+			_select(i)
+			return
+	var ws := active() if active() and active().is_pristine() else new_tab()
+	var err := ws.state.open_file(path)
 	if err != OK:
 		_show_error("Could not open %s (%s)." % [path.get_file(), error_string(err)])
 		return
-	canvas.zoom_to_fit()
+	ws.canvas.zoom_to_fit()
 
 
-func _save_to(path: String) -> void:
-	var err := state.save_file(path)
+func _save_to(ws: EditorWorkspace, path: String) -> void:
+	var err := ws.state.save_file(path)
 	if err != OK:
 		_show_error("Could not save %s (%s)." % [path.get_file(), error_string(err)])
 
