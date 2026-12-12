@@ -43,6 +43,8 @@ var _caps_row: HBoxContainer
 var _start_cap: OptionButton
 var _end_cap: OptionButton
 var _clip_check: CheckBox
+var _auto_layout: AutoLayoutControls
+var _constraints: ConstraintsControls
 var _stroke_section: VBoxContainer
 var _fill_section: VBoxContainer
 var _fill_row: HBoxContainer
@@ -209,7 +211,8 @@ func _build_selection_section() -> void:
 	_selection_section.add_theme_constant_override("separation", 0)
 	add_child(_selection_section)
 
-	var position_box := _section(_selection_section, "Position")
+	_constraints = ConstraintsControls.new(state)
+	var position_box := _section(_selection_section, "Position", _constraints.absolute_button)
 	var align_row := HBoxContainer.new()
 	align_row.add_theme_constant_override("separation", 0)
 	var align_group := PanelContainer.new()
@@ -222,6 +225,7 @@ func _build_selection_section() -> void:
 		_align_buttons.append(b)
 	position_box.add_child(align_group)
 	position_box.add_child(_pair(_number("x", "X"), _number("y", "Y")))
+	position_box.add_child(_constraints.row)
 	var turn_row := HBoxContainer.new()
 	turn_row.add_theme_constant_override("separation", 8)
 	var rotation := _number("rotation", "", "rotation", -1.0e7, "°")
@@ -237,7 +241,8 @@ func _build_selection_section() -> void:
 	turn_row.add_child(buttons)
 	position_box.add_child(turn_row)
 
-	var layout_box := _section(_selection_section, "Layout")
+	_auto_layout = AutoLayoutControls.new(state)
+	var layout_box := _section(_selection_section, "Layout", _auto_layout.header_button)
 	var size_row := _pair(_number("width", "W", "", 0.0), _number("height", "H", "", 0.0))
 	_ratio_button = ToolbarButton.new("unlink", "Constrain proportions", Vector2(26, 26))
 	_ratio_button.pressed.connect(func():
@@ -246,6 +251,7 @@ func _build_selection_section() -> void:
 		_ratio_button.active = _keep_ratio)
 	size_row.add_child(_ratio_button)
 	layout_box.add_child(size_row)
+	_auto_layout.attach(layout_box, size_row)
 	_resize_row = _segmented("text_resize", [
 		[DesignNode.RESIZE_AUTO_WIDTH, "auto_width", "Auto width"],
 		[DesignNode.RESIZE_AUTO_HEIGHT, "auto_height", "Auto height"],
@@ -279,7 +285,8 @@ func _build_selection_section() -> void:
 	_clip_check.text = "Clip content"
 	_clip_check.focus_mode = FOCUS_NONE
 	_clip_check.toggled.connect(_on_clip_toggled)
-	appearance_box.add_child(_clip_check)
+	# UI3 keeps Clip content with the frame's layout.
+	layout_box.add_child(_clip_check)
 
 	_build_typography_section()
 
@@ -690,6 +697,8 @@ func _refresh() -> void:
 		_clip_check.set_pressed_no_signal(nodes.all(func(n): return n.clip_content))
 
 	_refresh_typography(nodes)
+	_auto_layout.refresh(nodes)
+	_constraints.refresh(nodes)
 
 	var has_fill := nodes.any(func(n): return n.has_fill())
 	var lines_only := nodes.all(func(n): return n.type == DesignNode.TYPE_LINE)

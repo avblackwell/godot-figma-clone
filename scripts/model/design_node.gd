@@ -35,6 +35,16 @@ extends RefCounted
 ## its children. A frame has its own geometry, fill, stroke and rotation, and
 ## can clip its children.
 ##
+## A frame can use auto layout (`layout_mode` horizontal or vertical): its
+## children are then placed in a row or column (see AutoLayout), and each
+## layer's `layout_sizing_h` / `layout_sizing_v` says whether it keeps a fixed
+## size, hugs its contents or fills its auto layout parent. Positions that
+## auto layout sets are stored like any other, so files and undo snapshots
+## need nothing special. Children of ordinary frames carry constraints
+## (`constraint_h`, `constraint_v`) that say how they follow the frame when it
+## is resized.
+
+##
 ## Components and instances are frames with a `component_role`. A main
 ## component is an ordinary frame that instances copy. An instance points at
 ## its main component through `component_id`, and each layer inside an
@@ -98,6 +108,31 @@ const TEXT_LAYOUT_KEYS := ["text", "font_family", "font_weight", "font_italic", 
 	"line_height", "line_height_unit", "letter_spacing", "text_align", "text_resize", "width", "height", "type",
 	"styles", "text_case", "list_type", "paragraph_spacing", "paragraph_indent"]
 
+# Auto layout (frames) and how a layer sizes itself inside one.
+const LAYOUT_NONE := "none"
+const LAYOUT_HORIZONTAL := "horizontal"
+const LAYOUT_VERTICAL := "vertical"
+const LAYOUT_MODES := [LAYOUT_NONE, LAYOUT_HORIZONTAL, LAYOUT_VERTICAL]
+const SIZING_FIXED := "fixed"
+const SIZING_HUG := "hug"
+const SIZING_FILL := "fill"
+const SIZINGS := [SIZING_FIXED, SIZING_HUG, SIZING_FILL]
+## Where children sit inside an auto layout frame, on each page axis.
+const LAYOUT_START := "start"
+const LAYOUT_CENTER := "center"
+const LAYOUT_END := "end"
+const LAYOUT_ALIGNS := [LAYOUT_START, LAYOUT_CENTER, LAYOUT_END]
+# Constraints for children of ordinary frames.
+const CONSTRAINT_MIN := "min"
+const CONSTRAINT_MAX := "max"
+const CONSTRAINT_STRETCH := "stretch"
+const CONSTRAINT_CENTER := "center"
+const CONSTRAINT_SCALE := "scale"
+const CONSTRAINTS := [CONSTRAINT_MIN, CONSTRAINT_MAX, CONSTRAINT_STRETCH, CONSTRAINT_CENTER, CONSTRAINT_SCALE]
+## Properties that can change how an auto layout frame places its children.
+const LAYOUT_KEYS := ["layout_mode", "layout_wrap", "layout_gap", "layout_gap_auto", "layout_counter_gap",
+	"padding_left", "padding_top", "padding_right", "padding_bottom", "layout_align_x", "layout_align_y",
+	"layout_sizing_h", "layout_sizing_v", "layout_absolute"]
 const ROLE_COMPONENT := "component"
 const ROLE_INSTANCE := "instance"
 ## Keys an instance layer never overrides: where it sits and how it is built
@@ -148,6 +183,36 @@ var flip_y := false
 var parent_id := ""
 ## Frames only: hide the parts of children outside the frame.
 var clip_content := true
+## Frames only: auto layout direction (LAYOUT_MODES) and its settings.
+var layout_mode := LAYOUT_NONE
+## Children that run out of room start a new row (or column).
+var layout_wrap := false
+## Space between children; with layout_gap_auto the space is shared out so
+## the children reach both ends (space between).
+var layout_gap := 0.0
+var layout_gap_auto := false
+## Space between rows (or columns) of wrapped children.
+var layout_counter_gap := 0.0
+var padding_left := 0.0
+var padding_top := 0.0
+var padding_right := 0.0
+var padding_bottom := 0.0
+## Where children sit along the page's x and y axes (LAYOUT_ALIGNS).
+var layout_align_x := LAYOUT_START
+var layout_align_y := LAYOUT_START
+## How this layer is sized on each axis (SIZINGS). Hug applies to auto layout
+## frames, fill to children of auto layout frames; text sizing follows
+## `text_resize` instead (see get_sizing()).
+var layout_sizing_h := SIZING_FIXED
+var layout_sizing_v := SIZING_FIXED
+## Children of auto layout frames: true keeps the layer out of the flow, where
+## its constraints apply as in an ordinary frame.
+var layout_absolute := false
+## How the layer follows its frame when the frame is resized (CONSTRAINTS):
+## min is left / top, max is right / bottom, stretch is left and right / top
+## and bottom.
+var constraint_h := CONSTRAINT_MIN
+var constraint_v := CONSTRAINT_MIN
 ## Frames only: "" for a plain frame, ROLE_COMPONENT or ROLE_INSTANCE.
 var component_role := ""
 ## Instances only: id of the main component.
@@ -312,6 +377,28 @@ func is_group() -> bool:
 	return type == TYPE_GROUP
 
 
+## True for frames that place their children with auto layout.
+func has_auto_layout() -> bool:
+	return type == TYPE_FRAME and layout_mode != LAYOUT_NONE
+
+
+func is_horizontal_layout() -> bool:
+	return layout_mode == LAYOUT_HORIZONTAL
+
+
+## How the layer is sized on one axis (horizontal=true for width). Text
+## sizing follows its resize mode: auto width hugs both ways, auto height
+## hugs its height. Hug only means something for auto layout frames and
+## text; anything else that says hug is fixed.
+func get_sizing(horizontal: bool) -> String:
+	var stored := layout_sizing_h if horizontal else layout_sizing_v
+	if type == TYPE_TEXT:
+		if text_resize == RESIZE_AUTO_WIDTH or (not horizontal and text_resize == RESIZE_AUTO_HEIGHT):
+			return SIZING_HUG
+		return SIZING_FILL if stored == SIZING_FILL else SIZING_FIXED
+	if stored == SIZING_HUG and not has_auto_layout():
+		return SIZING_FIXED
+	return stored
 ## A main component.
 func is_component() -> bool:
 	return type == TYPE_FRAME and component_role == ROLE_COMPONENT
@@ -783,6 +870,22 @@ func to_dict() -> Dictionary:
 		"clip_content": clip_content,
 		"exports": export_settings.duplicate(true),
 		"effects": DesignEffect.copy_list(effects),
+		"layout_mode": layout_mode,
+		"layout_wrap": layout_wrap,
+		"layout_gap": layout_gap,
+		"layout_gap_auto": layout_gap_auto,
+		"layout_counter_gap": layout_counter_gap,
+		"padding_left": padding_left,
+		"padding_top": padding_top,
+		"padding_right": padding_right,
+		"padding_bottom": padding_bottom,
+		"layout_align_x": layout_align_x,
+		"layout_align_y": layout_align_y,
+		"layout_sizing_h": layout_sizing_h,
+		"layout_sizing_v": layout_sizing_v,
+		"layout_absolute": layout_absolute,
+		"constraint_h": constraint_h,
+		"constraint_v": constraint_v,
 		"component_role": component_role,
 		"component_id": component_id,
 		"source_id": source_id,
@@ -919,6 +1022,35 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		clip_content = bool(data["clip_content"])
 	if data.has("effects"):
 		effects = DesignEffect.normalize_list(data["effects"])
+	if data.has("layout_mode"):
+		layout_mode = _pick(data["layout_mode"], LAYOUT_MODES, layout_mode)
+	if data.has("layout_wrap"):
+		layout_wrap = bool(data["layout_wrap"])
+	if data.has("layout_gap"):
+		layout_gap = float(data["layout_gap"])
+	if data.has("layout_gap_auto"):
+		layout_gap_auto = bool(data["layout_gap_auto"])
+	if data.has("layout_counter_gap"):
+		layout_counter_gap = float(data["layout_counter_gap"])
+	for key in ["padding_left", "padding_top", "padding_right", "padding_bottom"]:
+		if data.has(key):
+			set(key, maxf(0.0, float(data[key])))
+	if data.has("layout_align_x"):
+		layout_align_x = _pick(data["layout_align_x"], LAYOUT_ALIGNS, layout_align_x)
+	if data.has("layout_align_y"):
+		layout_align_y = _pick(data["layout_align_y"], LAYOUT_ALIGNS, layout_align_y)
+	if data.has("layout_sizing_h"):
+		layout_sizing_h = _pick(data["layout_sizing_h"], SIZINGS, layout_sizing_h)
+	if data.has("layout_sizing_v"):
+		layout_sizing_v = _pick(data["layout_sizing_v"], SIZINGS, layout_sizing_v)
+	if data.has("layout_absolute"):
+		layout_absolute = bool(data["layout_absolute"])
+	if data.has("constraint_h"):
+		constraint_h = _pick(data["constraint_h"], CONSTRAINTS, constraint_h)
+	if data.has("constraint_v"):
+		constraint_v = _pick(data["constraint_v"], CONSTRAINTS, constraint_v)
+	if type != TYPE_FRAME:
+		layout_mode = LAYOUT_NONE
 	if data.has("component_role"):
 		component_role = _pick(data["component_role"], ["", ROLE_COMPONENT, ROLE_INSTANCE], "")
 	if data.has("component_id"):

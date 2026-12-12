@@ -61,6 +61,7 @@ func _run() -> void:
 	_test("export rendering", _test_export_render)
 	_test("export of every layer type", _test_export_layer_types)
 	_test("export settings are saved and undoable", _test_export_model)
+	_test("auto layout and constraints", load("res://tests/auto_layout_tests.gd").new(self).run_unit)
 	_test("components and instances", func(): load("res://tests/component_tests.gd").new(self).run())
 	await _test_ui()
 	await _test_containers_ui()
@@ -72,6 +73,7 @@ func _run() -> void:
 	_test("effects model and files", _test_effects_model)
 	_test("effects in exports", _test_effects_export)
 	await _test_effects_ui()
+	await load("res://tests/auto_layout_tests.gd").new(self).run_ui()
 	_current = "components UI"
 	print("• components UI")
 	await load("res://tests/component_tests.gd").new(self).run_ui()
