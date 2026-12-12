@@ -70,8 +70,19 @@ const TYPE_VECTOR := "vector"
 const TYPE_TEXT := "text"
 const TYPE_FRAME := "frame"
 const TYPE_GROUP := "group"
-const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_POLYGON, TYPE_STAR, TYPE_VECTOR, TYPE_TEXT, TYPE_FRAME, TYPE_GROUP]
-const CONTAINER_TYPES := [TYPE_FRAME, TYPE_GROUP]
+const TYPE_SECTION := "section"
+const TYPE_SLICE := "slice"
+const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_POLYGON, TYPE_STAR, TYPE_VECTOR, TYPE_TEXT, TYPE_FRAME, TYPE_GROUP, TYPE_SECTION, TYPE_SLICE]
+const CONTAINER_TYPES := [TYPE_FRAME, TYPE_GROUP, TYPE_SECTION]
+
+## How a mask layer hides the layers above it: by the opacity of what it
+## paints (alpha), by its outline alone (vector), or by its brightness
+## (luminance).
+const MASK_ALPHA := "alpha"
+const MASK_VECTOR := "vector"
+const MASK_LUMINANCE := "luminance"
+const MASK_TYPES := [MASK_ALPHA, MASK_VECTOR, MASK_LUMINANCE]
+const DEFAULT_SECTION_FILL := Color("#ffffff")
 
 ## Stroke end caps for lines, in the order the design panel lists them.
 const CAP_NONE := "none"
@@ -143,7 +154,7 @@ const ROLE_INSTANCE := "instance"
 ## always come from the main component (an instance's own box and transform
 ## are handled separately, see is_overridable()).
 const NON_OVERRIDABLE_KEYS := ["id", "type", "x", "y", "width", "height", "rotation", "flip_x", "flip_y",
-	"parent_id", "component_role", "component_id", "source_id", "overrides", "points", "closed", "auto_name"]
+	"parent_id", "component_role", "component_id", "source_id", "overrides", "points", "closed", "auto_name", "is_mask"]
 
 const DEFAULT_FILL := Color("#d9d9d9")
 const DEFAULT_FRAME_FILL := Color("#ffffff")
@@ -274,6 +285,10 @@ var source_id := ""
 ## Instances and the layers inside them: property keys changed on this layer
 ## (kept when the instance syncs with its main component).
 var overrides: Array = []
+## A mask hides everything outside it on the layers above it in the same
+## container (up to the next mask); it paints nothing itself.
+var is_mask := false
+var mask_type := MASK_ALPHA
 ## Export settings shown in the design panel's Export section. Each entry is a
 ## dictionary as made by DesignExporter.make_setting().
 var export_settings: Array = []
@@ -338,6 +353,14 @@ static func create(node_type: String) -> DesignNode:
 	elif node_type == TYPE_GROUP:
 		node.fill = Color(0, 0, 0, 0)
 		node.blend_mode = Paint.BLEND_PASS_THROUGH
+	elif node_type == TYPE_SECTION:
+		node.fill = DEFAULT_SECTION_FILL
+		node.blend_mode = Paint.BLEND_PASS_THROUGH
+		node.clip_content = false
+	elif node_type == TYPE_SLICE:
+		node.fills = []
+		node.strokes = []
+		node.export_settings = [DesignExporter.make_setting()]
 	return node
 
 
@@ -407,6 +430,8 @@ func get_icon() -> String:
 		return "component"
 	if is_instance():
 		return "instance"
+	if is_mask:
+		return "mask"
 	if has_image_fill():
 		return "image"
 	return "arrow" if is_arrow() else type
@@ -436,6 +461,10 @@ static func type_label(node_type: String) -> String:
 			return "Frame"
 		TYPE_GROUP:
 			return "Group"
+		TYPE_SECTION:
+			return "Section"
+		TYPE_SLICE:
+			return "Slice"
 	return "Layer"
 
 
@@ -466,12 +495,35 @@ func is_container() -> bool:
 	return is_container_type(type)
 
 
+## True when a layer of `child_type` may sit inside this container. Sections
+## sit only on the page or inside other sections.
+func can_hold(child_type: String) -> bool:
+	if not is_container():
+		return false
+	return child_type != TYPE_SECTION or type == TYPE_SECTION
+
+
 func is_frame() -> bool:
 	return type == TYPE_FRAME
 
 
 func is_group() -> bool:
 	return type == TYPE_GROUP
+
+
+## A titled region of the canvas that holds frames and other layers.
+func is_section() -> bool:
+	return type == TYPE_SECTION
+
+
+## An export-only region: it paints nothing and exports what lies under it.
+func is_slice() -> bool:
+	return type == TYPE_SLICE
+
+
+## True for a mask layer that is in effect (hidden masks mask nothing).
+func is_active_mask() -> bool:
+	return is_mask and visible and type != TYPE_SLICE and type != TYPE_SECTION
 
 
 ## True for frames that place their children with auto layout.
@@ -867,8 +919,12 @@ func hit_test(point: Vector2, tolerance: float) -> bool:
 		TYPE_GROUP:
 			# A group is only hit through its children (see DesignDocument).
 			return false
-		TYPE_FRAME:
+		TYPE_FRAME, TYPE_SECTION:
 			return get_rect().has_point(point)
+		TYPE_SLICE:
+			# Slices paint nothing, so only their edge picks them.
+			var r := get_rect()
+			return r.grow(tolerance).has_point(point) and not r.grow(-tolerance).has_point(point)
 	return get_rect().grow(tolerance).has_point(point)
 
 
@@ -887,7 +943,7 @@ func intersects_rect(rect: Rect2) -> bool:
 ## True for layers whose own box can be turned or flipped. Lines turn their
 ## end points instead, and groups turn their children.
 func has_own_rotation() -> bool:
-	return type != TYPE_LINE and type != TYPE_GROUP
+	return type != TYPE_LINE and type != TYPE_GROUP and type != TYPE_SECTION and type != TYPE_SLICE
 
 
 ## Turns the layer about `pivot` by `degrees` (positive is counter-clockwise).
@@ -994,6 +1050,8 @@ func to_dict() -> Dictionary:
 		"component_id": component_id,
 		"source_id": source_id,
 		"overrides": overrides.duplicate(),
+		"is_mask": is_mask,
+		"mask_type": mask_type,
 	}
 	if type == TYPE_VECTOR:
 		d["points"] = _path_to_array()
@@ -1164,6 +1222,14 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 			for k in data["overrides"]:
 				if not overrides.has(str(k)):
 					overrides.append(str(k))
+	if data.has("is_mask"):
+		is_mask = bool(data["is_mask"])
+	if data.has("mask_type"):
+		mask_type = _pick(data["mask_type"], MASK_TYPES, mask_type)
+	if type == TYPE_SECTION or type == TYPE_SLICE:
+		is_mask = false
+	if type == TYPE_SECTION:
+		clip_content = false
 	if type != TYPE_FRAME:
 		component_role = ""
 		component_id = ""

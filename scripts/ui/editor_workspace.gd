@@ -51,6 +51,7 @@ var _pen_button: ToolbarButton
 var _last_pen_tool: int = AppState.Tool.PEN
 var _text_button: ToolbarButton
 var _frame_button: ToolbarButton
+var _frame_menu: PopupMenu
 var _view_menu: PopupMenu
 var _context_menu: PopupMenu
 
@@ -157,6 +158,16 @@ func run_command(command: String) -> void:
 			state.select_parent()
 		"tool_frame":
 			state.set_tool(AppState.Tool.FRAME)
+		"tool_section":
+			state.set_tool(AppState.Tool.SECTION)
+		"tool_slice":
+			state.set_tool(AppState.Tool.SLICE)
+		"use_as_mask":
+			state.toggle_mask()
+		"release_mask":
+			state.release_mask()
+		"wrap_in_section":
+			state.wrap_in_section()
 		"find":
 			_show_left("find")
 		"assets":
@@ -451,7 +462,7 @@ func _main_menu() -> PopupMenu:
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui"]],
 		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_underline", "text_strikethrough", "-", "text_bullet_list", "text_number_list", "-", "text_bigger", "text_smaller"]],
-		["Object", ["frame_selection", "group", "ungroup", "-", "create_component", "create_multiple_components", "go_to_main", "reset_overrides", "detach_instance", "-", "add_auto_layout", "remove_auto_layout", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
+		["Object", ["frame_selection", "group", "ungroup", "wrap_in_section", "-", "use_as_mask", "release_mask", "-", "create_component", "create_multiple_components", "go_to_main", "reset_overrides", "detach_instance", "-", "add_auto_layout", "remove_auto_layout", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
 	]:
 		menu.add_submenu_node_item(entry[0], Commands.make_menu(entry[1], _send))
 	menu.add_separator()
@@ -580,8 +591,17 @@ func _build_toolbar() -> PanelContainer:
 	move_more.pressed.connect(func(): _popup_above(move_menu, _move_button))
 
 	_frame_button = ToolbarButton.new("frame", "Frame (F)")
-	_frame_button.pressed.connect(func(): state.set_tool(AppState.Tool.FRAME))
+	_frame_button.pressed.connect(func(): state.set_tool(state.last_region_tool))
 	row.add_child(_frame_button)
+	var frame_more := ToolbarButton.new("chevron_down", "Region tools", Vector2(16, 32))
+	frame_more.icon_size = 12
+	row.add_child(frame_more)
+	_frame_menu = Commands.make_menu(["tool_frame", "tool_section", "tool_slice"], _send)
+	for i in _frame_menu.item_count:
+		_frame_menu.set_item_as_radio_checkable(i, true)
+	var frame_menu := _frame_menu
+	frame_more.add_child(frame_menu)
+	frame_more.pressed.connect(func(): _popup_above(frame_menu, _frame_button))
 
 	_shape_button = ToolbarButton.new("rect", "Rectangle (R)")
 	_shape_button.pressed.connect(func(): state.set_tool(state.last_shape_tool))
@@ -664,6 +684,9 @@ func _show_context_menu(screen_position: Vector2) -> void:
 		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "frame_selection", "group"]
 		if state.get_selected_nodes().any(func(n): return n.is_container()):
 			items.append("ungroup")
+		if state.can_use_as_mask():
+			items.append("release_mask" if state.get_selected_nodes().all(func(n): return n.is_mask) else "use_as_mask")
+		items.append("wrap_in_section")
 		items.append("add_auto_layout")
 		if state.get_selected_nodes().any(func(n): return n.has_auto_layout()):
 			items.append("remove_auto_layout")
@@ -767,7 +790,13 @@ func _update_tool_buttons() -> void:
 	_pen_button.tooltip_text = "Pencil (Shift+P)" if pencil else "Pen (P)"
 	_pen_button.active = t == AppState.Tool.PEN or t == AppState.Tool.PENCIL
 	_shape_button.active = t in AppState.SHAPE_TOOLS or t == AppState.Tool.IMAGE
-	_frame_button.active = t == AppState.Tool.FRAME
+	var region := state.last_region_tool
+	var region_command := "tool_" + AppState.tool_icon(region)
+	_frame_button.icon_name = AppState.tool_icon(region)
+	_frame_button.tooltip_text = "%s (%s)" % [Commands.label(region_command), Commands.shortcut_text(region_command)]
+	for i in _frame_menu.item_count:
+		_frame_menu.set_item_checked(i, _frame_menu.get_item_metadata(i) == region_command)
+	_frame_button.active = t in AppState.REGION_TOOLS
 	_text_button.active = t == AppState.Tool.TEXT
 
 

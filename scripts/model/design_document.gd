@@ -225,10 +225,19 @@ func get_depth(id: String) -> int:
 	return get_ancestors(id).size()
 
 
-## The nearest frame above `id`, or null.
+## True for layers directly on the page or directly inside a section: such
+## frames act as top-level frames (artboards), with name labels.
+func is_top_level(node: DesignNode) -> bool:
+	if node.parent_id == "":
+		return true
+	var parent := get_node_by_id(node.parent_id)
+	return parent == null or parent.is_section()
+
+
+## The nearest frame or section above `id`, or null.
 func get_parent_frame(id: String) -> DesignNode:
 	for a in get_ancestors(id):
-		if a.is_frame():
+		if a.is_frame() or a.is_section():
 			return a
 	return null
 
@@ -266,16 +275,21 @@ func _is_valid_parent(node: DesignNode, parent_id: String) -> bool:
 	if parent_id == "":
 		return true
 	var parent := get_node_by_id(parent_id)
-	if parent == null or not parent.is_container() or parent_id == node.id:
+	if parent == null or not parent.can_hold(node.type) or parent_id == node.id:
 		return false
 	return not is_ancestor_of(node.id, parent_id)
 
 
-## Fits a group to the union of its children's bounds.
+## Fits a group to the union of its children's bounds. Masked children
+## count only as far as their mask reaches, so a mask group fits its mask.
 func _refit_group(group: DesignNode) -> void:
 	var has_any := false
 	var bounds := Rect2()
-	for child in get_children(group.id):
+	var kids := get_children(group.id)
+	var masks := mask_map(kids)
+	for child in kids:
+		if masks.has(child.id):
+			continue
 		bounds = child.get_bounds() if not has_any else bounds.merge(child.get_bounds())
 		has_any = true
 	if not has_any:
@@ -446,6 +460,13 @@ func set_order(order: Array) -> void:
 			new_list.append(node)
 	nodes = new_list
 	relayout_all()
+	# Reordering can change what a mask covers, and so a mask group's box.
+	var mask_groups := {}
+	for node in nodes:
+		if node.is_mask and node.parent_id != "":
+			mask_groups[node.parent_id] = true
+	for id in mask_groups:
+		_refit_groups_from(id)
 	order_changed.emit()
 	changed.emit()
 	for id in nodes.filter(func(n): return n.is_component()).map(func(n): return n.id):
@@ -478,9 +499,13 @@ func node_at(point: Vector2, tolerance: float) -> DesignNode:
 
 func _node_at_in(child_map: Dictionary, parent_id: String, point: Vector2, tolerance: float) -> DesignNode:
 	var list: Array = child_map.get(parent_id, [])
+	var masks := mask_map(list)
 	for i in range(list.size() - 1, -1, -1):
 		var node: DesignNode = list[i]
 		if not node.visible or node.locked:
+			continue
+		# Masked layers only count inside their mask.
+		if masks.has(node.id) and not masks[node.id].hit_test(point, 0.0):
 			continue
 		if node.is_container():
 			var inside := not (node.is_frame() and node.clip_content) or node.get_bounds().has_point(point)
@@ -491,6 +516,30 @@ func _node_at_in(child_map: Dictionary, parent_id: String, point: Vector2, toler
 		if node.hit_test(point, tolerance):
 			return node
 	return null
+
+
+## Which layers in `children` (one container's children, back to front) a
+## mask hides parts of: layer id -> the mask layer. A mask applies to the
+## layers above it up to the next mask; a hidden mask masks nothing.
+static func mask_map(children: Array) -> Dictionary:
+	var out := {}
+	var current: DesignNode = null
+	for child: DesignNode in children:
+		if child.is_mask and not child.is_section() and not child.is_slice():
+			current = child if child.visible else null
+		elif current != null:
+			out[child.id] = current
+	return out
+
+
+## The mask that hides parts of `node`, or null.
+func get_mask_of(node: DesignNode) -> DesignNode:
+	return mask_map(get_children(node.parent_id)).get(node.id)
+
+
+## True when `node`'s container uses a mask (a "mask group").
+func has_mask_child(container_id: String) -> bool:
+	return get_children(container_id).any(func(n): return n.is_mask)
 
 
 ## Visible, unlocked children of `parent_id` that `rect` touches.
@@ -721,7 +770,7 @@ func _repair_tree() -> void:
 	var seen := _by_id
 	for node in nodes:
 		var parent: DesignNode = seen.get(node.parent_id)
-		if parent == null or not parent.is_container() or parent == node:
+		if parent == null or not parent.can_hold(node.type) or parent == node:
 			node.parent_id = ""
 	for node in nodes:
 		var walked := {node.id: true}
