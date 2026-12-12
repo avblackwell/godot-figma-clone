@@ -1,6 +1,6 @@
 class_name DesignNode
 extends RefCounted
-## One layer in a design document: a rectangle, ellipse or line.
+## One layer in a design document: a rectangle, ellipse, line, frame or group.
 ##
 ## Holds plain data plus geometry helpers (bounds, outline, hit testing).
 ## Rendering lives in CanvasView and persistence goes through to_dict() and
@@ -14,13 +14,25 @@ extends RefCounted
 ## For lines `position` is the start point and `size` is the vector from start
 ## to end, so it can be negative. Lines never store a rotation or flip: turning
 ## a line moves its end points, and get_rotation_degrees() reports its angle.
+##
+## Frames and groups are containers: other layers point at them through
+## `parent_id`. Every layer keeps absolute document coordinates, so moving a
+## container means moving its descendants too (AppState does that). A group's
+## position and size always fit its children; DesignDocument keeps them in
+## sync, so like a line a group stores no rotation of its own: turning it turns
+## its children. A frame has its own geometry, fill, stroke and rotation, and
+## can clip its children.
 
 const TYPE_RECT := "rect"
 const TYPE_ELLIPSE := "ellipse"
 const TYPE_LINE := "line"
-const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE]
+const TYPE_FRAME := "frame"
+const TYPE_GROUP := "group"
+const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_FRAME, TYPE_GROUP]
+const CONTAINER_TYPES := [TYPE_FRAME, TYPE_GROUP]
 
 const DEFAULT_FILL := Color("#d9d9d9")
+const DEFAULT_FRAME_FILL := Color("#ffffff")
 const ELLIPSE_SEGMENTS := 96
 const CORNER_SEGMENTS := 12
 
@@ -39,6 +51,10 @@ var locked := false
 var rotation := 0.0
 var flip_x := false
 var flip_y := false
+## Id of the containing frame or group, or "" for a layer on the page.
+var parent_id := ""
+## Frames only: hide the parts of children outside the frame.
+var clip_content := true
 
 
 static func create(node_type: String) -> DesignNode:
@@ -50,6 +66,10 @@ static func create(node_type: String) -> DesignNode:
 		node.stroke = Color.BLACK
 		node.stroke_width = 1.0
 		node.size = Vector2(100, 0)
+	elif node_type == TYPE_FRAME:
+		node.fill = DEFAULT_FRAME_FILL
+	elif node_type == TYPE_GROUP:
+		node.fill = Color(0, 0, 0, 0)
 	return node
 
 
@@ -65,7 +85,27 @@ static func type_label(node_type: String) -> String:
 			return "Ellipse"
 		TYPE_LINE:
 			return "Line"
+		TYPE_FRAME:
+			return "Frame"
+		TYPE_GROUP:
+			return "Group"
 	return "Layer"
+
+
+static func is_container_type(node_type: String) -> bool:
+	return CONTAINER_TYPES.has(node_type)
+
+
+func is_container() -> bool:
+	return is_container_type(type)
+
+
+func is_frame() -> bool:
+	return type == TYPE_FRAME
+
+
+func is_group() -> bool:
+	return type == TYPE_GROUP
 
 
 func get_end() -> Vector2:
@@ -82,7 +122,7 @@ func get_center() -> Vector2:
 
 
 func is_transformed() -> bool:
-	return type != TYPE_LINE and (not is_zero_approx(normalize_degrees(rotation)) or flip_x or flip_y)
+	return has_own_rotation() and (not is_zero_approx(normalize_degrees(rotation)) or flip_x or flip_y)
 
 
 ## Maps points of the unrotated box (document coordinates) to where they are
@@ -193,6 +233,11 @@ func hit_test(point: Vector2, tolerance: float) -> bool:
 				return false
 			var d := (point - b.get_center()) / r
 			return d.length_squared() <= 1.0
+		TYPE_GROUP:
+			# A group is only hit through its children (see DesignDocument).
+			return false
+		TYPE_FRAME:
+			return get_rect().has_point(point)
 	return get_rect().grow(tolerance).has_point(point)
 
 
@@ -208,7 +253,15 @@ func intersects_rect(rect: Rect2) -> bool:
 
 # --- Rotation and flipping --------------------------------------------------
 
+## True for layers whose own box can be turned or flipped. Lines turn their
+## end points instead, and groups turn their children.
+func has_own_rotation() -> bool:
+	return type != TYPE_LINE and type != TYPE_GROUP
+
+
 ## Turns the layer about `pivot` by `degrees` (positive is counter-clockwise).
+## For a container this turns only the container itself; AppState turns its
+## descendants with it.
 func rotate_about(pivot: Vector2, degrees: float) -> void:
 	var turn := Transform2D(-deg_to_rad(degrees), Vector2.ZERO)
 	if type == TYPE_LINE:
@@ -219,7 +272,8 @@ func rotate_about(pivot: Vector2, degrees: float) -> void:
 		return
 	var c := pivot + turn * (get_center() - pivot)
 	position = c - size * 0.5
-	rotation = normalize_degrees(rotation + degrees)
+	if has_own_rotation():
+		rotation = normalize_degrees(rotation + degrees)
 
 
 ## Mirrors the layer across the vertical (horizontal=true) or horizontal line
@@ -235,6 +289,8 @@ func flip_about(pivot: Vector2, horizontal: bool) -> void:
 		return
 	var c: Vector2 = mirror.call(get_center())
 	position = c - size * 0.5
+	if not has_own_rotation():
+		return
 	# Mirroring a turned box equals turning the other way with the box's own
 	# axis flipped.
 	rotation = normalize_degrees(-rotation)
@@ -277,6 +333,8 @@ func to_dict() -> Dictionary:
 		"rotation": rotation,
 		"flip_x": flip_x,
 		"flip_y": flip_y,
+		"parent_id": parent_id,
+		"clip_content": clip_content,
 	}
 
 
@@ -316,11 +374,15 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		flip_x = bool(data["flip_x"])
 	if data.has("flip_y"):
 		flip_y = bool(data["flip_y"])
-	if type == TYPE_LINE:
+	if data.has("parent_id"):
+		parent_id = str(data["parent_id"])
+	if data.has("clip_content"):
+		clip_content = bool(data["clip_content"])
+	if not has_own_rotation():
 		rotation = 0.0
 		flip_x = false
 		flip_y = false
-	else:
+	if type != TYPE_LINE:
 		size = size.max(Vector2.ZERO)
 
 

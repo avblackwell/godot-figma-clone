@@ -4,9 +4,12 @@ extends VBoxContainer
 ## selection's position, size, appearance, fill and stroke.
 ##
 ## X/Y/W/H describe the selection's bounding box, so they work the same for
-## one layer or many. For a single rotated or flipped layer they describe the
-## layer's own box instead: X/Y is where its top-left corner ended up and W/H
-## its unrotated size. Number fields scrub live and commit one undo step.
+## one layer or many. X and Y are measured from the parent frame's top-left
+## corner when the selection sits inside one. For a single rotated or flipped
+## layer they describe the layer's own box instead: X/Y is where its top-left
+## corner ended up and W/H its unrotated size. Number fields scrub live and
+## commit one undo step. Moving, resizing or rotating a frame or group carries
+## its children along (see AppState.transform_subtrees).
 
 var state: AppState
 var _title: Label
@@ -17,6 +20,8 @@ var _background_hex: LineEdit
 var _fields := {}
 var _radius_field: NumberField
 var _appearance_row: HBoxContainer
+var _clip_check: CheckBox
+var _stroke_section: VBoxContainer
 var _fill_section: VBoxContainer
 var _fill_row: HBoxContainer
 var _fill_swatch: ColorPickerButton
@@ -204,6 +209,11 @@ func _build_selection_section() -> void:
 	_radius_field = _number("corner_radius", "", "radius", 0.0)
 	_appearance_row = _pair(opacity, _radius_field)
 	appearance_box.add_child(_appearance_row)
+	_clip_check = CheckBox.new()
+	_clip_check.text = "Clip content"
+	_clip_check.focus_mode = FOCUS_NONE
+	_clip_check.toggled.connect(_on_clip_toggled)
+	appearance_box.add_child(_clip_check)
 
 	_fill_toggle = ToolbarButton.new("plus", "Add fill", Vector2(24, 24))
 	_fill_toggle.pressed.connect(_on_paint_toggle.bind("fill"))
@@ -216,6 +226,7 @@ func _build_selection_section() -> void:
 	_stroke_toggle = ToolbarButton.new("plus", "Add stroke", Vector2(24, 24))
 	_stroke_toggle.pressed.connect(_on_paint_toggle.bind("stroke"))
 	var stroke_box := _section(_selection_section, "Stroke", _stroke_toggle)
+	_stroke_section = stroke_box
 	_stroke_rows = VBoxContainer.new()
 	_stroke_rows.add_theme_constant_override("separation", 8)
 	stroke_box.add_child(_stroke_rows)
@@ -268,21 +279,27 @@ func _refresh() -> void:
 
 	var bounds := state.get_selection_bounds(false)
 	if nodes.size() == 1 and first.is_transformed():
-		var origin := first.get_origin()
-		bounds = Rect2(origin, first.size)
-	_fields["x"].set_value(bounds.position.x)
-	_fields["y"].set_value(bounds.position.y)
+		bounds = Rect2(first.get_origin(), first.size)
+	var origin := _coordinate_origin()
+	_fields["x"].set_value(bounds.position.x - origin.x)
+	_fields["y"].set_value(bounds.position.y - origin.y)
 	_fields["width"].set_value(bounds.size.x)
 	_fields["height"].set_value(bounds.size.y)
 	_set_field("rotation", nodes, func(n): return n.get_rotation_degrees())
 	_set_field("opacity", nodes, func(n): return n.opacity * 100.0)
 	_set_field("corner_radius", nodes, func(n): return n.corner_radius)
-	_radius_field.visible = nodes.all(func(n): return n.type == DesignNode.TYPE_RECT)
+	_radius_field.visible = nodes.all(func(n): return n.type == DesignNode.TYPE_RECT or n.is_frame())
+	var frames_only := nodes.all(func(n): return n.is_frame())
+	_clip_check.visible = frames_only
+	if frames_only:
+		_clip_check.set_pressed_no_signal(nodes.all(func(n): return n.clip_content))
 
 	var has_fill := nodes.any(func(n): return n.fill.a > 0.0)
 	var lines_only := nodes.all(func(n): return n.type == DesignNode.TYPE_LINE)
-	_fill_section.get_parent().visible = not lines_only
-	_fill_section.get_parent().get_parent().get_child(_fill_section.get_parent().get_index() + 1).visible = not lines_only
+	# Groups have no paint of their own.
+	var groups_only := nodes.all(func(n): return n.is_group())
+	_set_section_visible(_fill_section, not lines_only and not groups_only)
+	_set_section_visible(_stroke_section, not groups_only)
 	_fill_row.visible = has_fill
 	_fill_toggle.icon_name = "minus" if has_fill else "plus"
 	_fill_toggle.tooltip_text = "Remove fill" if has_fill else "Add fill"
@@ -309,6 +326,33 @@ func _refresh() -> void:
 	_updating = false
 
 
+## Shows or hides a section made by _section() along with its separator.
+func _set_section_visible(box: VBoxContainer, show: bool) -> void:
+	var margin := box.get_parent()
+	margin.visible = show
+	margin.get_parent().get_child(margin.get_index() + 1).visible = show
+
+
+## Document position that X and Y are measured from: the top-left corner of
+## the frame that holds the whole selection, or the page origin.
+func _coordinate_origin() -> Vector2:
+	var frame: DesignNode = null
+	for i in state.selection.size():
+		var f := state.document.get_parent_frame(state.selection[i])
+		if i == 0:
+			frame = f
+		elif f != frame:
+			return Vector2.ZERO
+	return frame.position if frame else Vector2.ZERO
+
+
+func _on_clip_toggled(on: bool) -> void:
+	if _updating:
+		return
+	var ids := state.get_selected_nodes().filter(func(n): return n.is_frame()).map(func(n): return n.id)
+	state.set_props(ids, {"clip_content": on}, "Clip content")
+
+
 func _set_field(key: String, nodes: Array, getter: Callable) -> void:
 	var f: NumberField = _fields[key]
 	var v: float = getter.call(nodes[0])
@@ -326,7 +370,7 @@ static func _hex(c: Color) -> String:
 # --- Editing ----------------------------------------------------------------
 
 func _on_scrub_started() -> void:
-	_scrub_before = state.snapshot(state.get_editable_ids())
+	_scrub_before = state.snapshot_subtrees(state.get_editable_ids())
 
 
 func _on_field_scrubbed(value: float, key: String) -> void:
@@ -349,36 +393,31 @@ func _on_field_committed(value: float, key: String) -> void:
 			state.document.set_node_props(id, after[id])
 		state.commit_props(label, before, after, true)
 	else:
-		var before := state.snapshot(state.get_editable_ids())
+		var before := state.snapshot_subtrees(state.get_editable_ids())
 		state.commit_props(label, before, _compute(key, value, before))
 	_queue_refresh()
 
 
-## The full after-state for `key` set to `value`, starting from `before`.
+## The full after-state for `key` set to `value`, starting from `before`
+## (the selected layers and their descendants).
 func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
+	var roots := before.keys().filter(func(id): return state.is_selected(id))
 	if key == "rotation":
-		var turned := {}
-		for id in before:
-			var node := DesignNode.from_dict(before[id])
-			node.set_rotation_degrees(value)
-			var data: Dictionary = before[id].duplicate()
-			data.merge(node.to_dict(), true)
-			data["id"] = id
-			turned[id] = data
-		return turned
-	if before.size() == 1 and key in ["x", "y", "width", "height"]:
-		var id: String = before.keys()[0]
+		return _compute_rotation(before, roots, value)
+	if roots.size() == 1 and key in ["x", "y", "width", "height"]:
+		var id: String = roots[0]
 		var node := DesignNode.from_dict(before[id])
 		if node and node.is_transformed():
-			return {id: _compute_own_box(before[id], node, key, value)}
-	var after := {}
-	var bounds := AppState.snapshot_bounds(before)
+			var own := _compute_own_box(before[id], node, key, value + (_coordinate_origin().x if key == "x" else _coordinate_origin().y if key == "y" else 0.0))
+			return AppState.transform_subtrees(before, {id: own})
+	var bounds := AppState.snapshot_bounds(before, roots)
 	var target := bounds
+	var origin := _coordinate_origin()
 	match key:
 		"x":
-			target.position.x = value
+			target.position.x = value + origin.x
 		"y":
-			target.position.y = value
+			target.position.y = value + origin.y
 		"width":
 			target.size.x = maxf(value, 0.0)
 			if _keep_ratio and bounds.size.x > 0.0:
@@ -387,11 +426,15 @@ func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 			target.size.y = maxf(value, 0.0)
 			if _keep_ratio and bounds.size.y > 0.0:
 				target.size.x = bounds.size.x * target.size.y / bounds.size.y
+	if key in ["x", "y", "width", "height"]:
+		return AppState.resize_subtrees(before, roots, bounds, target)
+	var after := {}
 	for id in before:
 		var d: Dictionary = before[id].duplicate()
+		if not roots.has(id):
+			after[id] = d
+			continue
 		match key:
-			"x", "y", "width", "height":
-				d.merge(AppState.map_props(before[id], bounds, target), true)
 			"opacity":
 				d["opacity"] = value / 100.0
 			"corner_radius", "stroke_width":
@@ -404,6 +447,30 @@ func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 					d[paint] = c.to_html(true)
 		after[id] = d
 	return after
+
+
+## Sets each selected layer's angle, turning it about its own centre together
+## with its descendants.
+func _compute_rotation(before: Dictionary, roots: Array, value: float) -> Dictionary:
+	var after := before.duplicate(true)
+	for root in roots:
+		var node := DesignNode.from_dict(before[root])
+		var delta := DesignNode.normalize_degrees(value - node.get_rotation_degrees())
+		var subtree := {root: before[root]}
+		for id in before:
+			if _is_inside(before, id, root):
+				subtree[id] = before[id]
+		after.merge(AppState.rotate_snapshot(subtree, node.get_bounds().get_center(), delta), true)
+	return after
+
+
+static func _is_inside(snap: Dictionary, id: String, ancestor: String) -> bool:
+	var parent := str(snap[id].get("parent_id", ""))
+	while parent != "" and snap.has(parent):
+		if parent == ancestor:
+			return true
+		parent = str(snap[parent].get("parent_id", ""))
+	return false
 
 
 ## X/Y/W/H for one rotated layer: X/Y move its turned top-left corner, W/H

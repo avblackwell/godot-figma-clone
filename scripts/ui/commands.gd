@@ -52,6 +52,11 @@ static func table() -> Dictionary:
 			"flip_horizontal": ["Flip horizontal", s | KEY_H],
 			"flip_vertical": ["Flip vertical", s | KEY_V],
 			"rotate_90": ["Rotate 90° right", 0],
+			"frame_selection": ["Frame selection", c | a | KEY_G],
+			"group": ["Group selection", c | KEY_G],
+			"ungroup": ["Ungroup", c | s | KEY_G],
+			"select_children": ["Select children", KEY_ENTER],
+			"select_parent": ["Select parent", s | KEY_ENTER],
 			"align_left": ["Align left", a | KEY_A],
 			"align_hcenter": ["Align horizontal centers", a | KEY_H],
 			"align_right": ["Align right", a | KEY_D],
@@ -63,6 +68,7 @@ static func table() -> Dictionary:
 			"tool_rect": ["Rectangle", KEY_R],
 			"tool_ellipse": ["Ellipse", KEY_O],
 			"tool_line": ["Line", KEY_L],
+			"tool_frame": ["Frame", KEY_F],
 		}
 	return _table
 
@@ -164,6 +170,8 @@ static func for_event(k: InputEventKey) -> String:
 				return "toggle_visible" if shift else ""
 			KEY_L:
 				return "toggle_lock" if shift else ""
+			KEY_G:
+				return "frame_selection" if alt else ("ungroup" if shift else "group")
 		return ""
 	if alt:
 		match code:
@@ -191,6 +199,10 @@ static func for_event(k: InputEventKey) -> String:
 			return "tool_ellipse"
 		KEY_L:
 			return "tool_line"
+		KEY_F, KEY_A:
+			return "tool_frame"
+		KEY_ENTER, KEY_KP_ENTER:
+			return "select_parent" if shift else "select_children"
 		KEY_DELETE, KEY_BACKSPACE:
 			return "delete"
 		KEY_ESCAPE:
