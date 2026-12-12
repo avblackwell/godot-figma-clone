@@ -26,7 +26,7 @@ func _draw() -> void:
 	draw_set_transform(offset, 0.0, Vector2(scale_factor, scale_factor))
 	# The list is depth-first, so frames paint before their children.
 	for node in document.nodes:
-		if node.is_group() or not document.is_effectively_visible(node):
+		if node.is_group() or node.is_slice() or node.is_mask or not document.is_effectively_visible(node):
 			continue
 		if document.get_ancestors(node.id).any(func(a): return a.is_boolean()):
 			continue

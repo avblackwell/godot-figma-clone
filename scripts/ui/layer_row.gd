@@ -54,7 +54,7 @@ func _draw() -> void:
 		return
 	var selected := panel.state.is_selected(node_id)
 	var r := Rect2(Vector2(6, 1), size - Vector2(12, 2))
-	var linked := node.is_component() or node.is_instance()
+	var linked := node.is_component() or node.is_component_set() or node.is_instance()
 	if selected:
 		draw_style_box(UiTheme.box(UiTheme.COMPONENT_SOFT if linked else UiTheme.ACCENT_SOFT, 5), r)
 	elif panel.is_inside_selection(node_id):
@@ -66,7 +66,16 @@ func _draw() -> void:
 	var x := _indent()
 	if has_children:
 		Icons.draw(self, "chevron_down" if panel.is_expanded(node_id) else "chevron_right", _arrow_rect(), UiTheme.TEXT_SECONDARY)
-	Icons.draw(self, node.get_icon(), Rect2(Vector2(x + 18, (size.y - 14) * 0.5), Vector2(14, 14)), icon_color)
+	var doc := panel.state.document
+	var icon := node.get_icon()
+	if node.is_group() and doc.has_mask_child(node.id):
+		icon = "mask"
+	Icons.draw(self, icon, Rect2(Vector2(x + 18, (size.y - 14) * 0.5), Vector2(14, 14)), icon_color)
+	if doc.get_mask_of(node) != null:
+		# Layers a mask clips hang off a thin line, like a clip marker.
+		var mx := x + 15.5
+		draw_line(Vector2(mx, 0), Vector2(mx, size.y), Color(UiTheme.TEXT_SECONDARY, 0.6 * dim), 1.5)
+		draw_line(Vector2(mx, size.y * 0.5), Vector2(mx + 2.5, size.y * 0.5), Color(UiTheme.TEXT_SECONDARY, 0.6 * dim), 1.5)
 	if _rename_edit == null:
 		var font := get_theme_font("font", "Label")
 		var fs := get_theme_font_size("font_size", "Label")

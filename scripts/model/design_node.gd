@@ -61,6 +61,16 @@ extends RefCounted
 ## keeps instances in step with their main component; the property keys an
 ## instance layer changed itself are listed in `overrides` and survive syncs.
 ##
+## A component set is a frame (role ROLE_COMPONENT_SET) whose children are
+## main components, its variants. A variant's name lists its variant
+## property values ("Size=Large, State=Hover"); the set's variant properties
+## are read from those names. Component properties (boolean, text and
+## instance swap) are defined in `component_props` on a main component, or
+## on the set for variants. Layers inside a main component bind their
+## visibility, text or (nested instances) main component to a property
+## through `prop_refs`, and an instance keeps the values it picked in
+## `prop_values` (property id -> value).
+##
 ## Paint lives in two stacks, `fills` and `strokes` (see Paint), painted
 ## bottom to top: solid colours, gradients and images (fills only; the image
 ## bytes live in the document's image store under the paint's hash).
@@ -80,12 +90,23 @@ const TYPE_VECTOR := "vector"
 const TYPE_TEXT := "text"
 const TYPE_FRAME := "frame"
 const TYPE_GROUP := "group"
+const TYPE_SECTION := "section"
+const TYPE_SLICE := "slice"
 const TYPE_BOOLEAN := "boolean"
-const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_POLYGON, TYPE_STAR, TYPE_VECTOR, TYPE_TEXT, TYPE_FRAME, TYPE_GROUP, TYPE_BOOLEAN]
-const CONTAINER_TYPES := [TYPE_FRAME, TYPE_GROUP, TYPE_BOOLEAN]
+const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_POLYGON, TYPE_STAR, TYPE_VECTOR, TYPE_TEXT, TYPE_FRAME, TYPE_GROUP, TYPE_SECTION, TYPE_SLICE, TYPE_BOOLEAN]
+const CONTAINER_TYPES := [TYPE_FRAME, TYPE_GROUP, TYPE_SECTION, TYPE_BOOLEAN]
 ## Layers that can be turned into an editable vector path (Flatten, or
 ## Enter / double-click to edit their points).
 const PATH_CONVERTIBLE_TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_POLYGON, TYPE_STAR]
+
+## How a mask layer hides the layers above it: by the opacity of what it
+## paints (alpha), by its outline alone (vector), or by its brightness
+## (luminance).
+const MASK_ALPHA := "alpha"
+const MASK_VECTOR := "vector"
+const MASK_LUMINANCE := "luminance"
+const MASK_TYPES := [MASK_ALPHA, MASK_VECTOR, MASK_LUMINANCE]
+const DEFAULT_SECTION_FILL := Color("#ffffff")
 
 ## Stroke end caps for lines, in the order the design panel lists them.
 const CAP_NONE := "none"
@@ -153,11 +174,21 @@ const LAYOUT_KEYS := ["layout_mode", "layout_wrap", "layout_gap", "layout_gap_au
 	"layout_sizing_h", "layout_sizing_v", "layout_absolute"]
 const ROLE_COMPONENT := "component"
 const ROLE_INSTANCE := "instance"
+const ROLE_COMPONENT_SET := "component_set"
+const ROLES := ["", ROLE_COMPONENT, ROLE_INSTANCE, ROLE_COMPONENT_SET]
+## Component property types (`component_props` entries).
+const PROP_BOOLEAN := "boolean"
+const PROP_TEXT := "text"
+const PROP_INSTANCE_SWAP := "instance_swap"
+const PROP_TYPES := [PROP_BOOLEAN, PROP_TEXT, PROP_INSTANCE_SWAP]
+## Layer keys a component property can drive (`prop_refs` keys), by type.
+const PROP_TARGET_KEYS := {PROP_BOOLEAN: "visible", PROP_TEXT: "text", PROP_INSTANCE_SWAP: "component_id"}
 ## Keys an instance layer never overrides: where it sits and how it is built
 ## always come from the main component (an instance's own box and transform
 ## are handled separately, see is_overridable()).
 const NON_OVERRIDABLE_KEYS := ["id", "type", "x", "y", "width", "height", "rotation", "flip_x", "flip_y",
-	"parent_id", "component_role", "component_id", "source_id", "overrides", "points", "closed", "auto_name"]
+	"parent_id", "component_role", "component_id", "source_id", "overrides", "points", "closed", "auto_name", "is_mask",
+	"component_props", "prop_refs"]
 
 const DEFAULT_FILL := Color("#d9d9d9")
 const DEFAULT_FRAME_FILL := Color("#ffffff")
@@ -296,6 +327,18 @@ var source_id := ""
 ## Instances and the layers inside them: property keys changed on this layer
 ## (kept when the instance syncs with its main component).
 var overrides: Array = []
+## Main components and component sets: property definitions, each
+## {"id", "name", "type" (PROP_TYPES), "default"}.
+var component_props: Array = []
+## Layers inside a main component: layer key ("visible", "text" or
+## "component_id") -> id of the component property that drives it.
+var prop_refs: Dictionary = {}
+## Instances: component property id -> the value this instance uses.
+var prop_values: Dictionary = {}
+## A mask hides everything outside it on the layers above it in the same
+## container (up to the next mask); it paints nothing itself.
+var is_mask := false
+var mask_type := MASK_ALPHA
 ## Export settings shown in the design panel's Export section. Each entry is a
 ## dictionary as made by DesignExporter.make_setting().
 var export_settings: Array = []
@@ -360,6 +403,14 @@ static func create(node_type: String) -> DesignNode:
 	elif node_type == TYPE_GROUP:
 		node.fill = Color(0, 0, 0, 0)
 		node.blend_mode = Paint.BLEND_PASS_THROUGH
+	elif node_type == TYPE_SECTION:
+		node.fill = DEFAULT_SECTION_FILL
+		node.blend_mode = Paint.BLEND_PASS_THROUGH
+		node.clip_content = false
+	elif node_type == TYPE_SLICE:
+		node.fills = []
+		node.strokes = []
+		node.export_settings = [DesignExporter.make_setting()]
 	return node
 
 
@@ -436,8 +487,12 @@ func get_icon() -> String:
 		return "boolean_" + boolean_op
 	if is_component():
 		return "component"
+	if is_component_set():
+		return "component_set"
 	if is_instance():
 		return "instance"
+	if is_mask:
+		return "mask"
 	if has_image_fill():
 		return "image"
 	return "arrow" if is_arrow() else type
@@ -469,6 +524,10 @@ static func type_label(node_type: String) -> String:
 			return "Group"
 		TYPE_BOOLEAN:
 			return "Boolean group"
+		TYPE_SECTION:
+			return "Section"
+		TYPE_SLICE:
+			return "Slice"
 	return "Layer"
 
 
@@ -499,6 +558,14 @@ func is_container() -> bool:
 	return is_container_type(type)
 
 
+## True when a layer of `child_type` may sit inside this container. Sections
+## sit only on the page or inside other sections.
+func can_hold(child_type: String) -> bool:
+	if not is_container():
+		return false
+	return child_type != TYPE_SECTION or type == TYPE_SECTION
+
+
 func is_frame() -> bool:
 	return type == TYPE_FRAME
 
@@ -515,6 +582,21 @@ func is_boolean() -> bool:
 ## contents and whose children scale with them.
 func fits_children() -> bool:
 	return type == TYPE_GROUP or type == TYPE_BOOLEAN
+
+
+## A titled region of the canvas that holds frames and other layers.
+func is_section() -> bool:
+	return type == TYPE_SECTION
+
+
+## An export-only region: it paints nothing and exports what lies under it.
+func is_slice() -> bool:
+	return type == TYPE_SLICE
+
+
+## True for a mask layer that is in effect (hidden masks mask nothing).
+func is_active_mask() -> bool:
+	return is_mask and visible and type != TYPE_SLICE and type != TYPE_SECTION
 
 
 ## True for frames that place their children with auto layout.
@@ -544,6 +626,11 @@ func is_component() -> bool:
 	return type == TYPE_FRAME and component_role == ROLE_COMPONENT
 
 
+## A component set (the frame holding a component's variants).
+func is_component_set() -> bool:
+	return type == TYPE_FRAME and component_role == ROLE_COMPONENT_SET
+
+
 ## An instance of a component.
 func is_instance() -> bool:
 	return type == TYPE_FRAME and component_role == ROLE_INSTANCE
@@ -564,6 +651,9 @@ static func stored_key(key: String) -> String:
 
 func is_overridable(key: String) -> bool:
 	if is_instance() and source_id == "" and (key == "width" or key == "height"):
+		return true
+	# A nested instance can be swapped for another component (or variant).
+	if is_instance() and source_id != "" and key == "component_id":
 		return true
 	return not NON_OVERRIDABLE_KEYS.has(key)
 
@@ -1058,8 +1148,12 @@ func hit_test(point: Vector2, tolerance: float) -> bool:
 			# Groups are only hit through their children, boolean groups
 			# through their result (see DesignDocument).
 			return false
-		TYPE_FRAME:
+		TYPE_FRAME, TYPE_SECTION:
 			return get_rect().has_point(point)
+		TYPE_SLICE:
+			# Slices paint nothing, so only their edge picks them.
+			var r := get_rect()
+			return r.grow(tolerance).has_point(point) and not r.grow(-tolerance).has_point(point)
 	return get_rect().grow(tolerance).has_point(point)
 
 
@@ -1078,7 +1172,7 @@ func intersects_rect(rect: Rect2) -> bool:
 ## True for layers whose own box can be turned or flipped. Lines turn their
 ## end points instead, and groups turn their children.
 func has_own_rotation() -> bool:
-	return type != TYPE_LINE and type != TYPE_GROUP and type != TYPE_BOOLEAN
+	return type != TYPE_LINE and type != TYPE_GROUP and type != TYPE_SECTION and type != TYPE_SLICE and type != TYPE_BOOLEAN
 
 
 ## Turns the layer about `pivot` by `degrees` (positive is counter-clockwise).
@@ -1185,6 +1279,11 @@ func to_dict() -> Dictionary:
 		"component_id": component_id,
 		"source_id": source_id,
 		"overrides": overrides.duplicate(),
+		"component_props": component_props.duplicate(true),
+		"prop_refs": prop_refs.duplicate(),
+		"prop_values": prop_values.duplicate(),
+		"is_mask": is_mask,
+		"mask_type": mask_type,
 	}
 	if type == TYPE_VECTOR:
 		d["points"] = _path_to_array()
@@ -1348,7 +1447,7 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 	if type != TYPE_FRAME:
 		layout_mode = LAYOUT_NONE
 	if data.has("component_role"):
-		component_role = _pick(data["component_role"], ["", ROLE_COMPONENT, ROLE_INSTANCE], "")
+		component_role = _pick(data["component_role"], ROLES, "")
 	if data.has("component_id"):
 		component_id = str(data["component_id"]) if data["component_id"] != null else ""
 	if data.has("source_id"):
@@ -1359,11 +1458,38 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 			for k in data["overrides"]:
 				if not overrides.has(str(k)):
 					overrides.append(str(k))
+	if data.has("component_props"):
+		component_props = _sanitize_props(data["component_props"])
+	if data.has("prop_refs"):
+		prop_refs = {}
+		if data["prop_refs"] is Dictionary:
+			for k in data["prop_refs"]:
+				if PROP_TARGET_KEYS.values().has(str(k)) and str(data["prop_refs"][k]) != "":
+					prop_refs[str(k)] = str(data["prop_refs"][k])
+	if data.has("prop_values"):
+		prop_values = {}
+		if data["prop_values"] is Dictionary:
+			for k in data["prop_values"]:
+				var v: Variant = data["prop_values"][k]
+				if v is bool or v is String:
+					prop_values[str(k)] = v
+	if data.has("is_mask"):
+		is_mask = bool(data["is_mask"])
+	if data.has("mask_type"):
+		mask_type = _pick(data["mask_type"], MASK_TYPES, mask_type)
+	if type == TYPE_SECTION or type == TYPE_SLICE:
+		is_mask = false
+	if type == TYPE_SECTION:
+		clip_content = false
 	if type != TYPE_FRAME:
 		component_role = ""
 		component_id = ""
 	elif component_role != ROLE_INSTANCE:
 		component_id = ""
+	if component_role != ROLE_COMPONENT and component_role != ROLE_COMPONENT_SET:
+		component_props = []
+	if component_role != ROLE_INSTANCE:
+		prop_values = {}
 	if not has_own_rotation():
 		rotation = 0.0
 		flip_x = false
@@ -1389,6 +1515,50 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 			name = name_for_text(text)
 		if TEXT_LAYOUT_KEYS.any(func(k): return data.has(k)):
 			fit_text()
+
+
+## Component property definitions read from a file or a snapshot, with bad
+## entries dropped.
+static func _sanitize_props(value: Variant) -> Array:
+	var out := []
+	if not value is Array:
+		return out
+	var seen := {}
+	for e in value:
+		if not e is Dictionary or not PROP_TYPES.has(str(e.get("type", ""))):
+			continue
+		var pid := str(e.get("id", ""))
+		if pid == "" or seen.has(pid):
+			continue
+		seen[pid] = true
+		var t := str(e["type"])
+		var def: Variant = e.get("default", false if t == PROP_BOOLEAN else "")
+		def = bool(def) if t == PROP_BOOLEAN else str(def)
+		out.append({"id": pid, "name": str(e.get("name", "Property")), "type": t, "default": def})
+	return out
+
+
+## The variant property values in a variant name, as an ordered dictionary
+## ("Size=Large, State=Hover" -> {"Size": "Large", "State": "Hover"}). Parts
+## without "=" are skipped.
+static func parse_variant_name(variant_name: String) -> Dictionary:
+	var out := {}
+	for part in variant_name.split(","):
+		var i := part.find("=")
+		if i < 0:
+			continue
+		var k := part.substr(0, i).strip_edges()
+		if k != "" and not out.has(k):
+			out[k] = part.substr(i + 1).strip_edges()
+	return out
+
+
+## The variant name for property values (the inverse of parse_variant_name).
+static func format_variant_name(values: Dictionary) -> String:
+	var parts := []
+	for k in values:
+		parts.append("%s=%s" % [k, values[k]])
+	return ", ".join(parts)
 
 
 static func _pick(value: Variant, allowed: Array, fallback: String) -> String:

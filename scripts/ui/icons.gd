@@ -402,11 +402,50 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 				ci.draw_line(p.call(2, 2 + 12 * t), p.call(2, 2 + 12 * t + 1.6), color, w, true)
 				ci.draw_line(p.call(14, 2 + 12 * t), p.call(14, 2 + 12 * t + 1.6), color, w, true)
 			ci.draw_rect(Rect2(p.call(8, 8), Vector2(4, 4) * s), color)
+		"section":
+			# A box with a title tab along the top-left of its inside.
+			_stroke_rect(ci, Rect2(p.call(2.5, 2.5), Vector2(11, 11) * s), color, w)
+			ci.draw_rect(Rect2(p.call(4.5, 4.5), Vector2(5, 2) * s), color)
+		"slice":
+			# A blade cutting across a dashed box.
+			for i in 4:
+				var t := i / 4.0
+				ci.draw_line(p.call(2.5 + 11 * t, 2.5), p.call(2.5 + 11 * t + 1.5, 2.5), color, w * 0.8, true)
+				ci.draw_line(p.call(2.5 + 11 * t, 13.5), p.call(2.5 + 11 * t + 1.5, 13.5), color, w * 0.8, true)
+				ci.draw_line(p.call(2.5, 2.5 + 11 * t), p.call(2.5, 2.5 + 11 * t + 1.5), color, w * 0.8, true)
+				ci.draw_line(p.call(13.5, 2.5 + 11 * t), p.call(13.5, 2.5 + 11 * t + 1.5), color, w * 0.8, true)
+			ci.draw_colored_polygon(PackedVector2Array([p.call(5, 11), p.call(10.5, 5.5), p.call(12, 4), p.call(11.2, 6.6), p.call(6, 11.8)]), color)
+		"mask":
+			# A square window with a disc half shown through it.
+			_stroke_rect(ci, Rect2(p.call(2.5, 2.5), Vector2(11, 11) * s), color, w)
+			var disc := PackedVector2Array([p.call(8, 8)])
+			for i in 13:
+				var a := PI * 0.5 + PI * i / 12.0
+				disc.append(p.call(8, 8) + Vector2(cos(a), sin(a)) * 3.6 * s)
+			ci.draw_colored_polygon(disc, color)
+			ci.draw_arc(p.call(8, 8), 3.6 * s, -PI * 0.5, PI * 0.5, 12, color, w * 0.8, true)
 		"component":
 			# A diamond outline holding a smaller solid diamond.
 			var outer := PackedVector2Array([p.call(8, 1.8), p.call(14.2, 8), p.call(8, 14.2), p.call(1.8, 8), p.call(8, 1.8)])
 			ci.draw_polyline(outer, color, w, true)
 			ci.draw_colored_polygon(PackedVector2Array([p.call(8, 5.2), p.call(10.8, 8), p.call(8, 10.8), p.call(5.2, 8)]), color)
+		"component_set":
+			# Four small solid diamonds in a square.
+			for c in [Vector2(8, 3.6), Vector2(12.4, 8), Vector2(8, 12.4), Vector2(3.6, 8)]:
+				var q := PackedVector2Array([p.call(c.x, c.y - 2.4), p.call(c.x + 2.4, c.y), p.call(c.x, c.y + 2.4), p.call(c.x - 2.4, c.y)])
+				ci.draw_colored_polygon(q, color)
+		"prop_variant":
+			# A diamond outline split by a line, for variant properties.
+			ci.draw_polyline(PackedVector2Array([p.call(8, 2.5), p.call(13.5, 8), p.call(8, 13.5), p.call(2.5, 8), p.call(8, 2.5)]), color, w, true)
+			ci.draw_line(p.call(5.2, 8), p.call(10.8, 8), color, w, true)
+		"prop_boolean":
+			# A switch: a rounded track with a knob on its right.
+			_stroke_round(ci, Rect2(p.call(1.5, 4.5), Vector2(13, 7) * s), color, w, 3.5 * s)
+			ci.draw_circle(p.call(11, 8), 2.0 * s, color)
+		"bind_prop":
+			# A small diamond with a link line, for applying a property.
+			ci.draw_polyline(PackedVector2Array([p.call(10.5, 2.5), p.call(14, 6), p.call(10.5, 9.5), p.call(7, 6), p.call(10.5, 2.5)]), color, w, true)
+			ci.draw_line(p.call(2.5, 13.5), p.call(8.2, 7.8), color, w, true)
 		"instance":
 			# A single diamond outline.
 			var d := PackedVector2Array([p.call(8, 2.5), p.call(13.5, 8), p.call(8, 13.5), p.call(2.5, 8), p.call(8, 2.5)])

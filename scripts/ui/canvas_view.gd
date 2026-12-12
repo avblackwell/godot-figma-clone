@@ -32,6 +32,9 @@ const ROTATE_REACH := 16.0
 const ROTATE_SNAP := 15.0
 const FRAME_LABEL_SIZE := 11
 const FRAME_LABEL_GAP := 4.0
+const SECTION_LABEL_SIZE := 12
+const SECTION_LABEL_PAD := 8.0
+const SECTION_LABEL_INSET := 8.0
 ## How close (screen pixels) an edge, centre or point must come to another
 ## layer's before it snaps.
 const SNAP_DISTANCE := 5.0
@@ -529,7 +532,9 @@ func _float_roots() -> void:
 ## Top-level frames with children act like artboards: clicking their empty
 ## background does not grab them.
 func _is_see_through_frame(node: DesignNode) -> bool:
-	return node.is_frame() and not node.is_instance() and node.parent_id == "" and not state.document.get_children(node.id).is_empty()
+	if node.is_section():
+		return true
+	return node.is_frame() and not node.is_instance() and state.document.is_top_level(node) and not state.document.get_children(node.id).is_empty()
 
 
 func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
@@ -774,27 +779,39 @@ func _update_flow_drop(target: DesignNode, world: Vector2) -> void:
 ## The frame the dragged layers would land in, or null for the page. Layers
 ## inside groups stay in their group.
 func _drop_target(world: Vector2) -> DesignNode:
-	return state.frame_at(world, _before)
+	var only_sections := not _roots.is_empty() and _roots.all(func(id):
+		var n := state.document.get_node_by_id(id)
+		return n != null and n.is_section())
+	return state.frame_at(world, _before, DesignNode.TYPE_SECTION if only_sections else "")
 
 
 ## Moves dragged layers into the frame under the pointer, or out onto the
 ## page, the way frames adopt layers dropped on them.
 func _reparent_dragged() -> void:
 	var target := _drop_target(screen_to_world(_last_screen))
+	var section_target := state.frame_at(screen_to_world(_last_screen), _before, DesignNode.TYPE_SECTION)
 	var target_id := target.id if target else ""
 	var moving := _roots.filter(func(id):
 		var node := state.document.get_node_by_id(id)
-		if node == null or node.parent_id == target_id:
+		if node == null or node.is_section() or node.parent_id == target_id:
 			return false
 		var parent := state.document.get_parent(node)
 		return parent == null or not parent.is_group())
+	# Sections land only in sections (or on the page).
+	var section_id := section_target.id if section_target else ""
+	for id in _roots:
+		var node := state.document.get_node_by_id(id)
+		if node and node.is_section() and node.parent_id != section_id:
+			state.document.set_node_props(id, {"parent_id": section_id})
+			moving.append(id)
 	if moving.is_empty():
 		return
 	if target and target.has_auto_layout():
-		state.move_into_flow_live(moving, target_id, state.flow_index_at(target, screen_to_world(_last_screen), {}))
+		state.move_into_flow_live(moving.filter(func(id): return not state.document.get_node_by_id(id).is_section()), target_id, state.flow_index_at(target, screen_to_world(_last_screen), {}))
 		return
 	for id in moving:
-		state.document.set_node_props(id, {"parent_id": target_id})
+		if not state.document.get_node_by_id(id).is_section():
+			state.document.set_node_props(id, {"parent_id": target_id})
 	# Adopted layers go to the front of their new container.
 	var order := state.document.get_order()
 	var block := []
@@ -1031,7 +1048,7 @@ func _handle_at(screen: Vector2) -> int:
 ## The corner (0-3 clockwise from the frame's top-left, or 4/5 for a line's
 ## start/end) whose rotate zone is under `screen`, or -1.
 func _rotate_corner_at(screen: Vector2) -> int:
-	if state == null or state.tool != AppState.Tool.MOVE or state.get_editable_ids().is_empty():
+	if state == null or state.tool != AppState.Tool.MOVE or not state.can_rotate(state.get_editable_ids()):
 		return -1
 	var line := _single_line_selected()
 	if line:
@@ -1075,7 +1092,7 @@ func _drag_marquee(pos: Vector2) -> void:
 	var world_rect := Rect2(screen_to_world(_marquee_rect.position), _marquee_rect.size / zoom)
 	var ids := _marquee_base.duplicate()
 	for node in state.document.nodes_in_rect(world_rect, _marquee_parent):
-		if node.is_frame() and node.parent_id == "" and not world_rect.encloses(node.get_bounds()):
+		if (node.is_section() or (node.is_frame() and state.document.is_top_level(node))) and not world_rect.encloses(node.get_bounds()):
 			continue
 		if not ids.has(node.id):
 			ids.append(node.id)
@@ -1091,8 +1108,9 @@ func _begin_create(screen: Vector2, snap := true) -> void:
 	node.name = state.document.next_name(node.type, AppState.tool_label(state.tool) if state.tool == AppState.Tool.ARROW else "")
 	node.position = _snap_point(screen_to_world(screen), snap)
 	node.size = Vector2.ZERO
-	# Shapes and frames drawn inside a frame go into it, in front.
-	var parent := state.frame_at(node.position)
+	# Shapes and frames drawn inside a frame go into it, in front (sections
+	# only go into sections).
+	var parent := state.frame_at(node.position, {}, node.type)
 	var index := -1
 	if parent:
 		node.parent_id = parent.id
@@ -1142,7 +1160,7 @@ func _finish_create(was_dragged: bool) -> void:
 		state.document.set_node_props(node.id, {"width": default_size.x, "height": default_size.y})
 	elif node.type != DesignNode.TYPE_LINE:
 		state.document.set_node_props(node.id, {"width": maxf(node.size.x, 1.0), "height": maxf(node.size.y, 1.0)})
-	if node.is_frame() and was_dragged:
+	if (node.is_frame() or node.is_section()) and was_dragged:
 		_adopt_enclosed(node)
 	state.commit_structure("Add " + ("arrow" if node.is_arrow() else DesignNode.type_label(node.type).to_lower()), _structure_before)
 	_structure_before = {}
@@ -1283,7 +1301,7 @@ func _adopt_enclosed(frame: DesignNode) -> void:
 	var bounds := frame.get_bounds()
 	var adopted := []
 	for sibling in state.document.get_children(frame.parent_id):
-		if sibling != frame and sibling.visible and not sibling.locked and bounds.encloses(sibling.get_bounds()):
+		if sibling != frame and sibling.visible and not sibling.locked and frame.can_hold(sibling.type) and bounds.encloses(sibling.get_bounds()):
 			adopted.append(sibling.id)
 	if adopted.is_empty():
 		return
@@ -1297,20 +1315,43 @@ func _adopt_enclosed(frame: DesignNode) -> void:
 ## Components, instances and the layers inside them are outlined in the
 ## component colour.
 func _outline_color(node: DesignNode) -> Color:
-	if node.is_component() or node.is_instance() or state.document.is_inside_instance(node.id):
+	if node.is_component() or node.is_component_set() or node.is_instance() or state.document.is_inside_instance(node.id):
 		return UiTheme.COMPONENT
 	return ACCENT
 
 
 ## Width of the icon in front of a component's or instance's name label.
 func _label_icon_width(frame: DesignNode) -> float:
-	return FRAME_LABEL_SIZE + 3.0 if frame.is_component() or frame.is_instance() else 0.0
+	return FRAME_LABEL_SIZE + 3.0 if frame.is_component() or frame.is_component_set() or frame.is_instance() else 0.0
 
 
-## Name labels above top-level frames, in screen space.
+## Layers with a name label on the canvas, back to front: sections and
+## top-level frames (on the page or directly in a section).
+func _labelled_nodes() -> Array:
+	var out := []
+	_collect_labelled(state.document.get_child_map(), "", out)
+	return out
+
+
+func _collect_labelled(child_map: Dictionary, parent_id: String, out: Array) -> void:
+	for node: DesignNode in child_map.get(parent_id, []):
+		if node.is_section():
+			out.append(node)
+			_collect_labelled(child_map, node.id, out)
+		elif node.is_frame():
+			out.append(node)
+
+
+## Name labels above top-level frames, and the title pill inside the
+## top-left corner of a section, in screen space.
 func _frame_label_rect(frame: DesignNode) -> Rect2:
 	var font := get_theme_default_font()
 	var r := _bounds_to_screen(frame.get_bounds())
+	if frame.is_section():
+		var tw := font.get_string_size(frame.name, HORIZONTAL_ALIGNMENT_LEFT, -1, SECTION_LABEL_SIZE).x
+		var pill := Vector2(tw + SECTION_LABEL_PAD * 2.0, font.get_height(SECTION_LABEL_SIZE) + 8.0)
+		pill.x = minf(pill.x, maxf(r.size.x - SECTION_LABEL_INSET * 2.0, 24.0))
+		return Rect2(r.position + Vector2(SECTION_LABEL_INSET, SECTION_LABEL_INSET), pill)
 	var text_w := font.get_string_size(frame.name, HORIZONTAL_ALIGNMENT_LEFT, -1, FRAME_LABEL_SIZE).x + _label_icon_width(frame)
 	var h := font.get_height(FRAME_LABEL_SIZE)
 	var w := minf(text_w, maxf(r.size.x, 24.0))
@@ -1320,10 +1361,10 @@ func _frame_label_rect(frame: DesignNode) -> Rect2:
 func _frame_label_at(screen: Vector2) -> DesignNode:
 	if state == null or state.tool != AppState.Tool.MOVE:
 		return null
-	var roots := state.document.get_children("")
-	for i in range(roots.size() - 1, -1, -1):
-		var node: DesignNode = roots[i]
-		if node.is_frame() and node.visible and not node.locked and _frame_label_rect(node).grow(2).has_point(screen):
+	var labelled := _labelled_nodes()
+	for i in range(labelled.size() - 1, -1, -1):
+		var node: DesignNode = labelled[i]
+		if state.document.is_effectively_visible(node) and not state.document.is_effectively_locked(node) and _frame_label_rect(node).grow(2).has_point(screen):
 			return node
 	return null
 
@@ -1426,7 +1467,10 @@ func _draw() -> void:
 	# The background and layers are drawn by CanvasContent's surfaces, which
 	# sit behind this control; everything drawn here is overlay.
 	_content.update()
-	_draw_frame_labels(state.document.get_child_map()[""])
+	_draw_frame_labels(_labelled_nodes())
+	if not outline_mode:
+		_draw_slices()
+	_draw_component_sets()
 	if show_pixel_grid and zoom >= PIXEL_GRID_MIN_ZOOM:
 		_draw_pixel_grid()
 	_draw_overlay()
@@ -1685,10 +1729,25 @@ func _draw_stroke(node: DesignNode, alpha: float, clip: PackedVector2Array) -> v
 					PaintRenderer.draw_fill(_ci, paint, part, u2w, alpha, 1.0 / zoom)
 
 
-func _draw_frame_labels(roots: Array) -> void:
+## Component sets are always outlined with a dashed line in the component
+## colour, like a container on the canvas rather than part of the design.
+func _draw_component_sets() -> void:
+	for node in state.document.nodes:
+		if not node.is_component_set() or not node.visible:
+			continue
+		var r := _bounds_to_screen(node.get_bounds())
+		var corners := [r.position, Vector2(r.end.x, r.position.y), r.end, Vector2(r.position.x, r.end.y)]
+		for i in 4:
+			draw_dashed_line(corners[i], corners[(i + 1) % 4], UiTheme.COMPONENT, 1.0, 5.0)
+
+
+func _draw_frame_labels(labelled: Array) -> void:
 	var font := get_theme_default_font()
-	for node in roots:
-		if not node.is_frame() or not node.visible:
+	for node: DesignNode in labelled:
+		if not state.document.is_effectively_visible(node):
+			continue
+		if node.is_section():
+			_draw_section_label(node, font)
 			continue
 		var r := _frame_label_rect(node)
 		var selected := state.is_selected(node.id)
@@ -1698,6 +1757,33 @@ func _draw_frame_labels(roots: Array) -> void:
 			color = UiTheme.COMPONENT
 			Icons.draw(self, node.get_icon(), Rect2(r.position + Vector2(0, (r.size.y - FRAME_LABEL_SIZE) * 0.5), Vector2(FRAME_LABEL_SIZE, FRAME_LABEL_SIZE)), color)
 		draw_string(font, r.position + Vector2(icon_w, font.get_ascent(FRAME_LABEL_SIZE)), node.name, HORIZONTAL_ALIGNMENT_LEFT, maxf(r.size.x - icon_w, 1.0), FRAME_LABEL_SIZE, color, TextServer.JUSTIFICATION_NONE)
+
+
+## A section's title: a rounded pill inside its top-left corner, tinted from
+## the section's fill, or in the accent colour while selected or hovered.
+func _draw_section_label(node: DesignNode, font: Font) -> void:
+	var r := _frame_label_rect(node)
+	var active := state.is_selected(node.id) or node.id == _hover_id
+	var base: Color = node.fill if node.has_fill() else Color.WHITE
+	base.a = 1.0
+	var bg := ACCENT if active else (base.darkened(0.1) if base.get_luminance() > 0.5 else base.lightened(0.15))
+	var fg := Color.WHITE if active or bg.get_luminance() < 0.5 else Color(0, 0, 0, 0.8)
+	var box := UiTheme.box(bg, 5)
+	draw_style_box(box, r)
+	draw_string(font, r.position + Vector2(SECTION_LABEL_PAD, (r.size.y - font.get_height(SECTION_LABEL_SIZE)) * 0.5 + font.get_ascent(SECTION_LABEL_SIZE)),
+		node.name, HORIZONTAL_ALIGNMENT_LEFT, maxf(r.size.x - SECTION_LABEL_PAD * 2.0, 1.0), SECTION_LABEL_SIZE, fg, TextServer.JUSTIFICATION_NONE)
+
+
+## Slices paint nothing; a faint dashed outline shows where they are.
+func _draw_slices() -> void:
+	for node in state.document.nodes:
+		if not node.is_slice() or not state.document.is_effectively_visible(node):
+			continue
+		var r := _bounds_to_screen(node.get_bounds())
+		var color := ACCENT if state.is_selected(node.id) or node.id == _hover_id else Color(0, 0, 0, 0.35)
+		for edge in [[r.position, Vector2(r.end.x, r.position.y)], [Vector2(r.end.x, r.position.y), r.end],
+				[r.end, Vector2(r.position.x, r.end.y)], [Vector2(r.position.x, r.end.y), r.position]]:
+			draw_dashed_line(edge[0], edge[1], color, 1.0, 4.0)
 
 
 ## Text is drawn in screen space at a font size close to its size on screen

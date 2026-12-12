@@ -118,13 +118,72 @@ static func collect(document: DesignDocument, outline_mode := false, effects: Ef
 	var ops := []
 	if outline_mode:
 		for node in document.nodes:
-			if not node.fits_children() and document.is_effectively_visible(node):
+			if not node.fits_children() and not node.is_slice() and document.is_effectively_visible(node):
 				ops.append(_op(node, "outline", -1, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL))
 		return ops
 	var child_map := document.get_child_map()
-	for node in child_map.get("", []):
-		collect_tree(node, child_map, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL, ops, effects)
+	collect_children(child_map.get("", []), child_map, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL, ops, effects)
 	return ops
+
+
+## Collects one container's children (back to front). A mask paints nothing:
+## the layers above it are clipped to its outline, and its own opacity (and
+## for alpha and luminance masks, its paint's) fades them. Masks drawn this
+## way follow the mask's outline; exports use real SVG masks, so soft edges
+## from gradients come out exactly there.
+static func collect_children(list: Array, child_map: Dictionary, alpha: float, clip: PackedVector2Array, blend: String, ops: Array, effects: EffectsRenderer = null) -> void:
+	var masks := DesignDocument.mask_map(list)
+	var mask_clips := {}
+	for child: DesignNode in list:
+		if child.is_mask:
+			continue
+		var a := alpha
+		var c := clip
+		if masks.has(child.id):
+			var mask: DesignNode = masks[child.id]
+			if not mask_clips.has(mask.id):
+				mask_clips[mask.id] = mask_clip(mask, clip)
+			c = mask_clips[mask.id]
+			if c.is_empty():
+				continue
+			a *= mask_strength(mask)
+		collect_tree(child, child_map, a, c, blend, ops, effects)
+
+
+## The outline a mask clips to, inside `clip` (empty when nothing shows).
+static func mask_clip(mask: DesignNode, clip: PackedVector2Array) -> PackedVector2Array:
+	var outline := mask.get_outline()
+	if mask.is_group() or mask.type == DesignNode.TYPE_TEXT or mask.type == DesignNode.TYPE_LINE or outline.size() < 3:
+		var b := mask.get_bounds()
+		outline = PackedVector2Array([b.position, Vector2(b.end.x, b.position.y), b.end, Vector2(b.position.x, b.end.y)])
+	elif mask.is_vector():
+		outline = mask.get_transform() * mask.get_path_polyline()
+		if outline.size() < 3:
+			return PackedVector2Array()
+	if clip.is_empty():
+		return outline
+	var parts := Geometry2D.intersect_polygons(outline, clip)
+	return parts[0] if not parts.is_empty() else PackedVector2Array()
+
+
+## How strongly a mask lets the layers above it show (0 to 1), from its
+## opacity and, for alpha and luminance masks, its top visible fill.
+static func mask_strength(mask: DesignNode) -> float:
+	var a := clampf(mask.opacity, 0.0, 1.0)
+	if mask.mask_type == DesignNode.MASK_VECTOR or mask.is_group():
+		return a
+	var paint := {}
+	for i in range(mask.fills.size() - 1, -1, -1):
+		if Paint.is_visible(mask.fills[i]):
+			paint = mask.fills[i]
+			break
+	if paint.is_empty():
+		return 0.0 if mask.type != DesignNode.TYPE_TEXT else a
+	var c: Color = mask.fill
+	a *= float(paint.get("opacity", 1.0)) if paint.get("type", "") != Paint.SOLID else c.a
+	if mask.mask_type == DesignNode.MASK_LUMINANCE and paint.get("type", "") == Paint.SOLID:
+		a *= clampf(0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b, 0.0, 1.0)
+	return a
 
 
 static func _op(node: DesignNode, part: String, index: int, alpha: float, clip: PackedVector2Array, blend: String) -> Dictionary:
@@ -145,15 +204,21 @@ static func collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, 
 		op["child_map"] = child_map
 		ops.append(op)
 		return
+	if node.is_slice():
+		return
 	var a := alpha * clampf(node.opacity, 0.0, 1.0)
 	if node.is_group():
-		for child in child_map.get(node.id, []):
-			collect_tree(child, child_map, a, clip, blend, ops, effects)
+		collect_children(child_map.get(node.id, []), child_map, a, clip, blend, ops, effects)
 		return
 	if node.type == DesignNode.TYPE_TEXT:
 		ops.append(_op(node, "text", -1, a, clip, blend))
 		return
 	_collect_fills(node, a, clip, blend, ops)
+	if node.is_section():
+		if node.has_visible_stroke():
+			ops.append(_op(node, "strokes", -1, a, clip, blend))
+		collect_children(child_map.get(node.id, []), child_map, a, clip, blend, ops, effects)
+		return
 	if not node.is_frame():
 		if node.has_visible_stroke():
 			ops.append(_op(node, "strokes", -1, a, clip, blend))
@@ -167,8 +232,7 @@ static func collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, 
 			var parts := Geometry2D.intersect_polygons(outline, clip)
 			inner = parts[0] if not parts.is_empty() else PackedVector2Array()
 	if not (node.clip_content and inner.is_empty()):
-		for child in child_map.get(node.id, []):
-			collect_tree(child, child_map, a, inner, blend, ops, effects)
+		collect_children(child_map.get(node.id, []), child_map, a, inner, blend, ops, effects)
 	# Frame strokes sit on top of the frame's contents.
 	if node.has_visible_stroke():
 		ops.append(_op(node, "strokes", -1, a, clip, blend))

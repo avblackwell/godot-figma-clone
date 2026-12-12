@@ -26,12 +26,17 @@ signal text_edit_changed
 ## The text layer being edited on the canvas, if any (set by the canvas).
 var text_session: TextEditSession
 
-enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL, ARROW, POLYGON, STAR, IMAGE }
+enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL, ARROW, POLYGON, STAR, IMAGE, SECTION, SLICE }
+
+## Region tools in the order the toolbar's frame menu lists them.
+const REGION_TOOLS := [Tool.FRAME, Tool.SECTION, Tool.SLICE]
 
 ## Shape tools in the order the toolbar's shape menu lists them.
 const SHAPE_TOOLS := [Tool.RECT, Tool.LINE, Tool.ARROW, Tool.ELLIPSE, Tool.POLYGON, Tool.STAR]
 
 const CLIPBOARD_FORMAT := "godot-design-clipboard"
+## Room left around layers wrapped in a new section.
+const SECTION_PADDING := 40.0
 
 var document := DesignDocument.new()
 var undo_redo := UndoRedo.new()
@@ -39,6 +44,8 @@ var selection: Array = []
 var tool: int = Tool.MOVE
 ## The shape tool the toolbar's shape button shows (last one used).
 var last_shape_tool: int = Tool.RECT
+## The region tool (frame, section or slice) the frame button shows.
+var last_region_tool: int = Tool.FRAME
 var file_path := ""
 ## Images waiting to be placed with the image tool, in order. Each entry is
 ## {"hash": String, "name": String}.
@@ -83,6 +90,10 @@ static func node_type_for_tool(t: int) -> String:
 			return DesignNode.TYPE_STAR
 		Tool.FRAME:
 			return DesignNode.TYPE_FRAME
+		Tool.SECTION:
+			return DesignNode.TYPE_SECTION
+		Tool.SLICE:
+			return DesignNode.TYPE_SLICE
 	return ""
 
 
@@ -292,6 +303,8 @@ func set_tool(t: int) -> void:
 		pending_images = []
 	if t in SHAPE_TOOLS:
 		last_shape_tool = t
+	if t in REGION_TOOLS:
+		last_region_tool = t
 	if tool == t:
 		return
 	tool = t
@@ -394,8 +407,8 @@ func pick_child_at(point: Vector2, tolerance: float) -> DesignNode:
 ## containers around the current selection.
 func _entered_containers() -> Dictionary:
 	var out := {}
-	for node in document.get_children(""):
-		if node.is_frame() and not node.is_instance():
+	for node in document.nodes:
+		if node.is_section() or (node.is_frame() and not node.is_instance() and document.is_top_level(node)):
 			out[node.id] = true
 	for id in selection:
 		for a in document.get_ancestors(id):
@@ -403,24 +416,28 @@ func _entered_containers() -> Dictionary:
 	return out
 
 
-## The innermost visible, unlocked frame under `point` that is not in
-## `exclude` (ids), or null. Used to find where dragged layers land.
-func frame_at(point: Vector2, exclude: Dictionary = {}) -> DesignNode:
-	return _frame_at_in(document.get_child_map(), "", point, exclude)
+## The innermost visible, unlocked frame or section under `point` that is
+## not in `exclude` (ids), or null. Used to find where dragged layers land.
+## With `for_type`, only containers that can hold that kind of layer count
+## (sections go only into sections).
+func frame_at(point: Vector2, exclude: Dictionary = {}, for_type := "") -> DesignNode:
+	return _frame_at_in(document.get_child_map(), "", point, exclude, for_type)
 
 
-func _frame_at_in(child_map: Dictionary, parent_id: String, point: Vector2, exclude: Dictionary) -> DesignNode:
+func _frame_at_in(child_map: Dictionary, parent_id: String, point: Vector2, exclude: Dictionary, for_type := "") -> DesignNode:
 	var list: Array = child_map.get(parent_id, [])
 	for i in range(list.size() - 1, -1, -1):
 		var node: DesignNode = list[i]
 		if not node.is_container() or not node.visible or node.locked or exclude.has(node.id) or node.is_instance():
 			continue
-		if node.is_frame() and not node.get_bounds().has_point(point):
+		if not node.fits_children() and not node.get_bounds().has_point(point):
 			continue
-		var inner := _frame_at_in(child_map, node.id, point, exclude)
+		if for_type == DesignNode.TYPE_SECTION and not node.is_section():
+			continue
+		var inner := _frame_at_in(child_map, node.id, point, exclude, for_type)
 		if inner:
 			return inner
-		if node.is_frame():
+		if not node.fits_children():
 			return node
 	return null
 
@@ -640,7 +657,8 @@ func snapshot_subtrees(ids: Array) -> Dictionary:
 
 ## The after-state of a snapshot from snapshot_subtrees() once the layers in
 ## `root_after` take the given geometry. Children of a resized group scale
-## with it. Children of a resized frame follow their constraints (unless
+## with it; children of a resized section stay where they are. Children of
+## a resized frame follow their constraints (unless
 ## `use_constraints` is false, or the frame is turned, when they keep their
 ## offset from its top-left corner); children that auto layout places just
 ## move along, and the document lays them out again.
@@ -657,6 +675,9 @@ static func transform_subtrees(before: Dictionary, root_after: Dictionary, use_c
 			var to := rect_of(after[parent_id])
 			if str(parent_before["type"]) in [DesignNode.TYPE_GROUP, DesignNode.TYPE_BOOLEAN]:
 				d.merge(map_props(before[id], from, to), true)
+			elif str(parent_before["type"]) == DesignNode.TYPE_SECTION and not from.size.is_equal_approx(to.size):
+				# Resizing a section leaves what is inside it where it is.
+				pass
 			elif use_constraints and _follows_constraints(d, parent_before, after[parent_id]) and not from.size.is_equal_approx(to.size):
 				var child := DesignNode.from_dict(before[id])
 				var cb := child.get_bounds()
@@ -957,6 +978,8 @@ func nudge_selected(delta: Vector2) -> void:
 ## whole subtree about one pivot keeps it together).
 func rotate_selected(degrees: float, action := "Rotate") -> void:
 	var roots := get_editable_ids()
+	if not can_rotate(roots):
+		return
 	var before := snapshot_subtrees(roots)
 	if before.is_empty():
 		return
@@ -968,6 +991,8 @@ func rotate_selected(degrees: float, action := "Rotate") -> void:
 ## Mirrors the editable selection across the centre of its bounds.
 func flip_selected(horizontal: bool) -> void:
 	var roots := get_editable_ids()
+	if not can_rotate(roots):
+		return
 	var before := snapshot_subtrees(roots)
 	if before.is_empty():
 		return
@@ -1206,6 +1231,98 @@ func _normalize_order() -> void:
 		document.set_order(order)
 
 
+## Sections and slices are never turned or flipped, nor is anything
+## selected together with them.
+func can_rotate(ids: Array) -> bool:
+	return not ids.is_empty() and ids.all(func(id):
+		var n := document.get_node_by_id(id)
+		return n != null and not n.is_section() and not n.is_slice())
+
+
+# --- Masks and sections -----------------------------------------------------
+
+## Layers that can become masks: not sections or slices, and not inside an
+## instance (whose structure comes from its main component).
+func _maskable(nodes: Array) -> Array:
+	return nodes.filter(func(n): return not n.is_section() and not n.is_slice() and not document.is_inside_instance(n.id))
+
+
+func can_use_as_mask() -> bool:
+	var nodes := get_selected_nodes()
+	return not nodes.is_empty() and _maskable(nodes).size() == nodes.size()
+
+
+## Ctrl+Alt+M. When every selected layer is a mask, releases them. One layer
+## becomes a mask for the layers above it in its container; several are
+## grouped into a "Mask group" whose bottom layer becomes the mask.
+func toggle_mask() -> void:
+	var nodes := get_selected_nodes()
+	if not nodes.is_empty() and nodes.all(func(n): return n.is_mask):
+		release_mask()
+	else:
+		use_as_mask()
+
+
+func use_as_mask() -> void:
+	if not can_use_as_mask():
+		return
+	var nodes := get_selected_nodes()
+	if nodes.size() == 1:
+		set_props([nodes[0].id], {"is_mask": true}, "Use as mask")
+		return
+	var before := capture()
+	var group := DesignNode.create(DesignNode.TYPE_GROUP)
+	group.name = _next_mask_group_name()
+	_wrap_nodes(group, nodes)
+	var bottom: DesignNode = document.get_children(group.id)[0]
+	document.set_node_props(bottom.id, {"is_mask": true})
+	commit_structure("Use as mask", before)
+	set_selection([group.id])
+
+
+## Turns the selected masks back into ordinary layers. With a mask group
+## selected, releases the masks inside it.
+func release_mask() -> void:
+	var ids := []
+	for node in get_selected_nodes():
+		if node.is_mask:
+			ids.append(node.id)
+		elif node.is_container():
+			for child in document.get_children(node.id):
+				if child.is_mask:
+					ids.append(child.id)
+	ids = ids.filter(func(id): return not document.is_inside_instance(id))
+	if not ids.is_empty():
+		set_props(ids, {"is_mask": false}, "Release mask")
+
+
+func _next_mask_group_name() -> String:
+	var label := "Mask group"
+	for node in document.nodes:
+		if node.name == label:
+			return document.next_name(DesignNode.TYPE_GROUP, label)
+	return label
+
+
+## Ctrl+Alt+S: wraps the selected layers in a new section with some room
+## around them. Only layers that may sit in a section's place qualify.
+func wrap_in_section() -> void:
+	var nodes := get_selected_nodes()
+	if nodes.is_empty():
+		return
+	var parent_id: String = nodes[0].parent_id
+	var parent := document.get_node_by_id(parent_id)
+	if parent != null and not parent.is_section():
+		return
+	if nodes.any(func(n): return n.parent_id != parent_id):
+		return
+	var section := DesignNode.create(DesignNode.TYPE_SECTION)
+	var bounds := get_selection_bounds(false).grow(SECTION_PADDING)
+	section.position = bounds.position
+	section.size = bounds.size
+	_wrap_selection(section, "Wrap in section")
+
+
 ## Ctrl+G: wraps the selection in a new group.
 func group_selected() -> void:
 	_wrap_selection(DesignNode.create(DesignNode.TYPE_GROUP), "Group selection")
@@ -1224,7 +1341,7 @@ func frame_selected() -> void:
 ## frontmost selected layer.
 func _wrap_selection(container: DesignNode, action: String) -> void:
 	var nodes := get_selected_nodes()
-	if nodes.is_empty() or nodes.any(func(n): return document.is_inside_instance(n.id)):
+	if nodes.is_empty() or nodes.any(func(n): return document.is_inside_instance(n.id) or not container.can_hold(n.type)):
 		return
 	var before := capture()
 	_wrap_nodes(container, nodes)
@@ -1431,12 +1548,14 @@ func move_layers(ids: Array, parent_id: String, anchor_id := "", above := true, 
 ## Does what move_layers() does without recording it, and returns the layers
 ## that moved (for live drags, which record the whole drag at the end).
 func move_layers_live(ids: Array, parent_id: String, anchor_id := "", above := true) -> Array:
+	var parent: DesignNode = null
 	if parent_id != "":
-		var parent := document.get_node_by_id(parent_id)
+		parent = document.get_node_by_id(parent_id)
 		if parent == null or not parent.is_container() or parent.is_instance() or document.is_inside_instance(parent_id):
 			return []
 	var roots := ids.filter(func(id):
 		return document.has_node_id(id) and id != parent_id and id != anchor_id \
+			and (parent == null or parent.can_hold(document.get_node_by_id(id).type)) \
 			and not document.is_inside_instance(id) and not _nests_in_own_component(id, parent_id) \
 			and not document.is_ancestor_of(id, parent_id) \
 			and not document.get_ancestors(id).any(func(a): return ids.has(a.id)))
@@ -1508,7 +1627,7 @@ func flow_index_at(frame: DesignNode, point: Vector2, exclude: Dictionary = {}) 
 ## by where they sit.
 func add_auto_layout() -> void:
 	var nodes := get_selected_nodes().filter(func(n): return not document.is_effectively_locked(n))
-	if nodes.is_empty():
+	if nodes.is_empty() or nodes.any(func(n): return n.is_section()):
 		return
 	var before := capture()
 	var frame: DesignNode
@@ -1842,7 +1961,7 @@ func paste() -> void:
 		return
 	var target := ""
 	var selected := get_selected_nodes()
-	if selected.size() == 1 and selected[0].is_frame() and not selected[0].is_instance() and not document.is_inside_instance(selected[0].id):
+	if selected.size() == 1 and (selected[0].is_frame() or selected[0].is_section()) and not selected[0].is_instance() and not document.is_inside_instance(selected[0].id):
 		target = selected[0].id
 	var ids := {}
 	for item in items:
@@ -1852,16 +1971,18 @@ func paste() -> void:
 	# Copies remember their original container; resolve it per root.
 	var copies := _copy_dicts(items, "", Vector2.ZERO)
 	_keep_cut_component_ids(copies)
-	link_component_copies(copies)
-	document.begin_batch()
 	for i in copies.size():
 		var node: DesignNode = copies[i]
 		var original_parent := str(items[i].get("parent_id", ""))
 		if not ids.has(original_parent):
 			var parent := document.get_node_by_id(original_parent)
-			var usable := parent != null and parent.is_container() and not parent.is_instance() and not document.is_inside_instance(original_parent)
-			node.parent_id = target if target != "" else (original_parent if usable else "")
+			var usable := parent != null and parent.can_hold(node.type) and not parent.is_instance() and not document.is_inside_instance(original_parent)
+			var target_ok := target != "" and document.get_node_by_id(target).can_hold(node.type)
+			node.parent_id = target if target_ok else (original_parent if usable else "")
 			roots.append(node.id)
+	link_component_copies(copies)
+	document.begin_batch()
+	for node in copies:
 		document.add_node(node)
 	document.end_batch()
 	_normalize_order()
@@ -1976,7 +2097,7 @@ func can_create_component() -> bool:
 	if nodes.is_empty():
 		return false
 	for node in nodes:
-		if node.is_component() or document.is_inside_instance(node.id):
+		if node.is_component() or node.is_section() or document.is_inside_instance(node.id):
 			return false
 		if document.get_ancestors(node.id).any(func(a): return a.is_component()):
 			return false
@@ -2065,9 +2186,10 @@ func get_main_component(node: DesignNode) -> DesignNode:
 ## Places a new instance of `component_id` centred on `center`, inside
 ## `parent_id` (a frame, or "" for the page), and selects it. Returns its id.
 func create_instance(component_id: String, center: Vector2, parent_id := "") -> String:
-	var main := document.get_node_anywhere(component_id)
-	if main == null or not main.is_component():
+	var main := document.resolve_component(component_id)
+	if main == null:
 		return ""
+	component_id = main.id
 	if parent_id != "" and (_nests_in_own_component_id(component_id, parent_id) or document.get_node_by_id(parent_id) == null):
 		parent_id = ""
 	var inst := DesignNode.from_dict(main.to_dict())
@@ -2076,6 +2198,9 @@ func create_instance(component_id: String, center: Vector2, parent_id := "") -> 
 	inst.component_id = component_id
 	inst.source_id = ""
 	inst.overrides = []
+	inst.component_props = []
+	inst.prop_refs = {}
+	inst.prop_values = {}
 	inst.rotation = 0.0
 	inst.flip_x = false
 	inst.flip_y = false
@@ -2084,6 +2209,9 @@ func create_instance(component_id: String, center: Vector2, parent_id := "") -> 
 	inst.export_settings = []
 	inst.parent_id = parent_id
 	inst.position = (center - inst.size * 0.5).round()
+	var set_node := document.get_component_set_of(main)
+	if set_node:
+		inst.name = set_node.name
 	var before := capture()
 	document.add_node(inst)
 	document.queue_component_sync(component_id)
@@ -2218,7 +2346,8 @@ func link_component_copies(copies: Array) -> void:
 	for c in copies:
 		var old := str(c.get_meta("copied_from", ""))
 		var original := document.get_node_anywhere(old)
-		if c.is_component() and original != null and original.is_component():
+		if c.is_component() and original != null and original.is_component() and not _goes_into_set(c, by_new):
+			c.component_props = []
 			c.component_role = DesignNode.ROLE_INSTANCE
 			c.component_id = old
 			c.source_id = ""
@@ -2247,6 +2376,15 @@ func link_component_copies(copies: Array) -> void:
 			c.source_id = ""
 			if not c.is_instance():
 				c.overrides = []
+
+
+## True when copy `c` lands in a component set (copied along with it, or
+## pasted or duplicated into one), so it stays a main component: a variant.
+func _goes_into_set(c: DesignNode, by_new: Dictionary) -> bool:
+	var parent: DesignNode = by_new.get(c.parent_id)
+	if parent == null:
+		parent = document.get_node_by_id(c.parent_id)
+	return parent != null and parent.is_component_set()
 
 
 ## Pasting a main component whose original is gone (cut and paste) keeps its
@@ -2283,3 +2421,590 @@ func _keep_cut_component_ids(copies: Array) -> void:
 	for c in copies:
 		if rename.has(c.id):
 			c.id = rename[c.id]
+
+
+# --- Variants and component properties ---------------------------------------
+
+## Space between a component set's edge and its variants, and between the
+## variants that Add variant places.
+const SET_PADDING := 20.0
+
+
+## True when the selection can be combined into a component set: main
+## components that are not variants already.
+func can_combine_as_variants() -> bool:
+	var nodes := get_selected_nodes()
+	if nodes.is_empty():
+		return false
+	for n in nodes:
+		if not n.is_component() or document.get_component_set_of(n) != null or document.is_inside_instance(n.id):
+			return false
+	return true
+
+
+## Combines the selected main components into a component set. Their names
+## become variant property values, and their component properties move to
+## the set.
+func combine_as_variants() -> void:
+	if not can_combine_as_variants():
+		return
+	var before := capture()
+	var id := _make_component_set(get_selected_nodes())
+	commit_structure("Combine as variants", before)
+	set_selection([id])
+
+
+## Live: wraps main components `comps` in a new component set. Returns its id.
+func _make_component_set(comps: Array) -> String:
+	var names := _variant_names(comps)
+	var set_node := DesignNode.create(DesignNode.TYPE_FRAME)
+	set_node.component_role = DesignNode.ROLE_COMPONENT_SET
+	set_node.fill = Color(1, 1, 1, 0)
+	set_node.clip_content = false
+	set_node.corner_radius = 5.0
+	set_node.name = names["set"]
+	var bounds := Rect2()
+	for i in comps.size():
+		bounds = comps[i].get_bounds() if i == 0 else bounds.merge(comps[i].get_bounds())
+	bounds = bounds.grow(SET_PADDING)
+	set_node.position = bounds.position
+	set_node.size = bounds.size
+	var props := []
+	var seen := {}
+	for c in comps:
+		for d in c.component_props:
+			if not seen.has(d["id"]):
+				seen[d["id"]] = true
+				props.append(d.duplicate())
+	set_node.component_props = props
+	_wrap_nodes(set_node, comps)
+	for i in comps.size():
+		document.set_node_props(comps[i].id, {"name": names["variants"][i], "component_props": []})
+	return set_node.id
+
+
+## The set name and variant names for combining `comps`. Names that already
+## list property values are kept. "Button/Primary/Large" style names become a
+## set "Button" with one property per remaining part; any other names become
+## the values of "Property 1".
+static func _variant_names(comps: Array) -> Dictionary:
+	var names: Array = comps.map(func(c): return c.name)
+	if names.all(func(n): return n.contains("=")):
+		return {"set": "Component set", "variants": names}
+	var parts: Array = names.map(func(n): return Array(n.split("/")).map(func(x): return x.strip_edges()))
+	var count: int = parts[0].size()
+	if comps.size() > 1 and count >= 2 and parts.all(func(p): return p.size() == count and p[0] == parts[0][0]):
+		var out := []
+		for p in parts:
+			var values := {}
+			for i in range(1, count):
+				values["Property %d" % i] = p[i]
+			out.append(DesignNode.format_variant_name(values))
+		return {"set": parts[0][0], "variants": out}
+	if comps.size() == 1:
+		return {"set": names[0], "variants": ["Property 1=Default"]}
+	var used := {}
+	var out := []
+	for n in names:
+		var v: String = n.replace("=", "-").replace(",", " ")
+		var unique := v
+		var k := 2
+		while used.has(unique):
+			unique = "%s %d" % [v, k]
+			k += 1
+		used[unique] = true
+		out.append("Property 1=" + unique)
+	return {"set": names[0], "variants": out}
+
+
+## True when Add variant applies: one component set, variant or standalone
+## main component selected.
+func can_add_variant() -> bool:
+	var nodes := get_selected_nodes()
+	return nodes.size() == 1 and (nodes[0].is_component_set() or nodes[0].is_component()) and not document.is_inside_instance(nodes[0].id)
+
+
+## Adds a variant: a copy of the selected variant (or of the set's last
+## variant) placed below the others, with a new value for the first
+## property. A standalone component becomes a set first. Selects the new
+## variant.
+func add_variant() -> void:
+	if not can_add_variant():
+		return
+	var node: DesignNode = get_selected_nodes()[0]
+	var before := capture()
+	var set_node: DesignNode
+	var source: DesignNode
+	if node.is_component_set():
+		set_node = node
+		var variants := document.get_variants(set_node)
+		source = variants[variants.size() - 1] if not variants.is_empty() else null
+	else:
+		set_node = document.get_component_set_of(node)
+		if set_node == null:
+			set_node = document.get_node_by_id(_make_component_set([node]))
+		source = node
+	if source == null:
+		return
+	var id := _add_variant_live(set_node, source)
+	commit_structure("Add variant", before)
+	set_selection([id])
+
+
+func _add_variant_live(set_node: DesignNode, source: DesignNode) -> String:
+	var bottom := source.get_bounds().end.y
+	for v in document.get_variants(set_node):
+		if absf(v.position.x - source.position.x) < source.size.x:
+			bottom = maxf(bottom, v.get_bounds().end.y)
+	var ids := insert_copies([source.id], Vector2(0, bottom + SET_PADDING - source.position.y))
+	if ids.is_empty():
+		return ""
+	var values := document.get_variant_values(set_node, source)
+	if values.is_empty():
+		values = {"Property 1": "Default"}
+	var first: String = values.keys()[0]
+	var taken := []
+	for prop in document.get_variant_props(set_node):
+		if prop["name"] == first:
+			taken = prop["values"]
+	var n := 2
+	while taken.has("Variant%d" % n):
+		n += 1
+	values[first] = "Variant%d" % n
+	document.set_node_props(ids[0], {"name": DesignNode.format_variant_name(values)})
+	_fit_component_set(set_node)
+	return ids[0]
+
+
+## Grows a component set so its variants sit at least SET_PADDING inside it.
+func _fit_component_set(set_node: DesignNode) -> void:
+	var variants := document.get_variants(set_node)
+	if variants.is_empty():
+		return
+	var b: Rect2 = variants[0].get_bounds()
+	for v in variants:
+		b = b.merge(v.get_bounds())
+	b = b.grow(SET_PADDING).merge(set_node.get_bounds())
+	if b != set_node.get_bounds():
+		document.set_node_props(set_node.id, {"x": b.position.x, "y": b.position.y, "width": b.size.x, "height": b.size.y})
+
+
+## Renames every variant of `set_id` through fn(values) -> new values, as
+## one undo step.
+func _rewrite_variants(set_id: String, fn: Callable, action: String, only := "") -> void:
+	var set_node := document.get_node_by_id(set_id)
+	if set_node == null or not set_node.is_component_set():
+		return
+	var before := capture()
+	for v in document.get_variants(set_node):
+		if only != "" and v.id != only:
+			continue
+		var values: Dictionary = fn.call(document.get_variant_values(set_node, v))
+		var new_name := DesignNode.format_variant_name(values)
+		if new_name != v.name:
+			document.set_node_props(v.id, {"name": new_name})
+	commit_structure(action, before)
+
+
+## Adds a variant property to every variant of a set, with value "Default".
+func add_variant_property(set_id: String, prop_name := "") -> String:
+	var set_node := document.get_node_by_id(set_id)
+	if set_node == null or not set_node.is_component_set():
+		return ""
+	if prop_name == "":
+		prop_name = _unique_prop_name(set_node, "Property")
+	_rewrite_variants(set_id, func(values):
+		values[prop_name] = "Default"
+		return values, "Add variant property")
+	return prop_name
+
+
+func rename_variant_property(set_id: String, old_name: String, new_name: String) -> void:
+	new_name = new_name.strip_edges().replace("=", "").replace(",", "")
+	if new_name == "" or new_name == old_name:
+		return
+	_rewrite_variants(set_id, func(values):
+		var out := {}
+		for k in values:
+			out[new_name if k == old_name else k] = values[k]
+		return out, "Rename property")
+
+
+func remove_variant_property(set_id: String, prop_name: String) -> void:
+	_rewrite_variants(set_id, func(values):
+		values.erase(prop_name)
+		return values, "Remove property")
+
+
+## Renames value `old_value` of a variant property in every variant.
+func rename_variant_value(set_id: String, prop_name: String, old_value: String, new_value: String) -> void:
+	new_value = new_value.strip_edges().replace(",", "")
+	if new_value == "" or new_value == old_value:
+		return
+	_rewrite_variants(set_id, func(values):
+		if values.get(prop_name) == old_value:
+			values[prop_name] = new_value
+		return values, "Rename value")
+
+
+## Sets one variant's value of a variant property.
+func set_variant_value(variant_id: String, prop_name: String, value: String) -> void:
+	var variant := document.get_node_by_id(variant_id)
+	var set_node := document.get_component_set_of(variant)
+	value = value.strip_edges().replace(",", "")
+	if set_node == null or value == "":
+		return
+	_rewrite_variants(set_node.id, func(values):
+		values[prop_name] = value
+		return values, "Change variant", variant_id)
+
+
+func _unique_prop_name(holder: DesignNode, base: String) -> String:
+	var used := {}
+	for d in holder.component_props:
+		used[d["name"]] = true
+	if holder.is_component_set():
+		for prop in document.get_variant_props(holder):
+			used[prop["name"]] = true
+	var n := 1
+	while used.has("%s %d" % [base, n]):
+		n += 1
+	return "%s %d" % [base, n]
+
+
+## The layer holding the component properties for a selected main component,
+## variant or component set, or null.
+func get_props_holder_of(node: DesignNode) -> DesignNode:
+	if node == null or document.is_inside_instance(node.id):
+		return null
+	if node.is_component_set():
+		return node
+	if node.is_component():
+		return document.get_props_holder(node)
+	return null
+
+
+## Main components a property holder covers: the set's variants, or itself.
+func _holder_components(holder: DesignNode) -> Array:
+	return document.get_variants(holder) if holder.is_component_set() else [holder]
+
+
+## Adds a boolean, text or instance swap property to a main component (or a
+## variant's set). Returns its id.
+func add_component_property(holder_id: String, type: String, prop_name := "", default: Variant = null) -> String:
+	var holder := get_props_holder_of(document.get_node_by_id(holder_id))
+	if holder == null or not DesignNode.PROP_TYPES.has(type):
+		return ""
+	if prop_name == "":
+		prop_name = _unique_prop_name(holder, "Property")
+	if default == null:
+		match type:
+			DesignNode.PROP_BOOLEAN:
+				default = true
+			DesignNode.PROP_TEXT:
+				default = "Text"
+			_:
+				var first: Array = document.get_components()
+				default = first[0]["node"].id if not first.is_empty() else ""
+	var pid := DesignNode.generate_id()
+	var props: Array = holder.component_props.duplicate(true)
+	props.append({"id": pid, "name": prop_name, "type": type, "default": default})
+	var before := capture()
+	document.set_node_props(holder.id, {"component_props": props})
+	commit_structure("Add property", before)
+	return pid
+
+
+## Changes a component property's name or default value ({"name": ...,
+## "default": ...}). A new default is given to the layers bound to it.
+func edit_component_property(holder_id: String, pid: String, changes: Dictionary) -> void:
+	var holder := get_props_holder_of(document.get_node_by_id(holder_id))
+	if holder == null:
+		return
+	var props: Array = holder.component_props.duplicate(true)
+	var index := -1
+	for i in props.size():
+		if props[i]["id"] == pid:
+			index = i
+	if index < 0:
+		return
+	if changes.has("name"):
+		var n := str(changes["name"]).strip_edges()
+		if n != "":
+			props[index]["name"] = n
+	if changes.has("default"):
+		props[index]["default"] = changes["default"]
+	var before := capture()
+	document.begin_batch()
+	document.set_node_props(holder.id, {"component_props": props})
+	if changes.has("default"):
+		_apply_default(holder, props[index])
+	document.end_batch()
+	commit_structure("Change property", before)
+
+
+## Gives the layers bound to property `def` (in `holder`'s components) its
+## default value.
+func _apply_default(holder: DesignNode, def: Dictionary) -> void:
+	for comp in _holder_components(holder):
+		for each in document.get_descendant_ids(comp.id):
+			var n := document.get_node_by_id(each)
+			if n == null or document.is_inside_instance(each):
+				continue
+			for key in n.prop_refs:
+				if n.prop_refs[key] == def["id"]:
+					document.set_node_props(each, {key: def["default"]})
+
+
+## Removes a component property and unbinds the layers that used it.
+func remove_component_property(holder_id: String, pid: String) -> void:
+	var holder := get_props_holder_of(document.get_node_by_id(holder_id))
+	if holder == null:
+		return
+	var before := capture()
+	document.begin_batch()
+	document.set_node_props(holder.id, {"component_props": holder.component_props.filter(func(d): return d["id"] != pid)})
+	for comp in _holder_components(holder):
+		for each in document.get_descendant_ids(comp.id):
+			var n := document.get_node_by_id(each)
+			if n == null or document.is_inside_instance(each):
+				continue
+			var refs := n.prop_refs.duplicate()
+			for key in n.prop_refs:
+				if n.prop_refs[key] == pid:
+					refs.erase(key)
+			if refs.size() != n.prop_refs.size():
+				document.set_node_props(each, {"prop_refs": refs})
+	document.end_batch()
+	commit_structure("Remove property", before)
+
+
+## The property holder for a layer inside a main component (where its
+## bindings point), or null when the layer is not inside one.
+func get_binding_holder(layer: DesignNode) -> DesignNode:
+	if layer == null or layer.is_component() or layer.is_component_set() or document.is_inside_instance(layer.id):
+		return null
+	var comp := document.get_component_ancestor(layer.id)
+	return document.get_props_holder(comp) if comp else null
+
+
+## Layer keys a layer inside a main component can bind to a property:
+## visibility always, text for text layers, the main component for nested
+## instances.
+static func bindable_keys(layer: DesignNode) -> Array:
+	var out := ["visible"]
+	if layer.type == DesignNode.TYPE_TEXT:
+		out.append("text")
+	if layer.is_instance():
+		out.append("component_id")
+	return out
+
+
+## Binds `key` ("visible", "text" or "component_id") of a layer inside a
+## main component to property `pid` ("" unbinds). The layer takes the
+## property's default value.
+func bind_component_property(layer_id: String, key: String, pid: String) -> void:
+	var layer := document.get_node_by_id(layer_id)
+	var holder := get_binding_holder(layer)
+	if holder == null or not bindable_keys(layer).has(key):
+		return
+	var refs := layer.prop_refs.duplicate()
+	var props := {}
+	if pid == "":
+		refs.erase(key)
+	else:
+		var def := DesignDocument.find_prop_def(holder.component_props, pid)
+		if def.is_empty() or DesignNode.PROP_TARGET_KEYS[def["type"]] != key:
+			return
+		refs[key] = pid
+		props[key] = def["default"]
+	props["prop_refs"] = refs
+	var before := capture()
+	document.set_node_props(layer_id, props)
+	commit_structure("Apply property" if pid != "" else "Detach property", before)
+
+
+## Creates a property from a layer inside a main component (its name and
+## current value) and binds the layer's `key` to it, as one undo step.
+## Returns the property id.
+func create_bound_property(layer_id: String, key: String) -> String:
+	var layer := document.get_node_by_id(layer_id)
+	var holder := get_binding_holder(layer)
+	if holder == null or not bindable_keys(layer).has(key):
+		return ""
+	var type := ""
+	for t in DesignNode.PROP_TARGET_KEYS:
+		if DesignNode.PROP_TARGET_KEYS[t] == key:
+			type = t
+	var value: Variant = layer.visible if key == "visible" else (layer.text if key == "text" else layer.component_id)
+	var base := layer.name if layer.name != "" else "Property"
+	var prop_name := base
+	var n := 2
+	while holder.component_props.any(func(d): return d["name"] == prop_name):
+		prop_name = "%s %d" % [base, n]
+		n += 1
+	var pid := DesignNode.generate_id()
+	var props: Array = holder.component_props.duplicate(true)
+	props.append({"id": pid, "name": prop_name, "type": type, "default": value})
+	var refs := layer.prop_refs.duplicate()
+	refs[key] = pid
+	var before := capture()
+	document.begin_batch()
+	document.set_node_props(holder.id, {"component_props": props})
+	document.set_node_props(layer_id, {"prop_refs": refs})
+	document.end_batch()
+	commit_structure("Create property", before)
+	return pid
+
+
+## The value instance `inst` uses for property `def`: the value it picked,
+## else the default. For a text or boolean property, a bound layer changed
+## directly inside the instance shows its own value.
+func get_instance_prop_value(inst: DesignNode, def: Dictionary) -> Variant:
+	var value: Variant = inst.prop_values.get(def["id"], def["default"])
+	var key: String = DesignNode.PROP_TARGET_KEYS[def["type"]]
+	if key == "component_id":
+		for each in document.get_descendant_ids(inst.id):
+			var n := document.get_node_by_id(each)
+			if n.prop_refs.get(key) == def["id"] and n.is_instance():
+				return n.component_id
+		return value
+	for each in document.get_descendant_ids(inst.id):
+		var n := document.get_node_by_id(each)
+		if n.prop_refs.get(key) == def["id"]:
+			return n.visible if key == "visible" else n.text
+	return value
+
+
+## Sets the value instance `inst_id` uses for component property `pid`, as
+## one undo step. Bound layers inside it drop their own changes to the bound
+## key so the value shows.
+func set_instance_property(inst_id: String, pid: String, value: Variant) -> void:
+	var inst := document.get_node_by_id(inst_id)
+	if inst == null or not inst.is_instance():
+		return
+	var before := capture()
+	document.begin_batch()
+	for each in document.get_descendant_ids(inst_id):
+		var n := document.get_node_by_id(each)
+		var ov := n.overrides.duplicate()
+		for key in n.prop_refs:
+			if n.prop_refs[key] == pid:
+				ov.erase(key)
+		if ov.size() != n.overrides.size():
+			document.set_node_props(each, {"overrides": ov})
+	var values := inst.prop_values.duplicate()
+	values[pid] = value
+	document.set_node_props(inst_id, {"prop_values": values})
+	document.end_batch()
+	commit_structure("Change property", before)
+
+
+## The component set the main component of instance `inst` belongs to, or null.
+func get_instance_set(inst: DesignNode) -> DesignNode:
+	if inst == null or not inst.is_instance():
+		return null
+	return document.get_component_set_of(document.get_node_anywhere(inst.component_id))
+
+
+## Switches instance `inst_id` to the variant of its set that has `value`
+## for variant property `prop_name` (and otherwise its current values, as
+## far as a variant has them).
+func set_instance_variant(inst_id: String, prop_name: String, value: String) -> void:
+	var inst := document.get_node_by_id(inst_id)
+	var set_node := get_instance_set(inst)
+	if set_node == null:
+		return
+	var values := document.get_variant_values(set_node, document.get_node_anywhere(inst.component_id))
+	values[prop_name] = value
+	var variant := document.find_variant(set_node, values, prop_name)
+	if variant:
+		swap_instance(inst_id, variant.id, "Change variant")
+
+
+## True when instance `inst` may be swapped for component `comp_id`.
+func can_swap_instance(inst: DesignNode, comp_id: String) -> bool:
+	var comp := document.resolve_component(comp_id)
+	if inst == null or not inst.is_instance() or comp == null:
+		return false
+	if document.find_page_of(comp.id) == document.current_page and (comp.id == inst.id or document.is_ancestor_of(comp.id, inst.id)):
+		return false
+	return true
+
+
+## Swaps instance `inst_id` for an instance of another main component (a
+## component set means its default variant). Layers with the same name and
+## place keep their changes, as do the instance's own.
+func swap_instance(inst_id: String, comp_id: String, action := "Swap instance") -> void:
+	var inst := document.get_node_by_id(inst_id)
+	if not can_swap_instance(inst, comp_id):
+		return
+	var comp := document.resolve_component(comp_id)
+	if comp.id == inst.component_id:
+		return
+	var before := capture()
+	document.begin_batch()
+	_remap_sources(inst, comp)
+	document.set_node_props(inst_id, {"component_id": comp.id})
+	document.end_batch()
+	commit_structure(action, before)
+
+
+## Points the layers inside `inst` at the layers they will copy once it is
+## an instance of `comp`, matched by name and place, so their changes carry
+## over. Unmatched layers are left to be replaced.
+func _remap_sources(inst: DesignNode, comp: DesignNode) -> void:
+	var src_root := comp
+	if inst.source_id != "":
+		# A nested instance going back to the component its main-component
+		# layer uses copies that layer's layers.
+		var orig := document.get_node_anywhere(inst.source_id)
+		if orig and orig.is_instance() and orig.component_id == comp.id:
+			src_root = orig
+	var page := document.find_page_of(src_root.id)
+	var targets: Dictionary = document.with_page(page, func(): return _name_paths(src_root.id))
+	var mine := _name_paths(inst.id)
+	for path in mine:
+		var node := document.get_node_by_id(mine[path])
+		var target: DesignNode = document.get_node_anywhere(targets.get(path, ""))
+		var new_source := target.id if target and target.type == node.type else ""
+		if node.source_id != new_source:
+			document.set_node_props(node.id, {"source_id": new_source})
+
+
+## Every layer below `root_id` on the active page by its path of names from
+## there ("Card/Title#2" for the second layer named Title).
+func _name_paths(root_id: String) -> Dictionary:
+	var out := {}
+	var walk := func(parent_id: String, prefix: String, self_ref: Callable) -> void:
+		var seen := {}
+		for child in document.get_children(parent_id):
+			var k: int = seen.get(child.name, 0) + 1
+			seen[child.name] = k
+			var path: String = prefix + child.name + ("#%d" % k if k > 1 else "")
+			out[path] = child.id
+			self_ref.call(child.id, path + "/", self_ref)
+	walk.call(root_id, "", walk)
+	return out
+
+
+## What an instance can be swapped for (and the choices of an instance swap
+## property): every standalone main component and every component set, as
+## one entry each, {"id", "name"}, sorted by name.
+func get_swap_choices() -> Array:
+	var out := []
+	for page in document.pages:
+		for node in page.nodes:
+			if node.is_component_set() or (node.is_component() and not (page.by_id.has(node.parent_id) and page.by_id[node.parent_id].is_component_set())):
+				out.append({"id": node.id, "name": node.name})
+	out.sort_custom(func(a, b): return a["name"].naturalnocasecmp_to(b["name"]) < 0)
+	return out
+
+
+## The name a main component goes by in menus: its set's name for a variant.
+func component_display_name(id: String) -> String:
+	var node := document.get_node_anywhere(id)
+	if node == null:
+		return ""
+	var set_node := document.get_component_set_of(node)
+	return set_node.name if set_node else node.name
