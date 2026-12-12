@@ -8,6 +8,14 @@ extends RefCounted
 ## everything drawn so far, which the shader blends against. The surfaces are
 ## children of the canvas drawn behind it, so selection outlines, handles and
 ## rulers, which the canvas draws itself, stay on top.
+##
+## Text painted with its fill stack (gradients, images or several fills; see
+## DesignNode.uses_text_paints()) also gets a surface of its own: the surface
+## draws the characters as a white mask and clips a child control, which
+## draws the paints, to it (CanvasItem.clip_children), so the paints show
+## exactly through the glyphs. Characters with their own colour follow as a
+## normal text operation. Where such text is drawn some other way (inside a
+## layer blur, or by an effects proxy) it falls back to one colour.
 
 const BLEND_SHADER := """
 shader_type canvas_item;
@@ -225,6 +233,17 @@ static func collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, 
 		return
 	var blend := node.blend_mode if Paint.needs_blending(node.blend_mode) else inherited
 	if own_effects and effects and effects.handles(node):
+		if EffectsRenderer.needs_split(node, child_map):
+			# Shadows under, the layer itself (so painted text gets its own
+			# surface), then inner shadows over it.
+			var under := _op(node, "effects_under", -1, alpha, clip, blend)
+			under["child_map"] = child_map
+			ops.append(under)
+			collect_tree(node, child_map, alpha, clip, inherited, ops, effects, false)
+			var over := _op(node, "effects_over", -1, alpha, clip, blend)
+			over["child_map"] = child_map
+			ops.append(over)
+			return
 		var op := _op(node, "effects", -1, alpha, clip, blend)
 		op["child_map"] = child_map
 		ops.append(op)
@@ -236,7 +255,20 @@ static func collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, 
 		collect_children(child_map.get(node.id, []), child_map, a, clip, blend, ops, effects)
 		return
 	if node.type == DesignNode.TYPE_TEXT:
-		ops.append(_op(node, "text", -1, a, clip, blend))
+		if not node.uses_text_paints():
+			ops.append(_op(node, "text", -1, a, clip, blend))
+			return
+		# "pair" is shared: plan() marks it once the mask has a surface.
+		var pair := {"surface": false}
+		var mask := _op(node, "text", -1, a, clip, blend)
+		mask["paint"] = true
+		mask["pair"] = pair
+		ops.append(mask)
+		if node.style_runs.any(func(r): return r.has("fill")):
+			var own := _op(node, "text", -1, a, clip, blend)
+			own["mode"] = CanvasView.TEXT_OWN
+			own["pair"] = pair
+			ops.append(own)
 		return
 	_collect_fills(node, a, clip, blend, ops)
 	if node.is_section():
@@ -283,9 +315,15 @@ static func _collect_fills(node: DesignNode, alpha: float, clip: PackedVector2Ar
 static func plan(ops: Array) -> Array:
 	var out := [{"blend": Paint.BLEND_NORMAL, "items": []}]
 	for op in ops:
+		if op.get("paint", false):
+			# Painted text: a mask surface of its own (blend modes are not
+			# applied to it).
+			op["pair"]["surface"] = true
+			out.append({"blend": Paint.BLEND_NORMAL, "paint": true, "items": [op]})
+			continue
 		var blend: String = op["blend"] if Paint.needs_blending(op["blend"]) else Paint.BLEND_NORMAL
 		var last: Dictionary = out[out.size() - 1]
-		if last["blend"] != blend or Paint.needs_blending(blend):
+		if last["blend"] != blend or Paint.needs_blending(blend) or last.get("paint", false):
 			out.append({"blend": blend, "items": [op]})
 		else:
 			last["items"].append(op)
@@ -299,13 +337,17 @@ func update() -> void:
 	canvas.effects.begin_frame()
 	var signature := ""
 	for seg in _plan:
-		signature += seg["blend"] + ","
+		signature += seg["blend"] + ("+paint" if seg.get("paint", false) else "") + ","
 	if signature != _signature:
 		_rebuild()
 		_signature = signature
 	for s in _surfaces:
 		s.size = canvas.size
 		s.queue_redraw()
+		for c in s.get_children(true):
+			if c is Control:
+				c.size = canvas.size
+				c.queue_redraw()
 
 
 func get_surface_count() -> int:
@@ -334,9 +376,23 @@ func _rebuild() -> void:
 		surface.show_behind_parent = true
 		surface.material = blend_material(blend)
 		surface.draw.connect(_draw_surface.bind(surface, i))
+		if _plan[i].get("paint", false):
+			surface.clip_children = CanvasItem.CLIP_CHILDREN_ONLY
+			var paints := Control.new()
+			paints.name = "TextPaints"
+			paints.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			paints.size = canvas.size
+			paints.draw.connect(_draw_text_paints.bind(paints, i))
+			surface.add_child(paints, false, Node.INTERNAL_MODE_FRONT)
 		canvas.add_child(surface, false, Node.INTERNAL_MODE_FRONT)
 		canvas.move_child(surface, -1)
 		_surfaces.append(surface)
+
+
+func _draw_text_paints(paints: Control, index: int) -> void:
+	if index >= _plan.size() or not _plan[index].get("paint", false) or _plan[index]["items"].is_empty():
+		return
+	canvas.draw_text_paints(paints, _plan[index]["items"][0]["node"])
 
 
 func _draw_surface(surface: Control, index: int) -> void:

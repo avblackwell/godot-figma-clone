@@ -209,6 +209,23 @@ static func typography(doc: DesignDocument, node: DesignNode) -> Array:
 		rows.append(["Decoration", node.text_decoration.capitalize()])
 	if node.text_case != TextStyles.CASE_ORIGINAL:
 		rows.append(["Case", node.text_case.capitalize()])
+	var lists := node.text_style_values("list_type").filter(func(v): return v != TextStyles.LIST_NONE)
+	if not lists.is_empty():
+		var kinds := PackedStringArray()
+		for v in lists:
+			kinds.append("Numbered" if v == TextStyles.LIST_NUMBER else "Bulleted")
+		var levels := node.text_style_values("list_level")
+		var deepest := 0
+		for v in levels:
+			deepest = maxi(deepest, int(v))
+		rows.append(["List", ", ".join(kinds) + (" (%d levels)" % (deepest + 1) if deepest > 0 else "")])
+	var range_styles := PackedStringArray()
+	for v in node.text_style_values("text_style_id"):
+		var sid := str(v)
+		if sid != "" and sid != node.text_style_id and doc.library.has_style(sid):
+			range_styles.append(str(doc.library.get_style(sid)["name"]))
+	if not range_styles.is_empty():
+		rows.append(["Range styles", ", ".join(range_styles)])
 	if node.has_mixed_styles():
 		rows.append(["Mixed", "%d styled ranges" % node.style_runs.size()])
 	return rows
@@ -226,6 +243,14 @@ static func used_styles(doc: DesignDocument, node: DesignNode) -> Array:
 			continue
 		var style := doc.library.get_style(id)
 		out.append({"kind": str(style["kind"]), "name": str(style["name"]), "role": roles[key], "id": id})
+	if node.type == DesignNode.TYPE_TEXT:
+		# Text styles used by ranges of the text.
+		for v in node.text_style_values("text_style_id"):
+			var sid := str(v)
+			if sid == "" or not doc.library.has_style(sid) or out.any(func(e): return e["id"] == sid):
+				continue
+			var style := doc.library.get_style(sid)
+			out.append({"kind": str(style["kind"]), "name": str(style["name"]), "role": "Text", "id": sid})
 	return out
 
 
@@ -390,7 +415,17 @@ static func css(doc: DesignDocument, node: DesignNode, opts := {}) -> String:
 	# Paint.
 	var visual := PackedStringArray()
 	var fills := _visible(node.fills)
-	if is_text:
+	if is_text and node.uses_text_paints():
+		# Gradient, image or stacked fills: painted as a background clipped
+		# to the glyphs.
+		var layers := PackedStringArray()
+		for i in range(fills.size() - 1, -1, -1):
+			layers.append(_paint_css(doc, node, fills[i], i > 0))
+		visual.append("background: %s;" % ", ".join(layers))
+		visual.append("background-clip: text;")
+		visual.append("-webkit-background-clip: text;")
+		visual.append("color: transparent;")
+	elif is_text:
 		var top: Variant = null
 		for i in range(fills.size() - 1, -1, -1):
 			if fills[i].get("type", Paint.SOLID) == Paint.SOLID:

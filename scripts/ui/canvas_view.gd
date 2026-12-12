@@ -46,6 +46,11 @@ const CARET_BLINK := 0.53
 const TEXT_SELECTION := Color(0.17, 0.55, 0.95, 0.28)
 const PLACE_PREVIEW_SIZE := 56.0
 const CROP_GHOST_ALPHA := 0.35
+## What _draw_text() draws: every character, only those painted with the
+## layer's fills (as a white mask), or only those with their own colour.
+const TEXT_ALL := 0
+const TEXT_MASK := 1
+const TEXT_OWN := 2
 
 var state: AppState
 var zoom := 1.0
@@ -1789,7 +1794,18 @@ func _draw_op(op: Dictionary) -> void:
 		"strokes":
 			_draw_stroke(op["node"], op["alpha"], op["clip"])
 		"text":
-			_draw_text(op["node"], op["alpha"], Color(0, 0, 0, 0), op["clip"])
+			var mode := int(op.get("mode", TEXT_ALL))
+			if op.has("pair"):
+				# Painted text: the mask when it has a surface of its own,
+				# otherwise every character in one colour.
+				var own_surface: bool = op["pair"]["surface"] and not outline_mode
+				if op.get("paint", false):
+					mode = TEXT_MASK if own_surface else TEXT_ALL
+				elif not own_surface:
+					return
+			_draw_text(op["node"], op["alpha"], Color(0, 0, 0, 0), op["clip"], mode)
+		"effects_under", "effects_over":
+			effects.draw_layer(op["node"], op["child_map"], op["alpha"], op["clip"], "under" if op["part"] == "effects_under" else "over")
 		"effects":
 			effects.draw_layer(op["node"], op["child_map"], op["alpha"], op["clip"])
 		"masked":
@@ -2048,41 +2064,48 @@ func _draw_slices() -> void:
 ## (FontLibrary.render_size), with a small scale making up the rest, so it is
 ## sharp at any zoom while glyphs land exactly where the layout puts them.
 ## Each run of one style is drawn with its own font, size and colour, then
-## underlines, strike lines and list markers. Inside a clipping frame, lines
-## entirely outside the visible area are skipped and lines that cross its
-## edge are cut glyph by glyph (for unrotated text in an unrotated frame;
-## otherwise they are drawn whole).
-func _draw_text(node: DesignNode, alpha: float, override := Color(0, 0, 0, 0), clip := PackedVector2Array()) -> void:
+## underlines, strike lines and list markers.
+##
+## Inside a clipping frame (or mask), lines entirely outside the clip are
+## skipped and lines that cross its edge are cut glyph by glyph against the
+## clip polygon, whatever the text's and the frame's rotation.
+##
+## `mode` picks which characters are drawn: TEXT_ALL, TEXT_MASK (only the
+## characters painted with the layer's fill stack, in white, as the mask a
+## CanvasContent paint surface fills) or TEXT_OWN (only characters with a
+## colour of their own).
+func _draw_text(node: DesignNode, alpha: float, override := Color(0, 0, 0, 0), clip := PackedVector2Array(), mode := TEXT_ALL) -> void:
 	if node.text == "":
 		return
 	var layout := node.get_text_layout()
 	var view := Transform2D(0.0, Vector2(zoom, zoom), 0.0, pan)
-	var to_doc := view * node.get_transform()
-	var clip_rect := Rect2()
-	var clip_known := false
-	if not clip.is_empty() and not node.is_transformed():
-		clip_rect = Rect2(clip[0], Vector2.ZERO)
-		for pt in clip:
-			clip_rect = clip_rect.expand(pt)
-		# Only an axis-aligned frame is cut exactly; a turned one is
-		# approximated by skipping lines outside its bounds.
-		clip_known = absf(_polygon_area(clip)) >= clip_rect.get_area() * 0.85
+	var xf := node.get_transform()
+	var to_doc := view * xf
+	# The clip in the text's own (unrotated) coordinates.
+	var cut := PackedVector2Array()
+	var cut_box := Rect2()
+	var cut_convex := true
+	if not clip.is_empty():
+		cut = xf.affine_inverse() * clip
+		cut_box = _points_box(cut)
+		cut_convex = _is_convex(cut)
 	var raster_cache := {}
+	var cut_cache := {}
 	for line in layout.lines:
 		var line_rect := Rect2(node.position + Vector2(float(line["x"]) - float(line["indent"]), float(line["top"])),
 			Vector2(float(line["width"]) + float(line["indent"]), float(line["height"])))
-		var cut := Rect2()
-		if not clip.is_empty() and not node.is_transformed():
-			if not clip_rect.intersects(line_rect):
+		var line_cut := PackedVector2Array()
+		if not cut.is_empty():
+			if not cut_box.intersects(line_rect.grow(float(line["height"]) * 0.5)):
 				continue
-			if clip_known and not clip_rect.encloses(line_rect):
-				cut = clip_rect
+			if not (cut_convex and _rect_inside(line_rect.grow(float(line["height"]) * 0.5), cut)):
+				line_cut = cut
 		var origin_y := float(line["baseline"])
 		var carets: PackedFloat32Array = line["carets"]
 		var t: String = line["text"]
 		for span in layout.draw_spans(line):
 			var st: Dictionary = layout.styles[span[2]]
-			var color := override if override.a > 0.0 else _fade(st["color"], alpha)
+			var color := _text_color(st, alpha, override, mode)
 			if color.a <= 0.0:
 				continue
 			var r := _text_raster(st, raster_cache)
@@ -2090,7 +2113,7 @@ func _draw_text(node: DesignNode, alpha: float, override := Color(0, 0, 0, 0), c
 				continue
 			var k: float = r["k"]
 			_ci.draw_set_transform_matrix(to_doc * Transform2D(0.0, Vector2.ONE / k, 0.0, node.position))
-			var dcut := Rect2((cut.position - node.position) * k, cut.size * k) if cut.has_area() else Rect2()
+			var dcut := _drawing_cut(line_cut, node.position, k, cut_cache)
 			var f: Font = st["font"]
 			var a: int = span[0]
 			var b: int = span[1]
@@ -2110,26 +2133,79 @@ func _draw_text(node: DesignNode, alpha: float, override := Color(0, 0, 0, 0), c
 		_ci.draw_set_transform_matrix(to_doc)
 		for deco in decorations:
 			var st: Dictionary = layout.styles[deco[1]]
-			var color := override if override.a > 0.0 else _fade(st["color"], alpha)
+			var color := _text_color(st, alpha, override, mode)
 			var rect: Rect2 = deco[0]
 			rect.position += node.position
-			if cut.has_area():
-				rect = rect.intersection(cut)
-			if color.a > 0.0 and rect.has_area():
+			if color.a <= 0.0 or not rect.has_area():
+				continue
+			if line_cut.is_empty():
 				_ci.draw_rect(rect, color)
+				continue
+			for part in Geometry2D.intersect_polygons(_rect_points(rect), line_cut):
+				if part.size() >= 3:
+					_ci.draw_colored_polygon(part, color)
 		if not marker.is_empty():
 			var st: Dictionary = layout.styles[marker["style"]]
-			var color := override if override.a > 0.0 else _fade(st["color"], alpha)
+			var color := _text_color(st, alpha, override, mode)
 			var r := _text_raster(st, raster_cache)
 			if color.a > 0.0 and not r.is_empty():
 				var k: float = r["k"]
 				_ci.draw_set_transform_matrix(to_doc * Transform2D(0.0, Vector2.ONE / k, 0.0, node.position))
-				var dcut := Rect2((cut.position - node.position) * k, cut.size * k) if cut.has_area() else Rect2()
+				var dcut := _drawing_cut(line_cut, node.position, k, cut_cache)
 				_draw_text_run(st["font"], Vector2(float(marker["x"]), origin_y) * k, marker["text"], r["raster"], color, dcut)
 	if outline_mode:
 		_ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 	else:
 		_ci.draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
+
+
+## Colour of characters in style `st` for a drawing mode (transparent for
+## characters the mode leaves out).
+func _text_color(st: Dictionary, alpha: float, override: Color, mode: int) -> Color:
+	if override.a > 0.0:
+		return override
+	var own: bool = st.get("own_fill", false)
+	match mode:
+		TEXT_MASK:
+			return Color(1, 1, 1, alpha) if not own else Color(0, 0, 0, 0)
+		TEXT_OWN:
+			return _fade(st["color"], alpha) if own else Color(0, 0, 0, 0)
+	return _fade(st["color"], alpha)
+
+
+## The clip in drawing units for raster factor `k` (cached per line clip).
+func _drawing_cut(cut: PackedVector2Array, origin: Vector2, k: float, cache: Dictionary) -> PackedVector2Array:
+	if cut.is_empty():
+		return cut
+	var key := [cut.size(), k]
+	if not cache.has(key):
+		cache[key] = Transform2D(0.0, Vector2(k, k), 0.0, -origin * k) * cut
+	return cache[key]
+
+
+## Draws the fill stack of a text layer that uses text paints (see
+## DesignNode.uses_text_paints()) over the whole area its characters can
+## reach. CanvasContent draws this as the child of a surface holding the
+## characters' mask (TEXT_MASK), so the paints show only through them.
+func draw_text_paints(ci: CanvasItem, node: DesignNode) -> void:
+	var layout := node.get_text_layout()
+	var area := node.get_rect().merge(Rect2(node.position + Vector2(0.0, layout.offset_y), layout.content_size))
+	# Glyphs can reach past the box (italics, overflowing fixed boxes).
+	var largest := node.font_size
+	for st in layout.styles:
+		largest = maxf(largest, float(st["size"]))
+	area = area.grow(maxf(largest, 1.0))
+	var pts := node.get_transform() * _rect_points(area)
+	var u2w := Paint.unit_to_world(node)
+	ci.draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
+	for paint in node.fills:
+		if not Paint.is_visible(paint):
+			continue
+		if Paint.is_image(paint):
+			PaintRenderer.draw_image(ci, paint, pts, node, state.document)
+		else:
+			PaintRenderer.draw_fill(ci, paint, pts, u2w)
+	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
 ## Raster size for a text style at the current zoom, and `k`, the number of
@@ -2151,23 +2227,23 @@ func _text_raster(st: Dictionary, cache: Dictionary) -> Dictionary:
 
 
 ## Draws `s` with its baseline starting at `at` (drawing units). With a
-## `cut` rectangle, only the parts of glyphs inside it are drawn.
-func _draw_text_run(f: Font, at: Vector2, s: String, raster: int, color: Color, cut: Rect2) -> void:
-	if not cut.has_area():
+## `cut` polygon (drawing units), only the parts of glyphs inside it are
+## drawn: each glyph that crosses its edge becomes textured polygons.
+func _draw_text_run(f: Font, at: Vector2, s: String, raster: int, color: Color, cut: PackedVector2Array) -> void:
+	if cut.is_empty():
 		_ci.draw_string(f, at, s, HORIZONTAL_ALIGNMENT_LEFT, -1, raster, color)
 		return
 	var width := f.get_string_size(s, HORIZONTAL_ALIGNMENT_LEFT, -1, raster).x
-	var box := Rect2(at.x, at.y - f.get_ascent(raster), width, f.get_height(raster))
-	if cut.encloses(box):
-		_ci.draw_string(f, at, s, HORIZONTAL_ALIGNMENT_LEFT, -1, raster, color)
-		return
-	if not cut.intersects(box):
+	var box := Rect2(at.x, at.y - f.get_ascent(raster), width, f.get_height(raster)).grow(raster * 0.25)
+	if not _points_box(cut).intersects(box):
 		return
 	var ts := TextServerManager.get_primary_interface()
 	var shaped := ts.create_shaped_text()
 	ts.shaped_text_add_string(shaped, s, f.get_rids(), raster)
 	var pen := at
 	var size := Vector2i(raster, 0)
+	var colors := PackedColorArray([color])
+	var convex := _is_convex(cut)
 	for g in ts.shaped_text_get_glyphs(shaped):
 		var rid: RID = g["font_rid"]
 		var index: int = g["index"]
@@ -2175,24 +2251,66 @@ func _draw_text_run(f: Font, at: Vector2, s: String, raster: int, color: Color, 
 			if rid.is_valid():
 				ts.font_render_glyph(rid, size, index)
 				if ts.font_get_glyph_texture_idx(rid, size, index) >= 0:
-					var tex := ts.font_get_glyph_texture_rid(rid, size, index)
-					var uv := ts.font_get_glyph_uv_rect(rid, size, index)
 					var dest := Rect2(pen + Vector2(g["offset"]) + ts.font_get_glyph_offset(rid, size, index), ts.font_get_glyph_size(rid, size, index))
-					var part := dest.intersection(cut)
-					if part.has_area() and dest.has_area():
-						var src := Rect2(uv.position + (part.position - dest.position) / dest.size * uv.size, part.size / dest.size * uv.size)
-						RenderingServer.canvas_item_add_texture_rect_region(_ci.get_canvas_item(), part, tex, src, color)
+					if dest.has_area():
+						var tex := ts.font_get_glyph_texture_rid(rid, size, index)
+						var uv := ts.font_get_glyph_uv_rect(rid, size, index)
+						var tex_size := ts.font_get_glyph_texture_size(rid, size, index)
+						if convex and _rect_inside(dest, cut):
+							RenderingServer.canvas_item_add_texture_rect_region(_ci.get_canvas_item(), dest, tex, uv, color)
+						elif tex_size.x > 0.0 and tex_size.y > 0.0:
+							for part in Geometry2D.intersect_polygons(_rect_points(dest), cut):
+								if part.size() < 3:
+									continue
+								var uvs := PackedVector2Array()
+								for p in part:
+									uvs.append((uv.position + (p - dest.position) / dest.size * uv.size) / tex_size)
+								RenderingServer.canvas_item_add_polygon(_ci.get_canvas_item(), part, colors, uvs, tex)
 			pen.x += float(g["advance"])
 	ts.free_rid(shaped)
 
 
-static func _polygon_area(pts: PackedVector2Array) -> float:
-	var area := 0.0
-	for i in pts.size():
-		var a := pts[i]
-		var b := pts[(i + 1) % pts.size()]
-		area += a.x * b.y - b.x * a.y
-	return area * 0.5
+static func _rect_points(r: Rect2) -> PackedVector2Array:
+	return PackedVector2Array([r.position, Vector2(r.end.x, r.position.y), r.end, Vector2(r.position.x, r.end.y)])
+
+
+static func _points_box(pts: PackedVector2Array) -> Rect2:
+	if pts.is_empty():
+		return Rect2()
+	var box := Rect2(pts[0], Vector2.ZERO)
+	for p in pts:
+		box = box.expand(p)
+	return box
+
+
+## True when every corner of `r` is inside polygon `poly` (enough for a
+## convex polygon to hold the whole rectangle).
+static func _rect_inside(r: Rect2, poly: PackedVector2Array) -> bool:
+	for p in _rect_points(r):
+		if not Geometry2D.is_point_in_polygon(p, poly):
+			return false
+	return true
+
+
+static func _is_convex(poly: PackedVector2Array) -> bool:
+	var n := poly.size()
+	if n < 4:
+		return true
+	var sign := 0
+	for i in n:
+		var a := poly[i]
+		var b := poly[(i + 1) % n]
+		var c := poly[(i + 2) % n]
+		var cross := (b - a).cross(c - b)
+		if absf(cross) < 1e-9:
+			continue
+		var s := 1 if cross > 0.0 else -1
+		if sign == 0:
+			sign = s
+		elif s != sign:
+			return false
+	return true
+
 
 
 

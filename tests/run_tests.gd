@@ -76,6 +76,7 @@ func _run() -> void:
 	_test("version history", func(): load("res://tests/version_tests.gd").new(self).run())
 	_test("rough edges", func(): load("res://tests/rough_edges_tests.gd").new(self).run())
 	load("res://tests/image_adjust_tests.gd").new(self).run()
+	load("res://tests/text_polish_tests.gd").new(self).run()
 	await _test_ui()
 	await _test_containers_ui()
 	await _test_text_ui()
@@ -124,6 +125,7 @@ func _run() -> void:
 	await load("res://tests/svg_tests.gd").new(self).run_ui()
 	await load("res://tests/rough_edges_tests.gd").new(self).run_ui()
 	await load("res://tests/image_adjust_tests.gd").new(self).run_ui()
+	await load("res://tests/text_polish_tests.gd").new(self).run_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
 

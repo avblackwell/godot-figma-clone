@@ -12,12 +12,22 @@ extends RefCounted
 ## runs go into files and undo snapshots unchanged. Paragraph keys (list
 ## style) are stored on every character of the paragraph, including the line
 ## break that ends it; see DesignNode.paragraph_style_index().
+##
+## A range can also use a text style of its own ("text_style_id"): its
+## characters then carry that style's values along with the id, so the
+## document can bring them up to date when the style changes (see
+## DesignLibrary.sync_text_runs()). Changing one of a styled range's values
+## by hand detaches the range from its style.
 
 ## Keys a range of characters can override.
 const CHAR_KEYS := ["font_family", "font_weight", "font_italic", "font_size", "line_height", "line_height_unit",
-	"letter_spacing", "fill", "text_decoration", "text_case", "list_type"]
+	"letter_spacing", "fill", "text_decoration", "text_case", "list_type", "list_level", "text_style_id"]
 ## Keys that only make sense for whole paragraphs.
-const PARAGRAPH_KEYS := ["list_type"]
+const PARAGRAPH_KEYS := ["list_type", "list_level"]
+## Keys a text style sets on a range of characters (the rest of a text
+## style's values, paragraph spacing and indent, belong to the layer).
+const STYLE_RANGE_KEYS := ["font_family", "font_weight", "font_italic", "font_size", "line_height", "line_height_unit",
+	"letter_spacing", "text_decoration", "text_case"]
 
 const DECORATION_NONE := "none"
 const DECORATION_UNDERLINE := "underline"
@@ -32,6 +42,10 @@ const LIST_NONE := "none"
 const LIST_BULLET := "bullet"
 const LIST_NUMBER := "number"
 const LISTS := [LIST_NONE, LIST_BULLET, LIST_NUMBER]
+## Nesting levels of list items (Tab and Shift+Tab), counted from 0.
+const MAX_LIST_LEVEL := 7
+## Bullets per nesting level (repeating).
+const BULLETS := ["•", "◦", "▪"]
 
 static var _empty := {}
 
@@ -136,7 +150,48 @@ static func clean_value(key: String, value: Variant) -> Variant:
 			return str(value) if CASES.has(str(value)) else CASE_ORIGINAL
 		"list_type":
 			return str(value) if LISTS.has(str(value)) else LIST_NONE
+		"list_level":
+			return clampi(int(value), 0, MAX_LIST_LEVEL)
+		"text_style_id":
+			return str(value)
 	return value
+
+
+## The marker of a list item: bullets change with the nesting level, and
+## numbers count 1., a., i. at the first three levels, then repeat.
+static func list_marker(type: String, level: int, number: int) -> String:
+	if type == LIST_BULLET:
+		return BULLETS[posmod(level, BULLETS.size())]
+	if type != LIST_NUMBER:
+		return ""
+	match posmod(level, 3):
+		1:
+			return alpha_number(number) + "."
+		2:
+			return roman_number(number) + "."
+	return "%d." % number
+
+
+## 1 -> a, 26 -> z, 27 -> aa.
+static func alpha_number(n: int) -> String:
+	var out := ""
+	n = maxi(n, 1)
+	while n > 0:
+		n -= 1
+		out = String.chr(97 + n % 26) + out
+		n /= 26
+	return out
+
+
+## Lower-case roman numerals (1 -> i, 4 -> iv).
+static func roman_number(n: int) -> String:
+	n = clampi(n, 1, 3999)
+	var out := ""
+	for pair in [[1000, "m"], [900, "cm"], [500, "d"], [400, "cd"], [100, "c"], [90, "xc"], [50, "l"], [40, "xl"], [10, "x"], [9, "ix"], [5, "v"], [4, "iv"], [1, "i"]]:
+		while n >= int(pair[0]):
+			out += str(pair[1])
+			n -= int(pair[0])
+	return out
 
 
 ## Overrides of the character at `index` (the last one past the end).
@@ -176,6 +231,15 @@ static func apply(runs: Array, length: int, from: int, to: int, props: Dictionar
 ## `ov` with `props` applied (values equal to `base` drop the override).
 static func merge_overrides(ov: Dictionary, props: Dictionary, base: Dictionary) -> Dictionary:
 	var out := ov.duplicate()
+	# Changing a styled value by hand detaches the range from its style (or
+	# from the layer's): "" marks a range that uses no style.
+	var styled := str(ov.get("text_style_id", base.get("text_style_id", "")))
+	if styled != "" and not props.has("text_style_id") \
+			and props.keys().any(func(k): return STYLE_RANGE_KEYS.has(k) and not same_value(clean_value(k, props[k]), ov.get(k, base.get(k)))):
+		if str(base.get("text_style_id", "")) == "":
+			out.erase("text_style_id")
+		else:
+			out["text_style_id"] = ""
 	for key in props:
 		if not CHAR_KEYS.has(key):
 			continue
@@ -194,6 +258,24 @@ static func without_keys(runs: Array, length: int, keys: Array) -> Array:
 	var chars := expand(runs, length)
 	for i in chars.size():
 		var ov: Dictionary = chars[i]
+		if keys.any(func(k): return ov.has(k)):
+			var copy := ov.duplicate()
+			for k in keys:
+				copy.erase(k)
+			chars[i] = copy
+	return compress(chars)
+
+
+## Same as without_keys(), leaving out characters that use a text style of
+## their own (or none: "text_style_id" is "").
+static func without_keys_unstyled(runs: Array, length: int, keys: Array) -> Array:
+	if runs.is_empty():
+		return []
+	var chars := expand(runs, length)
+	for i in chars.size():
+		var ov: Dictionary = chars[i]
+		if ov.has("text_style_id"):
+			continue
 		if keys.any(func(k): return ov.has(k)):
 			var copy := ov.duplicate()
 			for k in keys:

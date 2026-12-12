@@ -147,7 +147,7 @@ const DEFAULT_TEXT_COLOR := Color.BLACK
 ## width and auto height text).
 const TEXT_LAYOUT_KEYS := ["text", "font_family", "font_weight", "font_italic", "font_size",
 	"line_height", "line_height_unit", "letter_spacing", "text_align", "text_resize", "width", "height", "type",
-	"styles", "text_case", "list_type", "paragraph_spacing", "paragraph_indent"]
+	"styles", "text_case", "list_type", "list_level", "paragraph_spacing", "paragraph_indent"]
 
 # Auto layout (frames) and how a layer sizes itself inside one.
 const LAYOUT_NONE := "none"
@@ -409,6 +409,8 @@ var text_decoration := TextStyles.DECORATION_NONE
 var text_case := TextStyles.CASE_ORIGINAL
 ## Bulleted or numbered list (per paragraph; this is the base value).
 var list_type := TextStyles.LIST_NONE
+## Nesting level of list items (per paragraph; this is the base value).
+var list_level := 0
 ## Extra space after each paragraph, in px.
 var paragraph_spacing := 0.0
 ## Indent of the first line of each paragraph, in px.
@@ -734,8 +736,39 @@ func has_image_fill() -> bool:
 
 
 ## Text and lines have no area for an image (groups have no fill at all).
+## Dropped images and the image tool use this; text can still take an image
+## fill from the paint picker (see can_hold_image_paint()).
 func accepts_image_fill() -> bool:
 	return not (type in [TYPE_LINE, TYPE_TEXT, TYPE_GROUP])
+
+
+## True for layers whose fills can include an image paint: shapes, frames
+## and text (the image shows through the characters).
+func can_hold_image_paint() -> bool:
+	return accepts_image_fill() or type == TYPE_TEXT
+
+
+## True for text whose characters are painted with its fill stack rather
+## than one colour: a gradient or image fill, or several visible fills.
+## Characters with a colour of their own still use that colour.
+func uses_text_paints() -> bool:
+	if type != TYPE_TEXT:
+		return false
+	var shown := fills.filter(func(p): return Paint.is_visible(p) and float(p.get("opacity", 1.0)) > 0.0)
+	return shown.size() > 1 or shown.any(func(p): return str(p.get("type", Paint.SOLID)) != Paint.SOLID)
+
+
+## One colour standing in for the text's fill where a fill stack cannot be
+## drawn (outline previews, effect passes): the top fill's colour at the
+## middle of the box.
+func text_display_color() -> Color:
+	if not uses_text_paints():
+		return fill
+	for i in range(fills.size() - 1, -1, -1):
+		var p: Dictionary = fills[i]
+		if Paint.is_visible(p) and float(p.get("opacity", 1.0)) > 0.0:
+			return Paint.sample(p, Vector2(0.5, 0.5))
+	return fill
 
 
 func get_end() -> Vector2:
@@ -1406,6 +1439,7 @@ func to_dict() -> Dictionary:
 			"text_decoration": text_decoration,
 			"text_case": text_case,
 			"list_type": list_type,
+			"list_level": list_level,
 			"paragraph_spacing": paragraph_spacing,
 			"paragraph_indent": paragraph_indent,
 			"styles": style_runs.duplicate(true),
@@ -1493,6 +1527,8 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		text_case = _pick(data["text_case"], TextStyles.CASES, text_case)
 	if data.has("list_type"):
 		list_type = _pick(data["list_type"], TextStyles.LISTS, list_type)
+	if data.has("list_level"):
+		list_level = TextStyles.clean_value("list_level", data["list_level"])
 	if data.has("paragraph_spacing"):
 		paragraph_spacing = maxf(0.0, float(data["paragraph_spacing"]))
 	if data.has("paragraph_indent"):
@@ -1668,6 +1704,8 @@ func has_links() -> bool:
 		return true
 	if not bound_variables.is_empty():
 		return true
+	if type == TYPE_TEXT and style_runs.any(func(r): return str(r.get("text_style_id", "")) != ""):
+		return true
 	for stack in [fills, strokes]:
 		for p in stack:
 			if str(p.get("variable", "")) != "":
@@ -1735,9 +1773,9 @@ static func name_for_text(content: String) -> String:
 ## Line layout for a text layer, cached until a property it depends on
 ## changes.
 func get_text_layout() -> TextLayout:
-	var key := "%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" % [text, font_family, font_weight, font_italic, font_size,
+	var key := "%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%d|%s|%s|%s" % [text, font_family, font_weight, font_italic, font_size,
 		line_height, line_height_unit, letter_spacing, text_align, text_align_vertical, text_resize,
-		_layout_box_key(), fill.to_html(true), text_decoration, text_case, list_type, paragraph_spacing, paragraph_indent,
+		_layout_box_key(), text_display_color().to_html(true), text_decoration, text_case, list_type, list_level, paragraph_spacing, paragraph_indent,
 		str(style_runs)]
 	if _layout == null or key != _layout_key:
 		_layout = TextLayout.build(self)
@@ -1759,6 +1797,8 @@ func base_text_style() -> Dictionary:
 		"text_decoration": text_decoration,
 		"text_case": text_case,
 		"list_type": list_type,
+		"list_level": list_level,
+		"text_style_id": text_style_id,
 	}
 
 

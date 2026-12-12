@@ -337,8 +337,10 @@ static func style_value_from(data: Dictionary, kind: String, style_key := "fill_
 
 ## Props that apply style `style` to a layer whose data is `data`, for the
 ## layer key `style_key`. Text styles take over the layer's base style and
-## clear the same keys from its styled ranges.
-static func style_props(style: Dictionary, style_key: String, data: Dictionary) -> Dictionary:
+## clear the same keys from its styled ranges; with `keep_ranges` (bringing
+## a layer up to date with its styles), ranges that use a text style of
+## their own, or none, keep their values.
+static func style_props(style: Dictionary, style_key: String, data: Dictionary, keep_ranges := false) -> Dictionary:
 	match str(style["kind"]):
 		KIND_PAINT:
 			return {("strokes" if style_key == "stroke_style_id" else "fills"): style["value"].duplicate(true)}
@@ -348,8 +350,41 @@ static func style_props(style: Dictionary, style_key: String, data: Dictionary) 
 			return {"layout_grids": LayoutGrid.copy_list(style["value"])}
 	var props: Dictionary = style["value"].duplicate(true)
 	if data.has("styles") and not (data["styles"] as Array).is_empty():
-		props["styles"] = TextStyles.without_keys(data["styles"], str(data.get("text", "")).length(), TEXT_KEYS)
+		var n := str(data.get("text", "")).length()
+		if keep_ranges:
+			props["styles"] = TextStyles.without_keys_unstyled(data["styles"], n, TEXT_KEYS)
+		else:
+			props["styles"] = TextStyles.without_keys(data["styles"], n, TEXT_KEYS + ["text_style_id"])
 	return props
+
+
+## Character overrides that put a range of text in text style `style`.
+static func range_style_props(style: Dictionary) -> Dictionary:
+	var props := {"text_style_id": str(style["id"])}
+	var value: Dictionary = style["value"]
+	for k in TextStyles.STYLE_RANGE_KEYS:
+		if value.has(k):
+			props[k] = value[k]
+	return props
+
+
+## `runs` with every range that uses a text style of its own given that
+## style's current values. Ranges whose style is gone keep their values.
+func sync_text_runs(runs: Array, length: int, base: Dictionary) -> Array:
+	if runs.is_empty() or not runs.any(func(r): return str(r.get("text_style_id", "")) != ""):
+		return runs
+	var chars := TextStyles.expand(runs, length)
+	var cache := {}
+	for i in chars.size():
+		var ov: Dictionary = chars[i]
+		var sid := str(ov.get("text_style_id", ""))
+		if sid == "":
+			continue
+		if not cache.has(ov):
+			var style := get_style(sid)
+			cache[ov] = TextStyles.merge_overrides(ov, range_style_props(style), base) if not style.is_empty() and style["kind"] == KIND_TEXT else ov
+		chars[i] = cache[ov]
+	return TextStyles.compress(chars)
 
 
 ## Paints with their colours but without variable bindings.
@@ -507,6 +542,11 @@ static func data_has_links(data: Dictionary) -> bool:
 	for key in ["fills", "strokes"]:
 		for p in data.get(key, []):
 			if p is Dictionary and str(p.get("variable", "")) != "":
+				return true
+	var runs: Variant = data.get("styles", [])
+	if runs is Array:
+		for r in runs:
+			if r is Dictionary and str(r.get("text_style_id", "")) != "":
 				return true
 	return false
 
