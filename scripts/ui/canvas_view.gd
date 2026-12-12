@@ -645,7 +645,7 @@ func _finish_drag() -> void:
 					state.set_selection(_roots)
 		Drag.RESIZE:
 			if was_active:
-				state.commit_props("Resize", _before, state.snapshot(_before.keys()), true)
+				state.commit_props("Scale" if state.tool == AppState.Tool.SCALE else "Resize", _before, state.snapshot(_before.keys()), true)
 		Drag.ROTATE:
 			if was_active:
 				state.commit_props("Rotate", _before, state.snapshot(_before.keys()), true)
@@ -905,6 +905,9 @@ func _reparent_dragged() -> void:
 ## Ctrl/Cmd (snap and use_constraints false) resizes without snapping and,
 ## for frames, without applying their children's constraints.
 func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool, snap := true, use_constraints := true) -> void:
+	var scaling := state.tool == AppState.Tool.SCALE
+	if scaling:
+		keep_aspect = true
 	var is_line := _handle == HANDLE_LINE_START or _handle == HANDLE_LINE_END
 	var p: Vector2
 	var framed := _start_xf != Transform2D.IDENTITY
@@ -988,7 +991,9 @@ func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool, snap := 
 		else:
 			b = t + h
 	var new_bounds := Rect2(l, t, r - l, b - t).abs()
-	if framed:
+	if scaling:
+		_drag_scale(ob, new_bounds, from_center)
+	elif framed:
 		# One rotated layer: its new box, placed back through its own turn.
 		var id: String = _roots[0]
 		var center := _start_xf * new_bounds.get_center()
@@ -1008,6 +1013,30 @@ func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool, snap := 
 			if absf(now.end[axis] - _start_page_bounds.end[axis]) > 0.001:
 				parts[axis].append(Snapping.END)
 		_guides = _snapper.guides_for_rect(now, parts[0], parts[1])
+
+
+## The Scale tool: the selection grows or shrinks about the handle opposite
+## the one dragged (or its centre with Alt), and everything in it, strokes,
+## radii, effects and text included, scales with it.
+func _drag_scale(ob: Rect2, new_bounds: Rect2, from_center: bool) -> void:
+	var sx := new_bounds.size.x / ob.size.x if ob.size.x > 0.0 else -1.0
+	var sy := new_bounds.size.y / ob.size.y if ob.size.y > 0.0 else -1.0
+	var k := maxf(sx, sy)
+	if _handle == 1 or _handle == 5:
+		k = sy if sy >= 0.0 else sx
+	elif _handle == 3 or _handle == 7:
+		k = sx if sx >= 0.0 else sy
+	if k <= 0.0:
+		return
+	k = maxf(k, LayerScaling.MIN_FACTOR)
+	var anchor := ob.get_center() if from_center else _handle_points(ob)[(_handle + 4) % 8]
+	state.apply_live(LayerScaling.scale_snapshot(_before, k, _start_xf * anchor))
+
+
+## Tools that select and move layers: Move, and Scale, which drags the
+## selection handles to scale instead of resize.
+func _is_select_tool() -> bool:
+	return state.tool == AppState.Tool.MOVE or state.tool == AppState.Tool.SCALE
 
 
 static func _is_axis_aligned(xf: Transform2D) -> bool:
@@ -1088,6 +1117,9 @@ func _bounds_to_screen(r: Rect2) -> Rect2:
 
 
 func _single_line_selected() -> DesignNode:
+	# The Scale tool scales a line by its box, like any other layer.
+	if state.tool == AppState.Tool.SCALE:
+		return null
 	var ids := state.get_editable_ids()
 	if ids.size() != 1:
 		return null
@@ -1096,7 +1128,7 @@ func _single_line_selected() -> DesignNode:
 
 
 func _handle_at(screen: Vector2) -> int:
-	if state == null or state.tool != AppState.Tool.MOVE or text_session or state.is_editing_path():
+	if state == null or not _is_select_tool() or text_session or state.is_editing_path():
 		return -1
 	var ids := state.get_editable_ids()
 	if ids.is_empty():
@@ -1437,7 +1469,7 @@ func _frame_label_rect(frame: DesignNode) -> Rect2:
 
 
 func _frame_label_at(screen: Vector2) -> DesignNode:
-	if state == null or state.tool != AppState.Tool.MOVE:
+	if state == null or not _is_select_tool():
 		return null
 	var labelled := _labelled_nodes()
 	for i in range(labelled.size() - 1, -1, -1):
@@ -1452,7 +1484,7 @@ func _frame_label_at(screen: Vector2) -> DesignNode:
 func _update_hover(pos: Vector2) -> void:
 	_hover_pos = pos
 	var id := ""
-	if state.tool == AppState.Tool.MOVE and not _space_held and text_session == null and not state.is_editing_path():
+	if _is_select_tool() and not _space_held and text_session == null and not state.is_editing_path():
 		var node := _pick(pos)
 		if node and not (_is_see_through_frame(node) and _frame_label_at(pos) == null):
 			id = node.id

@@ -90,6 +90,12 @@ var _scrub_before := {}
 var _background_before := Color()
 ## The Export section at the bottom of the panel (always shown).
 var export_section: ExportSection
+## The Scale tool's fields (shown while the Scale tool is in use).
+var scale_section: ScaleSection
+var _scale_box: Control
+## Every colour in the selection, editable in one place.
+var selection_colors: SelectionColorsSection
+var _selection_colors_box: Control
 ## Variables and styles shown when nothing is selected.
 var local_styles: LocalStylesSection
 var variables_window: VariablesWindow
@@ -153,6 +159,7 @@ func setup(p_state: AppState) -> void:
 	export_section.setup(state)
 
 	state.selection_changed.connect(_queue_refresh)
+	state.tool_changed.connect(func(_t): _queue_refresh())
 	state.document.changed.connect(_queue_refresh)
 	state.paint_focus_changed.connect(_on_paint_focus_changed)
 	state.text_edit_changed.connect(_queue_refresh)
@@ -292,6 +299,10 @@ func _build_selection_section() -> void:
 	_selection_section.add_theme_constant_override("separation", 0)
 	add_child(_selection_section)
 
+	# The Scale tool's section comes first while that tool is in use.
+	scale_section = ScaleSection.new(state)
+	_scale_box = _wrap_section(scale_section)
+
 	_constraints = ConstraintsControls.new(state)
 	var position_box := _section(_selection_section, "Position", _constraints.absolute_button)
 	var align_row := HBoxContainer.new()
@@ -391,6 +402,8 @@ func _build_selection_section() -> void:
 
 	_fill_section = _paint_section("fills", "Fill")
 	_stroke_section = _paint_section("strokes", "Stroke")
+	selection_colors = SelectionColorsSection.new(state)
+	_selection_colors_box = _wrap_section(selection_colors)
 	_picker = PaintPicker.new()
 	_picker.paint_changed.connect(_on_picker_paint)
 	_picker.stop_focused.connect(_on_picker_stop)
@@ -423,6 +436,20 @@ func _build_selection_section() -> void:
 	layout_grid_section = LayoutGridSection.new()
 	_selection_section.add_child(layout_grid_section)
 	layout_grid_section.setup(state)
+
+
+## `section` in the selection part of the panel, in a margin with a
+## separator under it like the sections made by _section(). Returns the
+## margin, which shows and hides the whole thing.
+func _wrap_section(section: Control) -> Control:
+	var margin := MarginContainer.new()
+	_margins(margin, 16, 8, 12, 10)
+	margin.add_child(section)
+	_selection_section.add_child(margin)
+	var sep := HSeparator.new()
+	_selection_section.add_child(sep)
+	margin.visibility_changed.connect(func(): sep.visible = margin.visible)
+	return margin
 
 
 ## A Fill or Stroke section, in a margin with a separator under it like the
@@ -903,6 +930,10 @@ func _refresh() -> void:
 	# Text has no stroke yet.
 	var text_only := nodes.all(func(n): return n.type == DesignNode.TYPE_TEXT)
 	_set_section_visible(_stroke_section, not groups_only and not text_only and not regions)
+	_scale_box.visible = state.tool == AppState.Tool.SCALE
+	if _scale_box.visible:
+		scale_section.refresh()
+	_selection_colors_box.visible = selection_colors.refresh(nodes)
 	# Text whose characters have their own colours, or text being edited,
 	# shows and changes the colours of its characters.
 	var char_colors := []
