@@ -24,8 +24,9 @@ func _draw() -> void:
 	var scale_factor := minf((size.x - margin * 2) / extent.x, (size.y - margin * 2) / extent.y)
 	var offset := size * 0.5 - bounds.get_center() * scale_factor
 	draw_set_transform(offset, 0.0, Vector2(scale_factor, scale_factor))
+	# The list is depth-first, so frames paint before their children.
 	for node in document.nodes:
-		if not node.visible:
+		if node.is_group() or not document.is_effectively_visible(node):
 			continue
 		var c := Color(node.fill, node.fill.a * node.opacity)
 		if node.type == DesignNode.TYPE_LINE:
