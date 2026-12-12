@@ -370,7 +370,7 @@ func _flow_list_row(frame: DesignNode) -> Control:
 
 func _refresh_selection(nodes: Array) -> void:
 	var single: DesignNode = nodes[0] if nodes.size() == 1 else null
-	var top_frame := single != null and single.is_frame() and single.parent_id == ""
+	var top_frame := single != null and single.is_frame() and state.document.is_top_level(single)
 	_flow_section.visible = top_frame
 	if top_frame:
 		var is_flow := single.flow_name != ""

@@ -15,11 +15,23 @@ signal picker_requested(section: PaintSection, index: int, anchor: Vector2)
 ## fn (Color -> Color); `kind` is "scrub" while a field is scrubbed and
 ## `merge` joins it to the previous edit (picker drags).
 signal char_edited(fn: Callable, kind: String, merge: bool)
+## The styles button was pressed, or the style row was clicked.
+signal style_requested(section: PaintSection, anchor: Vector2)
+## The style row's swatch was clicked: edit the style.
+signal style_edit_requested(style_id: String, anchor: Vector2)
+## The variable name of paint `index` was clicked.
+signal paint_variable_requested(section: PaintSection, index: int, anchor: Vector2)
 
 var state: AppState
 var key := "fills"
 var title := "Fill"
 var _add_button: ToolbarButton
+var _style_button: ToolbarButton
+var _style_row: HBoxContainer
+var _style_name: Button
+var _style_preview: Control
+## Id of the style every shown layer uses for this section, or "".
+var style_id := ""
 var _mixed_label: Label
 var _rows: VBoxContainer
 var _options: HBoxContainer
@@ -48,10 +60,48 @@ func _init(p_state: AppState, p_key: String, p_title: String) -> void:
 	label.theme_type_variation = "SectionLabel"
 	label.size_flags_horizontal = SIZE_EXPAND_FILL
 	header.add_child(label)
+	_style_button = ToolbarButton.new("styles", "Styles and variables", Vector2(24, 24))
+	_style_button.pressed.connect(func(): style_requested.emit(self, anchor_for(-1)))
+	header.add_child(_style_button)
 	_add_button = ToolbarButton.new("plus", "Add " + title.to_lower(), Vector2(24, 24))
 	_add_button.pressed.connect(add_paint)
 	header.add_child(_add_button)
 	add_child(header)
+
+	# A style in place of the paint rows.
+	_style_row = HBoxContainer.new()
+	_style_row.add_theme_constant_override("separation", 2)
+	var style_field := PanelContainer.new()
+	style_field.size_flags_horizontal = SIZE_EXPAND_FILL
+	style_field.add_theme_stylebox_override("panel", UiTheme.box(UiTheme.FIELD, 5, 2, 1))
+	_style_row.add_child(style_field)
+	var style_inner := HBoxContainer.new()
+	style_inner.add_theme_constant_override("separation", 2)
+	style_field.add_child(style_inner)
+	_style_preview = Button.new()
+	_style_preview.flat = true
+	_style_preview.focus_mode = FOCUS_NONE
+	_style_preview.custom_minimum_size = Vector2(24, 24)
+	_style_preview.tooltip_text = "Edit style"
+	_style_preview.draw.connect(func():
+		var st := state.document.library.get_style(style_id)
+		if not st.is_empty():
+			LibraryPicker.draw_style_preview(_style_preview, st, Rect2(4, 4, 16, 16), state.document))
+	_style_preview.pressed.connect(func(): style_edit_requested.emit(style_id, anchor_for(-1)))
+	style_inner.add_child(_style_preview)
+	_style_name = Button.new()
+	_style_name.flat = true
+	_style_name.focus_mode = FOCUS_NONE
+	_style_name.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	_style_name.clip_text = true
+	_style_name.size_flags_horizontal = SIZE_EXPAND_FILL
+	_style_name.pressed.connect(func(): style_requested.emit(self, anchor_for(-1)))
+	style_inner.add_child(_style_name)
+	var detach := ToolbarButton.new("unlink", "Detach style", Vector2(24, 24))
+	detach.pressed.connect(func(): state.detach_style(style_key()))
+	_style_row.add_child(detach)
+	_style_row.visible = false
+	add_child(_style_row)
 
 	_mixed_label = Label.new()
 	_mixed_label.text = "Click + to replace mixed content"
@@ -106,8 +156,21 @@ func refresh(nodes: Array) -> void:
 		_stack = [Paint.solid(c, c.a)]
 		mixed = false
 		char_mixed = char_colors.any(func(o: Color): return o.to_html(false) != c.to_html(false))
+	# A style shared by every layer replaces the rows.
+	style_id = ""
+	if char_colors.is_empty() and not nodes.is_empty():
+		var sk := style_key()
+		var first := str(nodes[0].get(sk))
+		if first != "" and nodes.all(func(n): return n.get(sk) == first) and state.document.library.has_style(first):
+			style_id = first
+	_style_row.visible = style_id != ""
+	if style_id != "":
+		_style_name.text = str(state.document.library.get_style(style_id)["name"])
+		_style_preview.queue_redraw()
+		mixed = false
+	_style_button.visible = char_colors.is_empty()
 	_mixed_label.visible = mixed
-	_rows.visible = not mixed
+	_rows.visible = not mixed and style_id == ""
 	_add_button.disabled = not nodes.any(func(n): return not n.locked)
 	_add_button.queue_redraw()
 	_sync_rows()
@@ -128,6 +191,16 @@ func refresh(nodes: Array) -> void:
 			_weight.set_value(w)
 		else:
 			_weight.set_mixed()
+
+
+## The stroke weight field (strokes only), so a variable can be bound to it.
+func weight_field() -> NumberField:
+	return _weight
+
+
+## The layer key holding this section's style.
+func style_key() -> String:
+	return "stroke_style_id" if key == "strokes" else "fill_style_id"
 
 
 func get_stack() -> Array:
@@ -152,7 +225,7 @@ func _sync_rows() -> void:
 func anchor_for(index: int) -> Vector2:
 	var d := _stack.size() - 1 - index
 	var y := get_global_rect().position.y
-	if d >= 0 and d < _row_controls.size():
+	if index >= 0 and d >= 0 and d < _row_controls.size():
 		y = _row_controls[d].get_global_rect().position.y
 	return Vector2(get_global_rect().position.x - 16.0, y)
 
@@ -297,6 +370,8 @@ class PaintRow extends HBoxContainer:
 	var opacity: NumberField
 	var eye: ToolbarButton
 	var remove: ToolbarButton
+	## Id of the colour variable bound to this paint, or "".
+	var variable := ""
 
 	func _init(p_section: PaintSection) -> void:
 		section = p_section
@@ -339,7 +414,11 @@ class PaintRow extends HBoxContainer:
 		kind.focus_mode = FOCUS_NONE
 		kind.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		kind.size_flags_horizontal = SIZE_EXPAND_FILL
-		kind.pressed.connect(chip.pressed.emit)
+		kind.pressed.connect(func():
+			if variable != "":
+				section.paint_variable_requested.emit(section, index, section.anchor_for(index))
+			else:
+				chip.pressed.emit())
 		inner.add_child(kind)
 		opacity = NumberField.new()
 		opacity.min_value = 0.0
@@ -363,11 +442,20 @@ class PaintRow extends HBoxContainer:
 		paint = p_paint
 		chip.paint = paint
 		var solid: bool = paint["type"] == Paint.SOLID
-		hex.visible = solid
-		kind.visible = not solid
-		if solid and not hex.has_focus():
+		variable = str(paint.get("variable", ""))
+		var v := section.state.document.library.get_variable(variable)
+		if v.is_empty():
+			variable = ""
+		hex.visible = solid and variable == ""
+		kind.visible = not hex.visible
+		if hex.visible and not hex.has_focus():
 			hex.text = _hex_text()
-		kind.text = Paint.TYPE_LABELS.get(paint["type"], "")
+		kind.text = str(v["name"]) if variable != "" else Paint.TYPE_LABELS.get(paint["type"], "")
+		kind.tooltip_text = "Colour variable: change or detach" if variable != "" else ""
+		if variable != "":
+			kind.add_theme_stylebox_override("normal", UiTheme.box(Color(0, 0, 0, 0.06), 4, 6, 2))
+		else:
+			kind.remove_theme_stylebox_override("normal")
 		opacity.set_value(float(paint.get("opacity", 1.0)) * 100.0)
 		# Text colours have one row without stack controls.
 		var chars := not section.char_colors.is_empty()

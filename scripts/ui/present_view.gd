@@ -145,7 +145,7 @@ func _bar_button(icon: String, tooltip: String) -> Button:
 
 func _fill_flows() -> void:
 	_flow_menu.clear()
-	var flows := _source.get_flows().filter(func(n): return n.visible)
+	var flows := _source.get_flows().filter(func(n): return _source.document.is_effectively_visible(n))
 	for f in flows:
 		_flow_menu.add_item(f.flow_name)
 		_flow_menu.set_item_metadata(_flow_menu.item_count - 1, f.id)

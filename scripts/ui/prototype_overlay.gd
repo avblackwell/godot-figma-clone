@@ -135,7 +135,7 @@ func _draw_connection(source: DesignNode, dest: DesignNode, color: Color, outlin
 func _draw_flow_tags() -> void:
 	var font := canvas.get_theme_default_font()
 	for frame in _state().get_flows():
-		if not frame.visible:
+		if not _state().document.is_effectively_visible(frame):
 			continue
 		var r := tag_rect(frame)
 		canvas.draw_style_box(UiTheme.box(UiTheme.ACCENT, 4, 0, 0), r)
@@ -158,10 +158,10 @@ func frame_at(screen: Vector2, source_id: String) -> DesignNode:
 	var state := _state()
 	var world := canvas.screen_to_world(screen)
 	var top := state.top_frame_of(source_id)
-	var roots := state.document.get_children("")
+	var roots := state.top_level_frames()
 	for k in range(roots.size() - 1, -1, -1):
 		var n: DesignNode = roots[k]
-		if n.is_frame() and n.visible and n.id != source_id and n != top and n.get_bounds().has_point(world):
+		if state.document.is_effectively_visible(n) and n.id != source_id and n != top and n.get_bounds().has_point(world):
 			return n
 	return null
 

@@ -127,6 +127,8 @@ static func sanitize_file_name(name: String) -> String:
 ## page's id is "".
 static func layer_target(document: DesignDocument, node: DesignNode, settings: Array = []) -> Dictionary:
 	var child_map := document.get_child_map()
+	if node.is_slice():
+		return slice_target(document, node, settings)
 	return {
 		"id": node.id,
 		"document": document,
@@ -134,6 +136,22 @@ static func layer_target(document: DesignDocument, node: DesignNode, settings: A
 		"roots": [node],
 		"child_map": child_map,
 		"bounds": render_bounds(node, child_map),
+		"background": Color(0, 0, 0, 0),
+		"settings": settings if not settings.is_empty() else node.export_settings,
+	}
+
+
+## A slice exports everything on its page that shows inside its box (with a
+## transparent background), whatever container the slice sits in.
+static func slice_target(document: DesignDocument, node: DesignNode, settings: Array = []) -> Dictionary:
+	var child_map := document.get_child_map()
+	return {
+		"id": node.id,
+		"document": document,
+		"name": node.name if node.name != "" else DesignNode.type_label(node.type),
+		"roots": child_map[""],
+		"child_map": child_map,
+		"bounds": node.get_bounds(),
 		"background": Color(0, 0, 0, 0),
 		"settings": settings if not settings.is_empty() else node.export_settings,
 	}
@@ -178,9 +196,11 @@ static func _paint_bounds(node: DesignNode, child_map := {}) -> Rect2:
 		DesignNode.TYPE_GROUP:
 			var kids := content_bounds(child_map.get(node.id, []), child_map)
 			return kids if kids.has_area() else node.get_bounds()
-		DesignNode.TYPE_FRAME:
+		DesignNode.TYPE_SLICE:
+			return node.get_bounds()
+		DesignNode.TYPE_FRAME, DesignNode.TYPE_SECTION:
 			var own := node.get_bounds().grow(half)
-			if node.clip_content:
+			if node.clip_content and node.is_frame():
 				return own
 			var kids := content_bounds(child_map.get(node.id, []), child_map)
 			return own.merge(kids) if kids.has_area() else own
@@ -196,7 +216,9 @@ static func _paint_bounds(node: DesignNode, child_map := {}) -> Rect2:
 					for p in shape:
 						r = r.expand(p - Vector2(half, half)).expand(p + Vector2(half, half))
 			return r
-		DesignNode.TYPE_RECT, DesignNode.TYPE_ELLIPSE, DesignNode.TYPE_TEXT:
+		DesignNode.TYPE_RECT, DesignNode.TYPE_ELLIPSE, DesignNode.TYPE_TEXT, DesignNode.TYPE_BOOLEAN:
+			return node.get_bounds().grow(half)
+		DesignNode.TYPE_VECTOR when node.has_subpaths():
 			return node.get_bounds().grow(half)
 	var pts := node.get_outline()
 	if pts.is_empty():
@@ -207,12 +229,14 @@ static func _paint_bounds(node: DesignNode, child_map := {}) -> Rect2:
 	return out.grow(half)
 
 
-## Union of the render bounds of the visible layers in `nodes`.
+## Union of the render bounds of the visible layers in `nodes` (siblings).
+## Masked layers reach only as far as their mask, and slices paint nothing.
 static func content_bounds(nodes: Array, child_map := {}) -> Rect2:
 	var has_any := false
 	var out := Rect2()
+	var masks := DesignDocument.mask_map(nodes)
 	for node in nodes:
-		if not node.visible:
+		if not node.visible or node.is_slice() or masks.has(node.id):
 			continue
 		var r := render_bounds(node, child_map)
 		out = r if not has_any else out.merge(r)
@@ -302,8 +326,12 @@ static func _svg_document(target: Dictionary, view: Rect2, out_size: Vector2, ba
 		lines.append('<g transform="translate(%s %s)">' % [_num(-view.position.x), _num(-view.position.y)])
 	var ctx := {"clip": 0, "document": target.get("document"), "images": {}, "scale": out_size.x / maxf(view.size.x, 0.001),
 		"roots": target["roots"], "child_map": target["child_map"], "background": background}
-	for node in target["roots"]:
-		_emit_tree(node, target["child_map"], lines, ctx)
+	var roots: Array = target["roots"]
+	if roots.size() == 1:
+		# A layer exported on its own is drawn as it is, even a mask.
+		_emit_tree(roots[0], target["child_map"], lines, ctx)
+	else:
+		emit_children(roots, target["child_map"], lines, ctx)
 	if shifted:
 		lines.append("</g>")
 	lines.append("</svg>")
@@ -334,7 +362,8 @@ static func _emit_tree(node: DesignNode, child_map: Dictionary, out: PackedStrin
 
 ## Writes a layer and its children, without effects.
 static func _emit_tree_content(node: DesignNode, child_map: Dictionary, out: PackedStringArray, ctx: Dictionary) -> void:
-	if not node.is_container():
+	# A boolean group is written as its result; its children only shape it.
+	if not node.is_container() or node.is_boolean():
 		var el := node_to_svg(node, ctx)
 		if el != "":
 			out.append(el)
@@ -342,7 +371,8 @@ static func _emit_tree_content(node: DesignNode, child_map: Dictionary, out: Pac
 	var wrap := node.opacity < 0.9995
 	if wrap:
 		out.append('<g%s>' % _opacity_attr("opacity", node.opacity))
-	if node.is_frame():
+	var painted := node.is_frame() or node.is_section()
+	if painted:
 		var fill := _shape_svg(node, ctx, true, false, false)
 		if fill != "":
 			out.append(fill)
@@ -352,16 +382,116 @@ static func _emit_tree_content(node: DesignNode, child_map: Dictionary, out: Pac
 		var clip_id := _next_id(ctx, "clip")
 		out.append('<clipPath id="%s">%s%s/></clipPath>' % [clip_id, _geometry(node), _transform_attr(node)])
 		out.append('<g clip-path="url(#%s)">' % clip_id)
-	for child in kids:
-		_emit_tree(child, child_map, out, ctx)
+	emit_children(kids, child_map, out, ctx)
 	if clipped:
 		out.append("</g>")
-	if node.is_frame() and not ctx.get("stopped", false):
+	if painted and not ctx.get("stopped", false):
 		var stroke := _shape_svg(node, ctx, false, true, false)
 		if stroke != "":
 			out.append(stroke)
 	if wrap:
 		out.append("</g>")
+
+
+## Writes one container's children, back to front. A mask is not drawn:
+## it becomes an SVG <mask> that the layers above it (up to the next mask)
+## are wrapped in. Rasterizing reads masks by luminance, so alpha masks are
+## written in white with their own opacity, which gives the same result
+## under either reading.
+static func emit_children(kids: Array, child_map: Dictionary, out: PackedStringArray, ctx: Dictionary) -> void:
+	var masks := DesignDocument.mask_map(kids)
+	var open_mask := ""
+	for child: DesignNode in kids:
+		if child.is_mask:
+			if open_mask != "":
+				out.append("</g>")
+				open_mask = ""
+			continue
+		if masks.has(child.id) and child.visible:
+			var mask: DesignNode = masks[child.id]
+			if open_mask != mask.id:
+				if open_mask != "":
+					out.append("</g>")
+				out.append('<g mask="url(#%s)">' % _mask_svg(mask, child_map, out, ctx))
+				open_mask = mask.id
+		elif open_mask != "":
+			out.append("</g>")
+			open_mask = ""
+		_emit_tree(child, child_map, out, ctx)
+	if open_mask != "":
+		out.append("</g>")
+
+
+## Writes the <mask> element for a mask layer and returns its id.
+static func _mask_svg(mask: DesignNode, child_map: Dictionary, out: PackedStringArray, ctx: Dictionary) -> String:
+	var id := _next_id(ctx, "mask")
+	var region := render_bounds(mask, child_map).grow(1.0)
+	var kind := "luminance" if mask.mask_type == DesignNode.MASK_LUMINANCE else "alpha"
+	var inner := PackedStringArray()
+	if mask.mask_type == DesignNode.MASK_VECTOR and not mask.is_group():
+		var geom := _geometry(mask, ctx)
+		if mask.type == DesignNode.TYPE_TEXT or geom == "":
+			var b := mask.get_bounds()
+			geom = '<rect x="%s" y="%s" width="%s" height="%s"' % [_num(b.position.x), _num(b.position.y), _num(b.size.x), _num(b.size.y)]
+		inner.append(geom + ' fill="#FFFFFF"' + _opacity_attr("opacity", mask.opacity) + _transform_attr(mask) + "/>")
+	else:
+		var source := mask
+		var map := child_map
+		if kind == "alpha":
+			var white := _whitened(mask, child_map)
+			source = white[0]
+			map = white[1]
+		# The mask's own effects and blend mode shape it too.
+		var plain := source.is_mask
+		source.is_mask = false
+		_emit_tree(source, map, inner, ctx)
+		source.is_mask = plain
+	out.append('<mask id="%s" mask-type="%s" maskUnits="userSpaceOnUse" x="%s" y="%s" width="%s" height="%s">%s</mask>' % [
+		id, kind, _num(region.position.x), _num(region.position.y), _num(region.size.x), _num(region.size.y), "\n".join(inner)])
+	return id
+
+
+## A copy of `node` (and, for containers, its descendants, in a new child
+## map) with every paint turned white, keeping each paint's opacity, so a
+## luminance reading of it equals an alpha reading of the original.
+static func _whitened(node: DesignNode, child_map: Dictionary) -> Array:
+	var copy := DesignNode.from_dict(node.to_dict())
+	copy.fills = copy.fills.map(_white_paint)
+	copy.strokes = copy.strokes.map(_white_paint)
+	if copy.type == DesignNode.TYPE_TEXT:
+		var runs := []
+		for run in copy.style_runs:
+			var r: Dictionary = run.duplicate(true) if run is Dictionary else run
+			if r is Dictionary and r.has("fill"):
+				var c := Color.from_string(str(r["fill"]), Color.WHITE)
+				r["fill"] = Color(1, 1, 1, c.a).to_html(true)
+			runs.append(r)
+		copy.style_runs = runs
+	var map := {}
+	if node.is_container():
+		var kids := []
+		for child in child_map.get(node.id, []):
+			var w := _whitened(child, child_map)
+			kids.append(w[0])
+			map.merge(w[1])
+		map[node.id] = kids
+	return [copy, map]
+
+
+static func _white_paint(paint: Dictionary) -> Dictionary:
+	var p := paint.duplicate(true)
+	match str(p.get("type", Paint.SOLID)):
+		Paint.SOLID:
+			p["color"] = "ffffff"
+		Paint.IMAGE:
+			# The image's own transparency is not kept: it counts as solid.
+			p = Paint.solid(Color.WHITE, float(paint.get("opacity", 1.0)))
+			p["visible"] = paint.get("visible", true)
+		_:
+			for stop in p.get("stops", []):
+				stop["color"] = "ffffff"
+	p["blend"] = Paint.BLEND_NORMAL
+	return p
 
 
 ## One layer (without children) as SVG in document coordinates. A new layer
@@ -374,7 +504,7 @@ static func node_to_svg(node: DesignNode, ctx := {}) -> String:
 			return _line_svg(node, ctx)
 		DesignNode.TYPE_TEXT:
 			return _text_svg(node)
-		DesignNode.TYPE_GROUP:
+		DesignNode.TYPE_GROUP, DesignNode.TYPE_SLICE:
 			return ""
 	return _shape_svg(node, ctx, true, true, true)
 
@@ -383,7 +513,7 @@ static func node_to_svg(node: DesignNode, ctx := {}) -> String:
 ## left out for frames, whose opacity wraps their children too. A shape with
 ## one solid fill and one centred solid stroke is a single element.
 static func _shape_svg(node: DesignNode, ctx: Dictionary, with_fill: bool, with_stroke: bool, with_opacity: bool) -> String:
-	var geom := _geometry(node)
+	var geom := _geometry(node, ctx)
 	if geom == "":
 		return ""
 	var fills := node.fills.filter(func(p): return Paint.is_visible(p) and float(p.get("opacity", 1.0)) > 0.0) if with_fill else []
@@ -445,10 +575,10 @@ static func _shape_svg(node: DesignNode, ctx: Dictionary, with_fill: bool, with_
 
 ## The unrotated shape as an unclosed SVG element (no paint, no transform),
 ## or "" when it has no area to draw.
-static func _geometry(node: DesignNode) -> String:
+static func _geometry(node: DesignNode, ctx := {}) -> String:
 	var r := node.get_rect()
 	match node.type:
-		DesignNode.TYPE_RECT, DesignNode.TYPE_FRAME:
+		DesignNode.TYPE_RECT, DesignNode.TYPE_FRAME, DesignNode.TYPE_SECTION:
 			if r.size.x <= 0.0 or r.size.y <= 0.0:
 				return ""
 			var radius := minf(node.corner_radius, minf(r.size.x, r.size.y) * 0.5)
@@ -459,6 +589,15 @@ static func _geometry(node: DesignNode) -> String:
 				return ""
 			var c := r.get_center()
 			return '<ellipse cx="%s" cy="%s" rx="%s" ry="%s"' % [_num(c.x), _num(c.y), _num(r.size.x * 0.5), _num(r.size.y * 0.5)]
+		DesignNode.TYPE_BOOLEAN:
+			var doc: DesignDocument = ctx.get("document")
+			if doc == null:
+				return ""
+			var d := PathBoolean.to_svg_path(doc.get_boolean_result(node)["paths"], _num)
+			return '<path d="%s"' % d if d != "" else ""
+		DesignNode.TYPE_VECTOR when node.has_subpaths():
+			var d := PathBoolean.to_svg_path(node.get_path_set(), _num)
+			return '<path d="%s"' % d if d != "" else ""
 		DesignNode.TYPE_VECTOR:
 			var pts := node.get_path_world_points()
 			if pts.size() < 2:

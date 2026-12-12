@@ -102,7 +102,7 @@ func _init(p_document: DesignDocument, device := Vector2.ZERO) -> void:
 
 ## Top-level frames in the order the arrow keys step through them.
 func screens() -> Array:
-	return reading_order(document.get_children("").filter(func(n): return n.is_frame() and n.visible))
+	return reading_order(document.nodes.filter(func(n): return n.is_frame() and document.is_top_level(n) and document.is_effectively_visible(n)))
 
 
 func start(frame_id: String) -> void:
@@ -292,7 +292,7 @@ func close_overlay(frame := "", interaction := {}) -> bool:
 # --- Scrolling --------------------------------------------------------------
 
 func _top_level(frame: DesignNode) -> bool:
-	return frame.parent_id == ""
+	return document.is_top_level(frame)
 
 
 ## Axes `frame` scrolls along: [horizontal, vertical]. Top-level frames
@@ -418,7 +418,14 @@ func scroll_to(target_id: String, interaction: Dictionary) -> bool:
 
 # --- Picking ----------------------------------------------------------------
 
+## The top-level frame (screen or overlay) that layer `id` belongs to.
 func _root_of(id: String) -> String:
+	var node := document.get_node_by_id(id)
+	if node == null:
+		return id
+	for each in [node] + document.get_ancestors(id):
+		if each.is_frame() and document.is_top_level(each):
+			return each.id
 	var ancestors := document.get_ancestors(id)
 	return ancestors[ancestors.size() - 1].id if not ancestors.is_empty() else id
 

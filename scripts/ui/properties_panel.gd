@@ -26,11 +26,18 @@ signal go_to_main_requested
 
 var state: AppState
 var component_section: ComponentSection
+var component_props_section: ComponentPropsSection
 ## Opens a file picker and calls its argument with the chosen image entries
 ## (see AppState.import_image_file). Set by the window.
 var image_chooser: Callable
 var effects_section: EffectsSection
 var _title: Label
+## Selection actions next to the title: the boolean operation button (shows
+## the last one used, or the selected boolean group's) and its menu.
+var _boolean_box: HBoxContainer
+var _boolean_button: ToolbarButton
+var _boolean_menu: PopupMenu
+var _last_boolean := PathBoolean.OP_UNION
 var _page_section: VBoxContainer
 var _selection_section: VBoxContainer
 var _background_swatch: ColorPickerButton
@@ -45,6 +52,11 @@ var _caps_row: HBoxContainer
 var _start_cap: OptionButton
 var _end_cap: OptionButton
 var _clip_check: CheckBox
+var _turn_row: HBoxContainer
+var _appearance_box: VBoxContainer
+## Mask settings, shown when every selected layer is a mask.
+var _mask_row: HBoxContainer
+var _mask_type: OptionButton
 var _auto_layout: AutoLayoutControls
 var _constraints: ConstraintsControls
 var _fill_section: PaintSection
@@ -77,6 +89,27 @@ var _scrub_before := {}
 var _background_before := Color()
 ## The Export section at the bottom of the panel (always shown).
 var export_section: ExportSection
+## Variables and styles shown when nothing is selected.
+var local_styles: LocalStylesSection
+var variables_window: VariablesWindow
+## The list for picking a style or variable, and the style editor popover.
+var library_picker: LibraryPicker
+var style_editor: StyleEditor
+var _page_modes: VariableModesControl
+var _page_modes_box: VBoxContainer
+var _layer_modes: VariableModesControl
+var _text_style_button: ToolbarButton
+var _text_variable_button: ToolbarButton
+var _text_style_row: HBoxContainer
+var _text_style_name: Button
+## Typography controls a text style replaces.
+var _text_style_fields: Array = []
+## The common text style of the selected text layers, or "".
+var _text_style_id := ""
+## What a pick in library_picker applies to (see _open_library()).
+var _pick_context := {}
+## NumberField -> layer keys a variable bound through it sets.
+var _var_fields := {}
 
 
 func setup(p_state: AppState) -> void:
@@ -85,16 +118,33 @@ func setup(p_state: AppState) -> void:
 
 	var title_row := MarginContainer.new()
 	_margins(title_row, 16, 10, 16, 2)
+	var title_box := HBoxContainer.new()
+	title_box.add_theme_constant_override("separation", 0)
+	title_row.add_child(title_box)
 	_title = Label.new()
 	_title.text = ""
 	_title.theme_type_variation = "SectionLabel"
-	title_row.add_child(_title)
+	_title.size_flags_horizontal = SIZE_EXPAND_FILL
+	title_box.add_child(_title)
+	title_box.add_child(_build_boolean_actions())
 	add_child(title_row)
 
 	component_section = ComponentSection.new()
 	add_child(component_section)
 	component_section.setup(state)
 	component_section.go_to_main_requested.connect(func(): go_to_main_requested.emit())
+	library_picker = LibraryPicker.new(state)
+	library_picker.picked.connect(_on_library_picked)
+	library_picker.detach_requested.connect(_on_library_detach)
+	library_picker.create_requested.connect(_on_library_create)
+	add_child(library_picker)
+	style_editor = StyleEditor.new(state)
+	add_child(style_editor)
+	variables_window = VariablesWindow.new(state)
+	add_child(variables_window)
+	component_props_section = ComponentPropsSection.new()
+	add_child(component_props_section)
+	component_props_section.setup(state)
 	_build_page_section()
 	_build_selection_section()
 	export_section = ExportSection.new()
@@ -105,10 +155,59 @@ func setup(p_state: AppState) -> void:
 	state.document.changed.connect(_queue_refresh)
 	state.paint_focus_changed.connect(_on_paint_focus_changed)
 	state.text_edit_changed.connect(_queue_refresh)
+	state.document.library_changed.connect(_queue_refresh)
+	_bind_fields()
 	_refresh()
 
 
 # --- Building ---------------------------------------------------------------
+
+func _build_boolean_actions() -> Control:
+	_boolean_box = HBoxContainer.new()
+	_boolean_box.add_theme_constant_override("separation", 0)
+	_boolean_button = ToolbarButton.new("boolean_union", "", Vector2(28, 28))
+	_boolean_button.pressed.connect(func(): _apply_boolean(_shown_boolean()))
+	_boolean_box.add_child(_boolean_button)
+	var more := ToolbarButton.new("chevron_down", "Boolean operations", Vector2(16, 28))
+	more.icon_size = 12
+	_boolean_box.add_child(more)
+	_boolean_menu = PopupMenu.new()
+	for op in PathBoolean.OPS:
+		var command: String = "boolean_" + op
+		_boolean_menu.add_radio_check_item(PathBoolean.op_label(op), -1, Commands.accel(command))
+		_boolean_menu.set_item_metadata(_boolean_menu.item_count - 1, op)
+	_boolean_menu.add_separator()
+	_boolean_menu.add_item(Commands.label("flatten"), -1, Commands.accel("flatten"))
+	_boolean_menu.set_item_metadata(_boolean_menu.item_count - 1, "flatten")
+	_boolean_menu.index_pressed.connect(func(i):
+		var choice := str(_boolean_menu.get_item_metadata(i))
+		if choice == "flatten":
+			state.flatten_selected()
+		else:
+			_apply_boolean(choice))
+	more.add_child(_boolean_menu)
+	more.pressed.connect(func():
+		var current := state.selected_boolean_op()
+		for i in _boolean_menu.item_count:
+			if _boolean_menu.is_item_radio_checkable(i):
+				_boolean_menu.set_item_checked(i, _boolean_menu.get_item_metadata(i) == current)
+		_boolean_menu.reset_size()
+		var pos := _boolean_button.get_screen_position() + Vector2(0, _boolean_button.size.y + 4)
+		_boolean_menu.popup(Rect2i(Vector2i(pos), Vector2i.ZERO)))
+	return _boolean_box
+
+
+func _apply_boolean(op: String) -> void:
+	_last_boolean = op
+	state.boolean_selected(op)
+	_queue_refresh()
+
+
+## The operation the boolean button applies: the selected boolean group's,
+## else the last one used.
+func _shown_boolean() -> String:
+	var current := state.selected_boolean_op()
+	return current if current != "" else _last_boolean
 
 func _margins(c: MarginContainer, l: int, t: int, r: int, b: int) -> void:
 	c.add_theme_constant_override("margin_left", l)
@@ -177,6 +276,14 @@ func _build_page_section() -> void:
 	_background_hex.text_submitted.connect(func(_t): _on_background_hex(); _background_hex.release_focus())
 	_background_hex.focus_exited.connect(_on_background_hex)
 	box.add_child(_pair(_background_swatch, _background_hex))
+	_page_modes = VariableModesControl.new(state, true)
+	_page_modes_box = _section(_page_section, "Variable modes", _page_modes.header_button)
+	_page_modes_box.add_child(_page_modes)
+	local_styles = LocalStylesSection.new()
+	_page_section.add_child(local_styles)
+	local_styles.setup(state)
+	local_styles.variables_requested.connect(open_variables)
+	local_styles.edit_requested.connect(func(id, anchor): style_editor.open(id, anchor))
 
 
 func _build_selection_section() -> void:
@@ -200,6 +307,7 @@ func _build_selection_section() -> void:
 	position_box.add_child(_pair(_number("x", "X"), _number("y", "Y")))
 	position_box.add_child(_constraints.row)
 	var turn_row := HBoxContainer.new()
+	_turn_row = turn_row
 	turn_row.add_theme_constant_override("separation", 8)
 	var rotation := _number("rotation", "", "rotation", -1.0e7, "°")
 	rotation.tooltip_text = "Rotation"
@@ -244,9 +352,12 @@ func _build_selection_section() -> void:
 	add_child(_blend_menu)
 	var appearance_buttons := HBoxContainer.new()
 	appearance_buttons.add_theme_constant_override("separation", 0)
+	_layer_modes = VariableModesControl.new(state, false)
+	appearance_buttons.add_child(_layer_modes.header_button)
 	appearance_buttons.add_child(_blend_button)
 	appearance_buttons.add_child(_visibility_button)
 	var appearance_box := _section(_selection_section, "Appearance", appearance_buttons)
+	_appearance_box = appearance_box
 	var opacity := _number("opacity", "", "opacity", 0.0, "%")
 	opacity.max_value = 100.0
 	_radius_field = _number("corner_radius", "", "radius", 0.0)
@@ -266,6 +377,8 @@ func _build_selection_section() -> void:
 	_shape_row = _pair(count, _ratio_field)
 	_shape_row.add_child(_ratio_spacer)
 	appearance_box.add_child(_shape_row)
+	appearance_box.add_child(_layer_modes)
+	_build_mask_row(appearance_box)
 	_clip_check = CheckBox.new()
 	_clip_check.text = "Clip content"
 	_clip_check.focus_mode = FOCUS_NONE
@@ -304,6 +417,8 @@ func _build_selection_section() -> void:
 	effects_section = EffectsSection.new()
 	_selection_section.add_child(effects_section)
 	effects_section.setup(state)
+	effects_section.style_requested.connect(func(anchor): _open_style_picker("effect_style_id", anchor))
+	effects_section.style_edit_requested.connect(func(id, anchor): style_editor.open(id, anchor))
 
 
 ## A Fill or Stroke section, in a margin with a separator under it like the
@@ -317,6 +432,9 @@ func _paint_section(key: String, title: String) -> PaintSection:
 	_selection_section.add_child(HSeparator.new())
 	section.picker_requested.connect(_open_picker)
 	section.char_edited.connect(_on_char_edited)
+	section.style_requested.connect(func(sec, anchor): _open_style_picker(sec.style_key(), anchor))
+	section.style_edit_requested.connect(func(id, anchor): style_editor.open(id, anchor))
+	section.paint_variable_requested.connect(_open_paint_variable)
 	return section
 
 
@@ -343,6 +461,31 @@ func _on_char_edited(fn: Callable, kind: String, merge: bool) -> void:
 	state.commit_props("Change fill", before, state.snapshot(before.keys()), true, merge)
 
 
+## A row with the mask type menu and a button that releases the mask.
+func _build_mask_row(box: VBoxContainer) -> void:
+	_mask_row = HBoxContainer.new()
+	_mask_row.add_theme_constant_override("separation", 6)
+	var icon := ToolbarButton.new("mask", "Mask", Vector2(24, 26))
+	icon.disabled = true
+	_mask_row.add_child(icon)
+	_mask_type = OptionButton.new()
+	_mask_type.focus_mode = FOCUS_NONE
+	_mask_type.size_flags_horizontal = SIZE_EXPAND_FILL
+	_mask_type.tooltip_text = "Mask type"
+	for entry in [[DesignNode.MASK_ALPHA, "Alpha mask"], [DesignNode.MASK_VECTOR, "Vector mask"], [DesignNode.MASK_LUMINANCE, "Luminance mask"]]:
+		_mask_type.add_item(entry[1])
+		_mask_type.set_item_metadata(_mask_type.item_count - 1, entry[0])
+	_mask_type.item_selected.connect(func(i):
+		if _updating:
+			return
+		state.set_props(state.selection.duplicate(), {"mask_type": _mask_type.get_item_metadata(i)}, "Change mask type"))
+	_mask_row.add_child(_mask_type)
+	var release := ToolbarButton.new("close", Commands.label("release_mask"), Vector2(26, 26))
+	release.pressed.connect(func(): state.release_mask())
+	_mask_row.add_child(release)
+	box.add_child(_mask_row)
+
+
 func _cap_menu(key: String, tooltip: String) -> OptionButton:
 	var menu := OptionButton.new()
 	menu.tooltip_text = tooltip
@@ -359,7 +502,17 @@ func _cap_menu(key: String, tooltip: String) -> OptionButton:
 
 
 func _build_typography_section() -> void:
-	_typography_box = _section(_selection_section, "Typography")
+	var type_buttons := HBoxContainer.new()
+	type_buttons.add_theme_constant_override("separation", 0)
+	_text_variable_button = ToolbarButton.new("variable", "Apply variable to text content", Vector2(24, 24))
+	_text_variable_button.pressed.connect(func():
+		_open_field_library(["text"], _text_variable_button.get_global_rect().position))
+	type_buttons.add_child(_text_variable_button)
+	_text_style_button = ToolbarButton.new("styles", "Text styles", Vector2(24, 24))
+	_text_style_button.pressed.connect(func(): _open_style_picker("text_style_id", _typography_box.get_global_rect().position))
+	type_buttons.add_child(_text_style_button)
+	_typography_box = _section(_selection_section, "Typography", type_buttons)
+	_build_text_style_row()
 	_family_button = DropdownField.new("Font family")
 	_family_button.pressed.connect(func(): _font_picker.open(_family_button, _family_button.text))
 	_typography_box.add_child(_family_button)
@@ -388,6 +541,7 @@ func _build_typography_section() -> void:
 	size_field.size_flags_horizontal = SIZE_SHRINK_END
 	var style_row := _pair(_style_button, size_field)
 	_typography_box.add_child(style_row)
+	_text_style_fields = [_family_button, style_row]
 
 	_line_height_field = LineHeightField.new("", "line_height")
 	_line_height_field.tooltip_text = "Line height"
@@ -395,7 +549,9 @@ func _build_typography_section() -> void:
 	_register_field(_line_height_field, "line_height")
 	var spacing := _number("letter_spacing", "", "letter_spacing", -1000.0, "%", 0.1)
 	spacing.tooltip_text = "Letter spacing"
-	_typography_box.add_child(_pair(_line_height_field, spacing))
+	var metrics_row := _pair(_line_height_field, spacing)
+	_typography_box.add_child(metrics_row)
+	_text_style_fields.append(metrics_row)
 
 	var align_row := HBoxContainer.new()
 	align_row.add_theme_constant_override("separation", 8)
@@ -640,11 +796,22 @@ func _refresh() -> void:
 	_refresh_queued = false
 	_updating = true
 	var nodes := state.get_selected_nodes()
+	_boolean_box.visible = state.can_boolean()
+	if _boolean_box.visible:
+		var op := _shown_boolean()
+		_boolean_button.icon_name = "boolean_" + op
+		_boolean_button.tooltip_text = "%s (%s)" % [Commands.label("boolean_" + op), Commands.shortcut_text("boolean_" + op)]
+		_boolean_button.active = state.selected_boolean_op() != ""
+		_boolean_button.soft_active = true
+		_boolean_button.queue_redraw()
 	_page_section.visible = nodes.is_empty()
 	_selection_section.visible = not nodes.is_empty()
 	component_section.refresh(nodes)
+	component_props_section.refresh(nodes)
 	if nodes.is_empty():
 		_title.text = "Page"
+		_page_modes.refresh()
+		_set_section_visible(_page_modes_box, not state.document.library.collections_with_modes().is_empty())
 		_background_swatch.color = state.document.background
 		if not _background_hex.has_focus():
 			_background_hex.text = _hex(state.document.background)
@@ -655,6 +822,8 @@ func _refresh() -> void:
 	_title.text = ("Arrow" if first.is_arrow() else DesignNode.type_label(first.type)) if nodes.size() == 1 else "%d layers" % nodes.size()
 	if nodes.size() == 1 and first.is_component():
 		_title.text = "Component"
+	elif nodes.size() == 1 and first.is_component_set():
+		_title.text = "Component set"
 	elif nodes.size() == 1 and first.is_instance():
 		_title.text = "Instance"
 	var editable := nodes.any(func(n): return not n.locked)
@@ -685,6 +854,22 @@ func _refresh() -> void:
 	_set_field("opacity", nodes, func(n): return n.opacity * 100.0)
 	_set_field("corner_radius", nodes, func(n): return n.corner_radius)
 	_radius_field.visible = nodes.all(func(n): return n.type in [DesignNode.TYPE_RECT, DesignNode.TYPE_POLYGON, DesignNode.TYPE_STAR] or n.is_frame())
+	# Sections and slices are plain regions: no turning, no appearance, and
+	# slices paint nothing at all.
+	var regions := nodes.any(func(n): return n.is_section() or n.is_slice())
+	var slices_only := nodes.all(func(n): return n.is_slice())
+	_turn_row.visible = not regions
+	_set_section_visible(_appearance_box, not regions)
+	effects_section.visible = not regions
+	var masks_only := nodes.all(func(n): return n.is_mask)
+	_mask_row.visible = masks_only
+	if masks_only:
+		var kinds := _distinct(nodes.map(func(n): return n.mask_type))
+		if kinds.size() == 1:
+			_mask_type.select(DesignNode.MASK_TYPES.find(kinds[0]))
+		else:
+			_mask_type.select(-1)
+			_mask_type.text = "Mixed"
 	var shapes_only := nodes.all(func(n): return n.type in [DesignNode.TYPE_POLYGON, DesignNode.TYPE_STAR])
 	var stars_only := nodes.all(func(n): return n.type == DesignNode.TYPE_STAR)
 	_shape_row.visible = shapes_only
@@ -701,15 +886,18 @@ func _refresh() -> void:
 
 	_refresh_typography(nodes)
 	_auto_layout.refresh(nodes)
+	_auto_layout.header_button.visible = not nodes.any(func(n): return n.is_section() or n.is_slice())
 	_constraints.refresh(nodes)
+	_layer_modes.refresh()
+	_refresh_bindings(nodes)
 
 	var lines_only := nodes.all(func(n): return n.type == DesignNode.TYPE_LINE)
 	# Groups have no paint of their own.
 	var groups_only := nodes.all(func(n): return n.is_group())
-	_set_section_visible(_fill_section, not lines_only and not groups_only)
+	_set_section_visible(_fill_section, not lines_only and not groups_only and not slices_only)
 	# Text has no stroke yet.
 	var text_only := nodes.all(func(n): return n.type == DesignNode.TYPE_TEXT)
-	_set_section_visible(_stroke_section, not groups_only and not text_only)
+	_set_section_visible(_stroke_section, not groups_only and not text_only and not regions)
 	# Text whose characters have their own colours, or text being edited,
 	# shows and changes the colours of its characters.
 	var char_colors := []
@@ -746,6 +934,17 @@ func _refresh_typography(nodes: Array) -> void:
 	if texts.is_empty():
 		return
 	var first: DesignNode = texts[0]
+	var sid: String = first.text_style_id
+	_text_style_id = sid if sid != "" and texts.all(func(n): return n.text_style_id == sid) and state.document.library.has_style(sid) and _session() == null else ""
+	_text_style_row.visible = _text_style_id != ""
+	for c in _text_style_fields:
+		c.visible = _text_style_id == ""
+	if _text_style_id != "":
+		_text_style_name.text = str(state.document.library.get_style(_text_style_id)["name"])
+	var text_bound := _common_binding(texts, "text")
+	_text_variable_button.active = text_bound != ""
+	_text_variable_button.tooltip_text = "Text content: " + str(state.document.library.get_variable(text_bound).get("name", "")) if text_bound != "" else "Apply variable to text content"
+	_text_variable_button.queue_redraw()
 	var families := _char_values("font_family")
 	_family_button.text = str(families[0]) if families.size() == 1 else "Mixed"
 	var weights := _char_values("font_weight")
@@ -1256,3 +1455,160 @@ func _end_blend_preview() -> void:
 func _choose_blend(blend: String) -> void:
 	_end_blend_preview()
 	state.set_props(state.get_editable_ids(), {"blend_mode": blend}, "Change blend mode")
+
+
+# --- Styles and variables ---------------------------------------------------
+
+func open_variables() -> void:
+	variables_window.open()
+
+
+func _build_text_style_row() -> void:
+	_text_style_row = HBoxContainer.new()
+	_text_style_row.add_theme_constant_override("separation", 2)
+	var field := PanelContainer.new()
+	field.size_flags_horizontal = SIZE_EXPAND_FILL
+	field.add_theme_stylebox_override("panel", UiTheme.box(UiTheme.FIELD, 5, 2, 1))
+	_text_style_row.add_child(field)
+	var inner := HBoxContainer.new()
+	field.add_child(inner)
+	var preview := Button.new()
+	preview.flat = true
+	preview.focus_mode = FOCUS_NONE
+	preview.custom_minimum_size = Vector2(24, 24)
+	preview.tooltip_text = "Edit style"
+	preview.draw.connect(func(): Icons.draw(preview, "txt:Ag", Rect2(4, 4, 16, 16), UiTheme.TEXT))
+	preview.pressed.connect(func(): style_editor.open(_text_style_id, _typography_box.get_global_rect().position))
+	inner.add_child(preview)
+	_text_style_name = Button.new()
+	_text_style_name.flat = true
+	_text_style_name.focus_mode = FOCUS_NONE
+	_text_style_name.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	_text_style_name.clip_text = true
+	_text_style_name.size_flags_horizontal = SIZE_EXPAND_FILL
+	_text_style_name.pressed.connect(func(): _open_style_picker("text_style_id", _typography_box.get_global_rect().position))
+	inner.add_child(_text_style_name)
+	var detach := ToolbarButton.new("unlink", "Detach style", Vector2(24, 24))
+	detach.pressed.connect(func(): state.detach_style("text_style_id"))
+	_text_style_row.add_child(detach)
+	_text_style_row.visible = false
+	_typography_box.add_child(_text_style_row)
+
+
+## Lets number fields take variables: each field binds the layer keys given.
+func _bind_fields() -> void:
+	for key in ["width", "height", "corner_radius", "opacity", "font_size", "letter_spacing", "paragraph_spacing"]:
+		_bindable(_fields[key], [key])
+	_bindable(_line_height_field, ["line_height"])
+	_bindable(_stroke_section.weight_field(), ["stroke_width"])
+	var auto: Dictionary = _auto_layout.fields
+	for key in ["layout_gap", "layout_counter_gap", "padding_left", "padding_top", "padding_right", "padding_bottom"]:
+		if auto.has(key):
+			_bindable(auto[key], [key])
+	if auto.has("padding_h"):
+		_bindable(auto["padding_h"], ["padding_left", "padding_right"])
+	if auto.has("padding_v"):
+		_bindable(auto["padding_v"], ["padding_top", "padding_bottom"])
+
+
+func _bindable(f: NumberField, keys: Array) -> void:
+	if f == null:
+		return
+	f.variable_key = keys[0]
+	_var_fields[f] = keys
+	f.variable_requested.connect(func(field): _open_field_library(_var_fields[field], field.get_global_rect().position))
+
+
+## The variable every node binds to `key`, or "".
+func _common_binding(nodes: Array, key: String) -> String:
+	if nodes.is_empty():
+		return ""
+	var first := str(nodes[0].bound_variables.get(key, ""))
+	if first == "" or not state.document.library.has_variable(first):
+		return ""
+	return first if nodes.all(func(n): return n.bound_variables.get(key, "") == first) else ""
+
+
+func _refresh_bindings(nodes: Array) -> void:
+	for f in _var_fields:
+		var keys: Array = _var_fields[f]
+		var ids := keys.map(func(k): return _common_binding(nodes, k))
+		var id: String = ids[0] if ids.all(func(i): return i == ids[0]) else ""
+		f.bound_name = DesignLibrary.leaf_name(state.document.library.get_variable(id)["name"]) if id != "" else ""
+		if id != "":
+			f.tooltip_text = "Variable: " + str(state.document.library.get_variable(id)["name"])
+
+
+## Opens the style list for `style_key` (with colour variables for fills
+## and strokes).
+func _open_style_picker(style_key: String, anchor: Vector2) -> void:
+	var kind := DesignLibrary.kind_for_key(style_key)
+	var nodes := state.get_selected_nodes()
+	var ids := nodes.map(func(n): return str(n.get(style_key)))
+	_pick_context = {"style_key": style_key}
+	if kind == DesignLibrary.KIND_PAINT:
+		_pick_context["paint_key"] = "strokes" if style_key == "stroke_style_id" else "fills"
+	library_picker.open({
+		"title": DesignLibrary.kind_label(kind) + " styles",
+		"style_kind": kind,
+		"variable_type": DesignLibrary.TYPE_COLOR if kind == DesignLibrary.KIND_PAINT else "",
+		"current": ids[0] if not ids.is_empty() and ids.all(func(i): return i == ids[0]) else "",
+		"linked": ids.any(func(i): return i != ""),
+		"can_create": not state.get_editable_ids().is_empty(),
+	}, anchor)
+
+
+## Opens the variable list for number or text fields that set `keys`.
+func _open_field_library(keys: Array, anchor: Vector2) -> void:
+	var nodes := state.get_selected_nodes()
+	_pick_context = {"field_keys": keys}
+	var current := _common_binding(nodes, keys[0])
+	library_picker.open({
+		"title": DesignLibrary.type_label(DesignLibrary.type_for_key(keys[0])) + " variables",
+		"variable_type": DesignLibrary.type_for_key(keys[0]),
+		"current": current,
+		"linked": nodes.any(func(n): return keys.any(func(k): return n.bound_variables.has(k))),
+	}, anchor)
+
+
+func _open_paint_variable(section: PaintSection, index: int, anchor: Vector2) -> void:
+	var stack := section.get_stack()
+	_pick_context = {"paint_key": section.key, "paint_index": index}
+	library_picker.open({
+		"title": "Color variables",
+		"variable_type": DesignLibrary.TYPE_COLOR,
+		"current": str(stack[index].get("variable", "")) if index < stack.size() else "",
+		"linked": index < stack.size() and stack[index].has("variable"),
+	}, anchor)
+
+
+func _on_library_picked(kind: String, id: String) -> void:
+	var ctx := _pick_context
+	if kind == "style" and ctx.has("style_key"):
+		state.apply_style(id, ctx["style_key"])
+	elif kind == "variable" and ctx.has("field_keys"):
+		for k in ctx["field_keys"]:
+			state.bind_variable(k, id)
+	elif kind == "variable" and ctx.has("paint_key"):
+		var index: int = ctx.get("paint_index", _section_for(ctx["paint_key"]).get_stack().size() - 1)
+		state.bind_paint_variable(ctx["paint_key"], index, id)
+
+
+func _on_library_detach() -> void:
+	var ctx := _pick_context
+	if ctx.has("paint_index"):
+		state.bind_paint_variable(ctx["paint_key"], ctx["paint_index"], "")
+	elif ctx.has("style_key"):
+		state.detach_style(ctx["style_key"])
+	elif ctx.has("field_keys"):
+		for k in ctx["field_keys"]:
+			state.unbind_variable(k)
+
+
+func _on_library_create() -> void:
+	var ctx := _pick_context
+	if not ctx.has("style_key"):
+		return
+	var id := state.create_style(ctx["style_key"])
+	if id != "":
+		style_editor.open(id, library_picker.position + Vector2i(LibraryPicker.WIDTH + 24, 0))

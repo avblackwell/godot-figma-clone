@@ -16,6 +16,9 @@ var export_settings: Array = []
 ## colour around the prototype.
 var prototype_device := "none"
 var prototype_background := Prototype.DEFAULT_PRESENT_BACKGROUND
+## Collection id -> mode id: the variable modes this page uses where they
+## differ from each collection's default (see DesignLibrary).
+var variable_modes := {}
 ## id -> DesignNode for this page.
 var by_id := {}
 ## Last canvas view on this page. Editor state, not saved to the file.
@@ -41,6 +44,7 @@ func to_dict() -> Dictionary:
 		"background": background.to_html(true),
 		"exports": export_settings.duplicate(true),
 		"prototype": prototype_dict(),
+		"variable_modes": variable_modes.duplicate(),
 		"nodes": node_dicts,
 	}
 
@@ -84,6 +88,7 @@ static func from_dict(data: Dictionary, taken: Dictionary) -> DesignPage:
 	page.background = DesignNode.parse_color(data.get("background", ""), DesignDocument.DEFAULT_BACKGROUND)
 	page.export_settings = DesignExporter.normalize_settings(data.get("exports", []))
 	page.apply_prototype_dict(data.get("prototype", {}))
+	page.variable_modes = DesignNode._string_map(data.get("variable_modes", {}))
 	var raw: Variant = data.get("nodes", [])
 	var renamed := {}
 	if raw is Array:
@@ -120,6 +125,7 @@ func duplicate_page(new_name: String) -> DesignPage:
 	copy.export_settings = export_settings.duplicate(true)
 	copy.prototype_device = prototype_device
 	copy.prototype_background = prototype_background
+	copy.variable_modes = variable_modes.duplicate()
 	var new_ids := {}
 	for node in nodes:
 		var n := node.clone_with_new_id()

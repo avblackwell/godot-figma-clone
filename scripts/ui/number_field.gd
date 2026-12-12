@@ -9,8 +9,12 @@ signal scrub_started
 signal value_scrubbed(value: float)
 ## Emitted when a typed value is submitted or when a scrub ends.
 signal value_committed(value: float)
+## The variable button (or a bound field) was clicked: the owner opens a
+## variable picker for `variable_key`.
+signal variable_requested(field: NumberField)
 
 const LABEL_WIDTH := 24.0
+const VARIABLE_BUTTON := 20.0
 
 var label_text := ""
 var icon_name := ""
@@ -21,6 +25,22 @@ var max_value := 1.0e7
 var suffix := ""
 var decimals := 2
 var mixed := false
+## Layer property this field can bind a variable to ("" when it cannot).
+## Such fields show a variable button on hover.
+var variable_key := "":
+	set(v):
+		variable_key = v
+		if is_inside_tree():
+			_apply_margins()
+## Name of the variable bound to the field, shown in place of the value.
+var bound_name := "":
+	set(v):
+		if bound_name == v:
+			return
+		bound_name = v
+		_refresh_text()
+		queue_redraw()
+var _hovered := false
 var _scrubbing := false
 var _scrub_value := 0.0
 
@@ -37,12 +57,30 @@ func _init(p_label := "", p_icon := "") -> void:
 
 
 func _ready() -> void:
-	if label_text != "" or icon_name != "":
-		for style_name in ["normal", "focus", "read_only"]:
-			var sb: StyleBox = get_theme_stylebox(style_name).duplicate()
-			sb.content_margin_left = LABEL_WIDTH
-			add_theme_stylebox_override(style_name, sb)
+	_apply_margins()
+	mouse_entered.connect(func():
+		_hovered = true
+		queue_redraw())
+	mouse_exited.connect(func():
+		_hovered = false
+		queue_redraw())
 	_refresh_text()
+
+
+func _apply_margins() -> void:
+	for style_name in ["normal", "focus", "read_only"]:
+		remove_theme_stylebox_override(style_name)
+		var sb: StyleBox = get_theme_stylebox(style_name).duplicate()
+		if label_text != "" or icon_name != "":
+			sb.content_margin_left = LABEL_WIDTH
+		if variable_key != "":
+			sb.content_margin_right = VARIABLE_BUTTON
+		add_theme_stylebox_override(style_name, sb)
+
+
+## Area of the variable button at the right end.
+func _variable_rect() -> Rect2:
+	return Rect2(Vector2(size.x - VARIABLE_BUTTON, 0), Vector2(VARIABLE_BUTTON, size.y))
 
 
 func set_value(v: float) -> void:
@@ -59,6 +97,9 @@ func set_mixed() -> void:
 
 
 func _refresh_text() -> void:
+	if bound_name != "":
+		text = bound_name
+		return
 	text = "Mixed" if mixed else format_number(value, decimals) + suffix
 
 
@@ -72,6 +113,14 @@ static func format_number(v: float, max_decimals := 2) -> String:
 
 func _draw() -> void:
 	var color := UiTheme.TEXT_SECONDARY if editable else UiTheme.TEXT_SECONDARY.lerp(Color.WHITE, 0.4)
+	if bound_name != "":
+		# The bound variable as a pill over the value area.
+		var left := LABEL_WIDTH - 4.0 if (label_text != "" or icon_name != "") else 3.0
+		var pill := Rect2(Vector2(left, 3), Vector2(size.x - left - (VARIABLE_BUTTON if variable_key != "" else 3.0), size.y - 6))
+		draw_style_box(UiTheme.box(Color(0, 0, 0, 0.06), 4), pill)
+	if variable_key != "" and editable and (_hovered or bound_name != ""):
+		var r := _variable_rect()
+		Icons.draw(self, "unlink" if bound_name != "" and _hovered else "variable", Rect2(r.position + Vector2(2, (r.size.y - 13) * 0.5), Vector2(13, 13)), UiTheme.TEXT if _hovered else color)
 	if icon_name != "":
 		Icons.draw(self, icon_name, Rect2(Vector2(6, (size.y - 13) * 0.5), Vector2(13, 13)), color)
 	elif label_text != "":
@@ -85,6 +134,11 @@ func _gui_input(event: InputEvent) -> void:
 	if not editable:
 		return
 	var has_label := label_text != "" or icon_name != ""
+	if variable_key != "" and event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.pressed \
+			and (_variable_rect().has_point(event.position) or (bound_name != "" and not (has_label and event.position.x < LABEL_WIDTH))):
+		variable_requested.emit(self)
+		accept_event()
+		return
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
 		if event.pressed and has_label and event.position.x < LABEL_WIDTH:
 			_scrubbing = true
@@ -119,7 +173,7 @@ func _commit_text() -> void:
 	if _scrubbing:
 		return
 	var source := text.strip_edges().trim_suffix(suffix).strip_edges()
-	if source == "" or source == "Mixed":
+	if source == "" or source == "Mixed" or (bound_name != "" and text == bound_name):
 		_refresh_text()
 		return
 	var expr := Expression.new()
