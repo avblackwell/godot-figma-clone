@@ -37,7 +37,7 @@ const FRAME_LABEL_GAP := 4.0
 const SNAP_DISTANCE := 5.0
 const GUIDE_COLOR := Color("#f2493a")
 
-enum Drag { NONE, PAN, MOVE, RESIZE, ROTATE, MARQUEE, CREATE, CREATE_TEXT, TEXT_SELECT }
+enum Drag { NONE, PAN, MOVE, RESIZE, ROTATE, MARQUEE, CREATE, CREATE_TEXT, TEXT_SELECT, PATH }
 
 const CARET_BLINK := 0.53
 const TEXT_SELECTION := Color(0.17, 0.55, 0.95, 0.28)
@@ -48,6 +48,8 @@ var zoom := 1.0
 var pan := Vector2.ZERO
 ## Called with each key event the canvas receives; returns true if handled.
 var shortcut_handler: Callable
+## Pen, pencil and point editing.
+var path_tools: PathTools
 var show_rulers := false:
 	set(v):
 		show_rulers = v
@@ -128,6 +130,7 @@ func setup(p_state: AppState) -> void:
 			_drop_session())
 	state.document.reset.connect(_drop_session)
 	state.document.current_page_changing.connect(end_text_edit)
+	path_tools = PathTools.new(self, state)
 
 
 func _ready() -> void:
@@ -169,6 +172,11 @@ func _set_alt_held(held: bool) -> void:
 
 func is_dragging() -> bool:
 	return _drag != Drag.NONE
+
+
+## Ends a pen path that is being drawn, keeping it.
+func finish_path_session() -> void:
+	path_tools.finish_pen(false)
 
 
 func set_space_held(held: bool) -> void:
@@ -286,6 +294,8 @@ func _gui_input(event: InputEvent) -> void:
 	elif event is InputEventKey:
 		if text_session and _text_key(event):
 			accept_event()
+		elif _drag != Drag.NONE and _drag != Drag.PATH:
+			return
 		elif shortcut_handler.is_valid() and shortcut_handler.call(event):
 			accept_event()
 
@@ -309,8 +319,14 @@ func _on_mouse_button(mb: InputEventMouseButton) -> void:
 					_begin(Drag.PAN, mb.position)
 				elif text_session and _text_press(mb):
 					return
+				elif path_tools.press(mb):
+					_begin(Drag.PATH, mb.position)
 				else:
 					_on_left_press(mb)
+			elif _drag == Drag.PATH:
+				_drag = Drag.NONE
+				path_tools.release(mb)
+				_update_cursor()
 			elif _drag != Drag.NONE:
 				_finish_drag()
 		MOUSE_BUTTON_RIGHT:
@@ -455,7 +471,11 @@ func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 	var pos := mm.position
 	_set_alt_held(mm.alt_pressed)
 	if _drag == Drag.NONE:
+		path_tools.hover(pos)
 		_update_hover(pos)
+		return
+	if _drag == Drag.PATH:
+		path_tools.drag(mm)
 		return
 	if _drag == Drag.PAN:
 		pan += pos - _last_screen
@@ -851,7 +871,7 @@ func _single_line_selected() -> DesignNode:
 
 
 func _handle_at(screen: Vector2) -> int:
-	if state == null or state.tool != AppState.Tool.MOVE or text_session:
+	if state == null or state.tool != AppState.Tool.MOVE or text_session or state.is_editing_path():
 		return -1
 	var ids := state.get_editable_ids()
 	if ids.is_empty():
@@ -1165,7 +1185,7 @@ func _frame_label_at(screen: Vector2) -> DesignNode:
 func _update_hover(pos: Vector2) -> void:
 	_hover_pos = pos
 	var id := ""
-	if state.tool == AppState.Tool.MOVE and not _space_held and text_session == null:
+	if state.tool == AppState.Tool.MOVE and not _space_held and text_session == null and not state.is_editing_path():
 		var node := _pick(pos)
 		if node and not (_is_see_through_frame(node) and _frame_label_at(pos) == null):
 			id = node.id
@@ -1181,7 +1201,7 @@ func _update_cursor(pos := Vector2(-1, -1)) -> void:
 	var shape := CURSOR_ARROW
 	if _drag == Drag.PAN or _space_held or (state and state.tool == AppState.Tool.HAND):
 		shape = CURSOR_DRAG
-	elif state and AppState.is_shape_tool(state.tool):
+	elif state and (AppState.is_shape_tool(state.tool) or path_tools.wants_crosshair()):
 		shape = CURSOR_CROSS
 	elif state and state.tool == AppState.Tool.TEXT:
 		shape = CURSOR_IBEAM
@@ -1277,6 +1297,8 @@ func _draw_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: Pac
 		for child in child_map.get(node.id, []):
 			_draw_tree(child, child_map, a, clip)
 		return
+	if node.is_vector():
+		_draw_vector(node, a, clip)
 	if node.type == DesignNode.TYPE_TEXT:
 		_draw_text(node, a, Color(0, 0, 0, 0), clip)
 		return
@@ -1357,6 +1379,41 @@ func _draw_frame_labels(roots: Array) -> void:
 		draw_string(font, r.position + Vector2(0, font.get_ascent(FRAME_LABEL_SIZE)), node.name, HORIZONTAL_ALIGNMENT_LEFT, r.size.x, FRAME_LABEL_SIZE, color, TextServer.JUSTIFICATION_NONE)
 
 
+func _draw_vector(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
+	var xf := node.get_transform()
+	var pts := xf * node.get_path_polyline()
+	if pts.size() < 2:
+		return
+	if node.fill.a > 0.0 and pts.size() >= 3:
+		# Open paths fill as if closed, like other design tools. Clipping a
+		# self-intersecting outline against nothing splits it into simple
+		# polygons that can be triangulated; ones inside another are holes.
+		var fill_color := _fade(node.fill, alpha)
+		var polys: Array = [pts]
+		if Geometry2D.triangulate_polygon(pts).is_empty():
+			polys = Geometry2D.merge_polygons(pts, PackedVector2Array())
+		for poly: PackedVector2Array in polys:
+			var is_hole := false
+			for other: PackedVector2Array in polys:
+				if other != poly and Geometry2D.is_point_in_polygon(poly[0], other):
+					is_hole = true
+			if is_hole:
+				continue
+			var parts: Array = [poly] if clip.is_empty() else Geometry2D.intersect_polygons(poly, clip)
+			for part: PackedVector2Array in parts:
+				if part.size() >= 3 and not Geometry2D.triangulate_polygon(part).is_empty():
+					draw_colored_polygon(part, fill_color)
+	if node.stroke.a > 0.0 and node.stroke_width > 0.0:
+		var color := _fade(node.stroke, alpha)
+		var line := _closed(pts) if node.path_closed else pts
+		var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
+		for piece: PackedVector2Array in pieces:
+			if piece.size() >= 2:
+				draw_polyline(piece, color, node.stroke_width, true)
+		if clip.is_empty() and node.stroke_width * zoom > 2.0:
+			# Round joins at vertices and round caps at the ends.
+			for p in xf * node.get_path_world_points():
+				draw_circle(p, node.stroke_width * 0.5, color, true, -1.0, true)
 ## Text is drawn in screen space at a font size close to its size on screen
 ## (FontLibrary.render_size), with a small scale making up the rest, so it is
 ## sharp at any zoom while glyphs land exactly where the layout puts them.
@@ -1424,6 +1481,8 @@ func _draw_overlay() -> void:
 		draw_rect(_bounds_to_screen(_text_rect), ACCENT, false, 1.0)
 	if text_session:
 		_draw_text_session()
+	if path_tools.is_active():
+		path_tools.draw_overlay()
 		return
 	var measured := get_measure_target()
 	if measured:
@@ -1610,7 +1669,8 @@ func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
 	var screen_pts := PackedVector2Array()
 	for p in pts:
 		screen_pts.append(world_to_screen(p))
-	screen_pts.append(screen_pts[0])
+	if not (node.is_vector() and not node.path_closed):
+		screen_pts.append(screen_pts[0])
 	draw_polyline(screen_pts, color, width, true)
 
 
