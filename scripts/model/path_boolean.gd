@@ -35,6 +35,8 @@ const SNAP := 1024.0
 const SIDE := 0.004
 const MIN_CURVE_STEPS := 6
 const MAX_CURVE_STEPS := 64
+## The closest a careful inside test looks beside a piece.
+const MIN_SIDE := 0.00002
 ## Rows of the bucket grid used to speed up inside tests.
 const BUCKETS := 64
 ## Result points closer than this are merged.
@@ -111,6 +113,14 @@ static func flatten_paths(paths: Array) -> Array:
 ## operand tidies it up: overlaps merge and self-crossings are resolved.
 static func combine(operands: Array, op: String) -> Dictionary:
 	var result := _combine(operands, op)
+	# A piece that runs a hair from another edge (a shape touching another
+	# at a point or along a tangent, as the rings of an Exclude result do)
+	# can be misjudged when the inside test looks past that edge. Looking
+	# only as far as the nearest other edge fixes that.
+	if not result["balanced"]:
+		var careful := _combine(operands, op, true)
+		if careful["balanced"]:
+			result = careful
 	# Crossings that land a hair apart can, after snapping, leave a piece
 	# misjudged and a ring unclosed. Moving everything by a tiny odd amount
 	# changes how points snap; the result is moved back.
@@ -119,7 +129,7 @@ static func combine(operands: Array, op: String) -> Dictionary:
 		attempt += 1
 		var shift := Vector2(0.000731, 0.000419) * attempt
 		var moved := operands.map(func(o): return transform_paths(o, Transform2D(0.0, shift)))
-		var retry := _combine(moved, op)
+		var retry := _combine(moved, op, true)
 		if retry["balanced"] or attempt == 3:
 			var back := Transform2D(0.0, -shift)
 			retry["paths"] = transform_paths(retry["paths"], back)
@@ -130,7 +140,7 @@ static func combine(operands: Array, op: String) -> Dictionary:
 	return result
 
 
-static func _combine(operands: Array, op: String) -> Dictionary:
+static func _combine(operands: Array, op: String, careful := false) -> Dictionary:
 	var curves := []
 	var edges := []
 	var by_operand := []
@@ -144,6 +154,7 @@ static func _combine(operands: Array, op: String) -> Dictionary:
 	for own in by_operand:
 		tests.append(_make_tester(own))
 	var pieces := _split_edges(edges)
+	var near := _piece_rows(pieces) if careful else {}
 	var kept := []
 	for e in pieces:
 		var a: Vector2 = e[0]
@@ -157,6 +168,8 @@ static func _combine(operands: Array, op: String) -> Dictionary:
 		# Look just beside the piece; short pieces (between crossings that
 		# lie close together) look closer, so the test stays beside them.
 		var side := clampf(length * 0.25, SIDE * 0.05, SIDE)
+		if careful:
+			side = minf(side, maxf(_nearest_other(near, e, m, side) * 0.45, MIN_SIDE))
 		var plus := _rule(op, tests, m + n * side)
 		var minus := _rule(op, tests, m - n * side)
 		if plus == minus:
@@ -186,6 +199,46 @@ static func _combine(operands: Array, op: String) -> Dictionary:
 		if line.size() >= 3:
 			polylines.append(line)
 	return {"paths": paths, "rings": polylines, "balanced": balanced}
+
+
+## Pieces bucketed by the rows of y they span, for _nearest_other().
+static func _piece_rows(pieces: Array) -> Dictionary:
+	var y0 := INF
+	var y1 := -INF
+	for e in pieces:
+		y0 = minf(y0, minf(e[0].y, e[1].y))
+		y1 = maxf(y1, maxf(e[0].y, e[1].y))
+	var count := clampi(pieces.size() / 4, 1, 4096)
+	var h := maxf((y1 - y0) / count, SIDE)
+	var rows := []
+	rows.resize(count)
+	for r in count:
+		rows[r] = []
+	for e in pieces:
+		var lo := clampi(floori((minf(e[0].y, e[1].y) - y0) / h), 0, count - 1)
+		var hi := clampi(floori((maxf(e[0].y, e[1].y) - y0) / h), 0, count - 1)
+		for r in range(lo, hi + 1):
+			rows[r].append(e)
+	return {"y0": y0, "h": h, "rows": rows}
+
+
+## Distance from `m` (the middle of piece `e`) to the nearest other piece
+## within `reach`, or `reach` when none is that close.
+static func _nearest_other(near: Dictionary, e: Array, m: Vector2, reach: float) -> float:
+	var rows: Array = near["rows"]
+	var lo := clampi(floori((m.y - reach - near["y0"]) / near["h"]), 0, rows.size() - 1)
+	var hi := clampi(floori((m.y + reach - near["y0"]) / near["h"]), 0, rows.size() - 1)
+	var best := reach
+	for r in range(lo, hi + 1):
+		for o in rows[r]:
+			if o == e:
+				continue
+			var a: Vector2 = o[0]
+			var b: Vector2 = o[1]
+			if minf(a.x, b.x) > m.x + best or maxf(a.x, b.x) < m.x - best:
+				continue
+			best = minf(best, Geometry2D.get_closest_point_to_segment(m, a, b).distance_to(m))
+	return best
 
 
 static func _rule(op: String, tests: Array, p: Vector2) -> bool:

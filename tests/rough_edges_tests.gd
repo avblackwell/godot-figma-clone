@@ -43,6 +43,7 @@ func run() -> void:
 	_test_group_rotation()
 	_test_turned_group_resize()
 	_test_snap_along()
+	_test_exclude_again()
 
 
 func run_ui() -> void:
@@ -241,3 +242,36 @@ func _test_soft_masks_ui() -> void:
 	check(canvas.effects._entries.has("mask:" + mask.id), "the canvas builds a mask pass for it")
 	main.queue_free()
 	await t.process_frame
+
+
+# --- Exclude results combined again -----------------------------------------
+
+func _circle(c: Vector2, r: float) -> Array:
+	return [ShapePaths.ellipse_path(Rect2(c - Vector2(r, r), Vector2(r, r) * 2.0))]
+
+
+func _area(result: Dictionary) -> float:
+	var total := 0.0
+	for p in PathBoolean.fill_polygons(result["rings"]):
+		var s := 0.0
+		for i in p.size():
+			s += p[i].cross(p[(i + 1) % p.size()])
+		total += absf(s) * 0.5
+	return total
+
+
+func _test_exclude_again() -> void:
+	# Two crossing circles excluded give two crescents that touch at the
+	# crossing points. A square touching one circle at a single point, then
+	# combined with that result, must give the same as excluding all three.
+	var cases := [
+		[_circle(Vector2(50, 10), 30), _circle(Vector2(30, 40), 30), [ShapePaths.rect_path(Rect2(60, 20, 30, 20), 0.0)]],
+		[_circle(Vector2(10, 50), 30), _circle(Vector2(20, 30), 20), _circle(Vector2(10, 50), 30)],
+	]
+	for i in cases.size():
+		var ops: Array = cases[i]
+		var first := PathBoolean.combine([ops[0], ops[1]], PathBoolean.OP_EXCLUDE)
+		var again := PathBoolean.combine([first["paths"], ops[2]], PathBoolean.OP_EXCLUDE)
+		var direct := PathBoolean.combine(ops, PathBoolean.OP_EXCLUDE)
+		var want := _area(direct)
+		check_near(_area(again), want, "an Exclude result combined again keeps its shape (case %d)" % (i + 1), 2.0 + want * 0.003)
