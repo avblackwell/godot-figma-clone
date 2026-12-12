@@ -69,6 +69,7 @@ func _run() -> void:
 	_test("masks, sections and slices", func(): load("res://tests/region_tests.gd").new(self).run())
 	_boolean_tests = load("res://tests/boolean_tests.gd").new(self)
 	_boolean_tests.run_unit()
+	_test("version history", func(): load("res://tests/version_tests.gd").new(self).run())
 	await _test_ui()
 	await _test_containers_ui()
 	await _test_text_ui()
@@ -96,6 +97,9 @@ func _run() -> void:
 	print("• masks, sections and slices UI")
 	await load("res://tests/region_tests.gd").new(self).run_ui()
 	await _boolean_tests.run_ui()
+	_current = "version history UI"
+	print("• version history UI")
+	await load("res://tests/version_tests.gd").new(self).run_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
 
