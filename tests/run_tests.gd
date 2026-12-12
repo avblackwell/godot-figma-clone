@@ -70,6 +70,7 @@ func _run() -> void:
 	await _test_path_ui()
 	await _test_export_ui()
 	_test("effects model and files", _test_effects_model)
+	_test("effects in exports", _test_effects_export)
 	await _test_effects_ui()
 	_current = "components UI"
 	print("• components UI")
@@ -3324,3 +3325,56 @@ func _test_effects_ui() -> void:
 	check(not canvas.effects._entries.has(a.id), "deleted layers free their effect chain")
 	main.queue_free()
 	await process_frame
+
+
+func _test_effects_export() -> void:
+	var doc := DesignDocument.new()
+	var card := _rect(0, 0, 100, 100)
+	card.fill = Color.WHITE
+	card.effects = [DesignEffect.normalize({"type": DesignEffect.DROP_SHADOW, "y": 10, "blur": 8, "color": "#00000080"})]
+	doc.add_node(card)
+	var target := DesignExporter.layer_target(doc, card)
+	var b: Rect2 = target["bounds"]
+	check(b.end.y > 100.0 + 10.0 and b.position.x < 0.0, "export bounds include the shadow (%s)" % b)
+	var svg := DesignExporter.to_svg(target)
+	check(svg.contains("feGaussianBlur"), "SVG has a blur filter for the shadow")
+	check(svg.contains("<mask"), "SVG masks the shadow out behind the layer")
+	var img := DesignExporter.render_image(target, 1.0)
+	var below := img.get_pixel(int(50 - b.position.x), int(108 - b.position.y))
+	check(below.a > 0.2, "PNG shows the shadow under the layer (alpha %s)" % below.a)
+	var inside := img.get_pixel(int(50 - b.position.x), int(50 - b.position.y))
+	check(inside.is_equal_approx(Color.WHITE), "the layer itself is drawn on top")
+
+	card.effects[0]["visible"] = false
+	var plain := DesignExporter.layer_target(doc, card)
+	check_eq(plain["bounds"], Rect2(0, 0, 100, 100), "hidden effects add nothing")
+	check(not DesignExporter.to_svg(plain).contains("filter"), "hidden effects are left out of the SVG")
+
+	# Every effect kind on a page, with ids kept unique.
+	card.effects = [
+		DesignEffect.normalize({"type": DesignEffect.INNER_SHADOW, "spread": 3}),
+		DesignEffect.normalize({"type": DesignEffect.DROP_SHADOW, "spread": -4}),
+		DesignEffect.normalize({"type": DesignEffect.DROP_SHADOW, "spread": 4, "show_behind": true}),
+	]
+	var glass := _rect(50, 50, 100, 100)
+	glass.fill = Color(1, 1, 1, 0.3)
+	glass.effects = [DesignEffect.normalize({"type": DesignEffect.BACKGROUND_BLUR, "blur": 10})]
+	doc.add_node(glass)
+	var blurred := _rect(200, 0, 50, 50)
+	blurred.effects = [DesignEffect.normalize({"type": DesignEffect.LAYER_BLUR, "blur": 6})]
+	doc.add_node(blurred)
+	var page_svg := DesignExporter.to_svg(DesignExporter.page_target(doc))
+	var re := RegEx.new()
+	re.compile('id="([^"]+)"')
+	var ids := {}
+	var dupes := 0
+	for m in re.search_all(page_svg):
+		if ids.has(m.get_string(1)):
+			dupes += 1
+		ids[m.get_string(1)] = true
+	check_eq(dupes, 0, "SVG ids are unique")
+	check(Image.new().load_svg_from_string(page_svg) == OK, "page with every effect rasterizes")
+	var page_img := DesignExporter.render_image(DesignExporter.page_target(doc), 1.0)
+	check(page_img != null, "page PNG renders")
+	# Background blur repaints the card under the glass.
+	check(page_svg.count('fill="#FFFFFF"') > 3, "background blur repaints what is underneath")
