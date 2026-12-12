@@ -11,7 +11,7 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 
 ## What works today
 
-- **Window chrome:** file tabs along the top (each tab is its own document with its own undo history; drag to reorder), a navigation rail on the left (Layers, Find), a file header with the main menu and file actions, Minimize UI (Shift + \\) and Show/Hide UI (Ctrl + \\), and side panels you can resize by dragging their inner edge.
+- **Window chrome:** a dark tab strip along the top with a Home tab (recent files with thumbnails, new and open) and one tab per open file (each its own document and undo history; hover to close, middle-click to close, drag to reorder, unsaved files marked with a dot), a navigation rail on the left (Layers, Find), a file header with the main menu and file actions, Minimize UI (Shift + \\) and Show/Hide UI (Ctrl + \\), and side panels you can resize by dragging their inner edge.
 - **Quick actions:** the Actions button in the tool bar, or Ctrl + K / Ctrl + /, opens a searchable list of every command.
 - **View options** in the zoom menu: pixel grid, rulers (Shift + R) and outline mode (Ctrl + Y).
 

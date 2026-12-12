@@ -272,6 +272,8 @@ func _test_ui() -> void:
 	_current = "editor UI"
 	print("• editor UI")
 	root.size = Vector2i(1440, 900)
+	RecentFiles.storage_path = "user://test_recent_files.json"
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(RecentFiles.storage_path))
 	var main: Control = load("res://main.tscn").instantiate()
 	root.add_child(main)
 	await process_frame
@@ -365,16 +367,31 @@ func _test_ui() -> void:
 	check_eq(main.workspaces.size(), 2, "Ctrl+N opens a second tab")
 	check(main.state != state, "the new tab has its own document")
 	check_eq(main.state.document.get_node_count(), 0, "new tab is empty")
-	main.open_path(path)
+	var copy_path := path.get_basename() + "_copy.gdesign"
+	DirAccess.copy_absolute(path, copy_path)
+	main.open_path(copy_path)
 	check_eq(main.workspaces.size(), 2, "opening reuses the untouched tab")
+	check_eq(main.current_index, 1, "the opened file is in the second tab")
 	check_eq(main.state.document.to_dict(), before, "reopened document matches")
 	main.open_path(path)
 	check_eq(main.current_index, 0, "opening an already open file switches to its tab")
+	check_eq(RecentFiles.list(), [path, copy_path], "recent files, most recent first")
 	main.close_tab(1)
 	await process_frame
 	check_eq(main.workspaces.size(), 1, "closing a clean tab")
 	check(main.state == state, "the first tab is active again")
+	main.show_home()
+	check(main.active() == null and main._home.visible, "Home shows the home view")
+	await process_frame
+	check_eq(main._home._grid.get_child_count(), 2, "home lists the recent files")
+	check(not _key(main, KEY_DELETE), "editing keys do nothing on Home")
+	main._select(0)
+	check(main.active().visible and not main._home.visible, "back to the file tab")
+	var tab_bar: FileTabBar = main._tabs
+	check_eq(tab_bar.tabs.size(), 1, "tab bar shows one tab")
 	DirAccess.remove_absolute(path)
+	DirAccess.remove_absolute(copy_path)
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(RecentFiles.storage_path))
 
 	# Alignment.
 	state.set_selection([rect.id, ellipse.id])

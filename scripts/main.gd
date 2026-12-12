@@ -22,7 +22,8 @@ var properties: PropertiesPanel:
 	get:
 		return active().properties
 
-var _tabs: TabBar
+var _tabs: FileTabBar
+var _home: HomeView
 var _stack: Control
 var _quick_actions: QuickActions
 var _file_dialog: FileDialog
@@ -56,40 +57,23 @@ func _build_ui() -> void:
 	root.add_theme_constant_override("separation", 0)
 	add_child(root)
 
-	var bar := PanelContainer.new()
-	var bar_style := UiTheme.box(UiTheme.TAB_BAR, 0, 8, 5)
-	bar.add_theme_stylebox_override("panel", bar_style)
-	root.add_child(bar)
-	var bar_row := HBoxContainer.new()
-	bar_row.add_theme_constant_override("separation", 6)
-	bar.add_child(bar_row)
-	_tabs = TabBar.new()
-	_tabs.tab_close_display_policy = TabBar.CLOSE_BUTTON_SHOW_ACTIVE_ONLY
-	_tabs.drag_to_rearrange_enabled = true
-	_tabs.clip_tabs = true
-	_tabs.max_tab_width = 220
-	_tabs.focus_mode = FOCUS_NONE
-	_tabs.size_flags_horizontal = SIZE_EXPAND_FILL
-	_tabs.tab_changed.connect(_on_tab_changed)
+	_tabs = FileTabBar.new()
+	_tabs.home_pressed.connect(show_home)
+	_tabs.tab_pressed.connect(_select)
 	_tabs.tab_close_pressed.connect(close_tab)
-	_tabs.active_tab_rearranged.connect(_on_tab_moved)
-	bar_row.add_child(_tabs)
-	var add := Button.new()
-	add.text = "+"
-	add.flat = true
-	add.focus_mode = FOCUS_NONE
-	add.tooltip_text = "New design file (%s)" % Commands.shortcut_text("new")
-	add.custom_minimum_size = Vector2(28, 28)
-	add.add_theme_color_override("font_color", Color(1, 1, 1, 0.7))
-	add.add_theme_color_override("font_hover_color", Color.WHITE)
-	add.add_theme_stylebox_override("hover", UiTheme.box(Color(1, 1, 1, 0.1), 6))
-	add.add_theme_font_size_override("font_size", 16)
-	add.pressed.connect(func(): new_tab())
-	bar_row.add_child(add)
+	_tabs.tab_moved.connect(_on_tab_moved)
+	_tabs.new_tab_pressed.connect(func(): new_tab())
+	root.add_child(_tabs)
 
 	_stack = Control.new()
 	_stack.size_flags_vertical = SIZE_EXPAND_FILL
 	root.add_child(_stack)
+	_home = HomeView.new()
+	_home.visible = false
+	_home.new_requested.connect(func(): new_tab())
+	_home.open_requested.connect(_show_open_dialog)
+	_home.file_chosen.connect(open_path)
+	_stack.add_child(_home)
 
 	_quick_actions = QuickActions.new()
 	_quick_actions.command_chosen.connect(run_command)
@@ -103,43 +87,50 @@ func new_tab() -> EditorWorkspace:
 	ws.visible = false
 	_stack.add_child(ws)
 	workspaces.append(ws)
-	_tabs.add_tab(ws.get_title())
-	ws.title_changed.connect(_on_workspace_title_changed.bind(ws))
+	ws.title_changed.connect(_refresh_tabs)
 	_select(workspaces.size() - 1)
 	return ws
 
 
 func _select(index: int) -> void:
-	if _tabs.current_tab != index:
-		_tabs.current_tab = index # emits tab_changed
-	else:
-		_on_tab_changed(index)
-
-
-func _on_tab_changed(index: int) -> void:
 	current_index = index
 	for i in workspaces.size():
 		workspaces[i].visible = i == index
-	_update_window_title()
+	_home.visible = index == -1
+	if index == -1:
+		_home.refresh()
+	_refresh_tabs()
 
 
-func _on_tab_moved(to_index: int) -> void:
-	var ws := workspaces[current_index]
-	workspaces.remove_at(current_index)
-	workspaces.insert(to_index, ws)
-	current_index = to_index
+func show_home() -> void:
+	_select(-1)
+
+
+func _on_tab_moved(from: int, to: int) -> void:
+	var ws := workspaces[from]
+	workspaces.remove_at(from)
+	workspaces.insert(to, ws)
+	if current_index == from:
+		current_index = to
+	elif from < current_index and to >= current_index:
+		current_index -= 1
+	elif from > current_index and to <= current_index:
+		current_index += 1
+	_refresh_tabs()
 
 
 func close_tab(index: int) -> void:
 	var ws := workspaces[index]
 	var close := func():
+		var was_current := index == current_index
 		workspaces.remove_at(index)
-		_tabs.remove_tab(index)
 		ws.queue_free()
 		if workspaces.is_empty():
-			new_tab()
+			show_home()
+		elif was_current:
+			_select(clampi(index, 0, workspaces.size() - 1))
 		else:
-			_select(clampi(_tabs.current_tab, 0, workspaces.size() - 1))
+			_select(current_index - (1 if index < current_index else 0))
 	if ws.state.is_dirty():
 		_select(index)
 		_confirm_discard(close, "%s has unsaved changes. Close it anyway?" % ws.get_title())
@@ -147,20 +138,20 @@ func close_tab(index: int) -> void:
 		close.call()
 
 
-func _on_workspace_title_changed(ws: EditorWorkspace) -> void:
-	var i := workspaces.find(ws)
-	if i < 0:
-		return
-	_tabs.set_tab_title(i, ws.get_title() + ("  •" if ws.state.is_dirty() else ""))
-	_tabs.set_tab_tooltip(i, ws.state.file_path if ws.state.file_path != "" else ws.get_title())
-	if i == current_index:
-		_update_window_title()
-
-
-func _update_window_title() -> void:
+func _refresh_tabs() -> void:
+	var items := []
+	for ws in workspaces:
+		items.append({
+			"title": ws.get_title(),
+			"dirty": ws.state.is_dirty(),
+			"tooltip": ws.state.file_path if ws.state.file_path != "" else ws.get_title(),
+		})
+	_tabs.set_tabs(items, current_index)
 	var ws := active()
 	if ws:
 		get_window().title = "%s%s – %s" % [ws.get_title(), " •" if ws.state.is_dirty() else "", APP_NAME]
+	else:
+		get_window().title = "Home – " + APP_NAME
 
 
 # --- Commands and shortcuts -------------------------------------------------
@@ -171,19 +162,22 @@ func run_command(command: String) -> void:
 			new_tab()
 		"open":
 			_show_open_dialog()
-		"save":
-			if state.file_path == "":
-				_show_save_dialog()
-			else:
+		"save", "save_as":
+			if active() == null:
+				return
+			if command == "save" and state.file_path != "":
 				_save_to(active(), state.file_path)
-		"save_as":
-			_show_save_dialog()
+			else:
+				_show_save_dialog()
 		"close_tab":
-			close_tab(current_index)
+			if active():
+				close_tab(current_index)
 		"next_tab":
-			_select((current_index + 1) % workspaces.size())
+			if not workspaces.is_empty():
+				_select((current_index + 1) % workspaces.size())
 		"previous_tab":
-			_select((current_index - 1 + workspaces.size()) % workspaces.size())
+			if not workspaces.is_empty():
+				_select((current_index - 1 + workspaces.size()) % workspaces.size())
 		"quick_actions":
 			_quick_actions.open_centered_in(Rect2(get_screen_position(), size))
 		"quit":
@@ -194,7 +188,8 @@ func run_command(command: String) -> void:
 				var msg := "%s has unsaved changes. Quit anyway?" % dirty[0].get_title() if dirty.size() == 1 else "%d files have unsaved changes. Quit anyway?" % dirty.size()
 				_confirm_discard(func(): get_tree().quit(), msg)
 		_:
-			active().run_command(command)
+			if active():
+				active().run_command(command)
 
 
 ## Keyboard shortcuts, for keys the canvas receives and keys no focused
@@ -202,6 +197,12 @@ func run_command(command: String) -> void:
 func handle_shortcut(event: InputEvent) -> bool:
 	var k := event as InputEventKey
 	if k == null:
+		return false
+	if active() == null:
+		var cmd := Commands.for_event(k) if k.pressed else ""
+		if cmd in ["new", "open", "next_tab", "previous_tab", "quit", "quick_actions"]:
+			run_command(cmd)
+			return true
 		return false
 	if k.keycode == KEY_SPACE and not k.is_command_or_control_pressed():
 		canvas.set_space_held(k.pressed)
@@ -285,6 +286,7 @@ func _on_file_selected(path: String) -> void:
 func open_path(path: String) -> void:
 	for i in workspaces.size():
 		if workspaces[i].state.file_path == path:
+			RecentFiles.add(path)
 			_select(i)
 			return
 	var ws := active() if active() and active().is_pristine() else new_tab()
@@ -292,13 +294,16 @@ func open_path(path: String) -> void:
 	if err != OK:
 		_show_error("Could not open %s (%s)." % [path.get_file(), error_string(err)])
 		return
-	ws.canvas.zoom_to_fit()
+	RecentFiles.add(path)
+	ws.canvas.zoom_to_fit.call_deferred()
 
 
 func _save_to(ws: EditorWorkspace, path: String) -> void:
 	var err := ws.state.save_file(path)
 	if err != OK:
 		_show_error("Could not save %s (%s)." % [path.get_file(), error_string(err)])
+		return
+	RecentFiles.add(path)
 
 
 func _show_error(message: String) -> void:

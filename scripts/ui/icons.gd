@@ -112,13 +112,21 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			_stroke_rect(ci, Rect2(p.call(2, 5), Vector2(12, 6) * s), color, w)
 			for xx in [5.0, 8.0, 11.0]:
 				ci.draw_line(p.call(xx, 5), p.call(xx, 7.5), color, w, true)
+		"home":
+			ci.draw_polyline(PackedVector2Array([p.call(2.5, 7.5), p.call(8, 2.8), p.call(13.5, 7.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(4, 6.5), p.call(4, 13.5), p.call(12, 13.5), p.call(12, 6.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(6.7, 13.5), p.call(6.7, 9.7), p.call(9.3, 9.7), p.call(9.3, 13.5)]), color, w, true)
+		"file":
+			_stroke_round(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), color, w, 2.5 * s)
+			ci.draw_circle(p.call(10, 6), 1.3 * s, color)
+			ci.draw_line(p.call(5.5, 10.5), p.call(8.5, 7.8), color, w, true)
 		"close":
 			ci.draw_line(p.call(4.5, 4.5), p.call(11.5, 11.5), color, w, true)
 			ci.draw_line(p.call(11.5, 4.5), p.call(4.5, 11.5), color, w, true)
 
 
-static func _stroke_round(ci: CanvasItem, r: Rect2, color: Color, width: float) -> void:
-	var rad := minf(r.size.x, r.size.y) * 0.5
+static func _stroke_round(ci: CanvasItem, r: Rect2, color: Color, width: float, radius := -1.0) -> void:
+	var rad := minf(r.size.x, r.size.y) * 0.5 if radius < 0.0 else radius
 	var pts := PackedVector2Array()
 	var centers := [r.position + Vector2(rad, rad), Vector2(r.end.x - rad, r.position.y + rad), r.end - Vector2(rad, rad), Vector2(r.position.x + rad, r.end.y - rad)]
 	var starts := [PI, PI * 1.5, 0.0, PI * 0.5]
