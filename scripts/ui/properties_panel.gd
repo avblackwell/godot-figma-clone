@@ -5,9 +5,11 @@ extends VBoxContainer
 ##
 ## X/Y/W/H describe the selection's bounding box, so they work the same for
 ## one layer or many. X and Y are measured from the parent frame's top-left
-## corner when the selection sits inside one. Number fields scrub live and
-## commit one undo step. Moving or resizing a frame or group carries its
-## children along (see AppState.transform_subtrees).
+## corner when the selection sits inside one. For a single rotated or flipped
+## layer they describe the layer's own box instead: X/Y is where its top-left
+## corner ended up and W/H its unrotated size. Number fields scrub live and
+## commit one undo step. Moving, resizing or rotating a frame or group carries
+## its children along (see AppState.transform_subtrees).
 
 var state: AppState
 var _title: Label
@@ -174,6 +176,20 @@ func _build_selection_section() -> void:
 		_align_buttons.append(b)
 	position_box.add_child(align_group)
 	position_box.add_child(_pair(_number("x", "X"), _number("y", "Y")))
+	var turn_row := HBoxContainer.new()
+	turn_row.add_theme_constant_override("separation", 8)
+	var rotation := _number("rotation", "", "rotation", -1.0e7, "°")
+	rotation.tooltip_text = "Rotation"
+	turn_row.add_child(rotation)
+	var buttons := HBoxContainer.new()
+	buttons.add_theme_constant_override("separation", 2)
+	buttons.size_flags_horizontal = SIZE_EXPAND_FILL
+	for entry in [["rotate_90", "Rotate 90° right"], ["flip_horizontal", "Flip horizontal"], ["flip_vertical", "Flip vertical"]]:
+		var button := ToolbarButton.new(entry[0], entry[1], Vector2(28, 28))
+		button.pressed.connect(_on_turn_button.bind(entry[0]))
+		buttons.add_child(button)
+	turn_row.add_child(buttons)
+	position_box.add_child(turn_row)
 
 	var layout_box := _section(_selection_section, "Layout")
 	var size_row := _pair(_number("width", "W", "", 0.0), _number("height", "H", "", 0.0))
@@ -262,11 +278,14 @@ func _refresh() -> void:
 	_visibility_button.queue_redraw()
 
 	var bounds := state.get_selection_bounds(false)
+	if nodes.size() == 1 and first.is_transformed():
+		bounds = Rect2(first.get_origin(), first.size)
 	var origin := _coordinate_origin()
 	_fields["x"].set_value(bounds.position.x - origin.x)
 	_fields["y"].set_value(bounds.position.y - origin.y)
 	_fields["width"].set_value(bounds.size.x)
 	_fields["height"].set_value(bounds.size.y)
+	_set_field("rotation", nodes, func(n): return n.get_rotation_degrees())
 	_set_field("opacity", nodes, func(n): return n.opacity * 100.0)
 	_set_field("corner_radius", nodes, func(n): return n.corner_radius)
 	_radius_field.visible = nodes.all(func(n): return n.type == DesignNode.TYPE_RECT or n.is_frame())
@@ -383,6 +402,14 @@ func _on_field_committed(value: float, key: String) -> void:
 ## (the selected layers and their descendants).
 func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 	var roots := before.keys().filter(func(id): return state.is_selected(id))
+	if key == "rotation":
+		return _compute_rotation(before, roots, value)
+	if roots.size() == 1 and key in ["x", "y", "width", "height"]:
+		var id: String = roots[0]
+		var node := DesignNode.from_dict(before[id])
+		if node and node.is_transformed():
+			var own := _compute_own_box(before[id], node, key, value + (_coordinate_origin().x if key == "x" else _coordinate_origin().y if key == "y" else 0.0))
+			return AppState.transform_subtrees(before, {id: own})
 	var bounds := AppState.snapshot_bounds(before, roots)
 	var target := bounds
 	var origin := _coordinate_origin()
@@ -420,6 +447,68 @@ func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 					d[paint] = c.to_html(true)
 		after[id] = d
 	return after
+
+
+## Sets each selected layer's angle, turning it about its own centre together
+## with its descendants.
+func _compute_rotation(before: Dictionary, roots: Array, value: float) -> Dictionary:
+	var after := before.duplicate(true)
+	for root in roots:
+		var node := DesignNode.from_dict(before[root])
+		var delta := DesignNode.normalize_degrees(value - node.get_rotation_degrees())
+		var subtree := {root: before[root]}
+		for id in before:
+			if _is_inside(before, id, root):
+				subtree[id] = before[id]
+		after.merge(AppState.rotate_snapshot(subtree, node.get_bounds().get_center(), delta), true)
+	return after
+
+
+static func _is_inside(snap: Dictionary, id: String, ancestor: String) -> bool:
+	var parent := str(snap[id].get("parent_id", ""))
+	while parent != "" and snap.has(parent):
+		if parent == ancestor:
+			return true
+		parent = str(snap[parent].get("parent_id", ""))
+	return false
+
+
+## X/Y/W/H for one rotated layer: X/Y move its turned top-left corner, W/H
+## resize its own box while that corner stays put.
+func _compute_own_box(data: Dictionary, node: DesignNode, key: String, value: float) -> Dictionary:
+	var d := data.duplicate()
+	var origin := node.get_origin()
+	match key:
+		"x", "y":
+			var shift := Vector2(value - origin.x, 0.0) if key == "x" else Vector2(0.0, value - origin.y)
+			d["x"] = node.position.x + shift.x
+			d["y"] = node.position.y + shift.y
+		"width", "height":
+			var new_size := node.size
+			if key == "width":
+				new_size.x = maxf(value, 0.0)
+				if _keep_ratio and node.size.x > 0.0:
+					new_size.y = node.size.y * new_size.x / node.size.x
+			else:
+				new_size.y = maxf(value, 0.0)
+				if _keep_ratio and node.size.y > 0.0:
+					new_size.x = node.size.x * new_size.y / node.size.y
+			var center := node.get_transform() * (node.position + new_size * 0.5)
+			d["x"] = center.x - new_size.x * 0.5
+			d["y"] = center.y - new_size.y * 0.5
+			d["width"] = new_size.x
+			d["height"] = new_size.y
+	return d
+
+
+func _on_turn_button(command: String) -> void:
+	match command:
+		"rotate_90":
+			state.rotate_selected(-90.0, "Rotate 90° right")
+		"flip_horizontal":
+			state.flip_selected(true)
+		"flip_vertical":
+			state.flip_selected(false)
 
 
 func _on_paint_toggle(key: String) -> void:

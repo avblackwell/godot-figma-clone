@@ -88,6 +88,26 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			ci.draw_line(p.call(3, 8), p.call(13, 8), color, 1.6 * s, true)
 			ci.draw_line(p.call(3, 12.5), p.call(13, 12.5), color, 2.6 * s, true)
 
+		"rotation":
+			# An angle: two rays from a corner with an arc between them.
+			ci.draw_polyline(PackedVector2Array([p.call(13, 3.5), p.call(3, 12.5), p.call(13.5, 12.5)]), color, w, true)
+			ci.draw_arc(p.call(3, 12.5), 6.0 * s, -PI * 0.23, 0.0, 10, color, w, true)
+		"rotate_90":
+			# Three quarters of a circle turning clockwise, ending in an arrow head.
+			ci.draw_arc(p.call(8, 8.5), 4.5 * s, -PI * 0.5, PI, 24, color, w, true)
+			ci.draw_colored_polygon(PackedVector2Array([p.call(3.5, 5.0), p.call(5.7, 9.0), p.call(1.3, 9.0)]), color)
+		"flip_horizontal", "flip_vertical":
+			# Two mirrored triangles either side of a dashed axis.
+			var tri_a := [Vector2(7, 3.5), Vector2(7, 12.5), Vector2(2.5, 12.5)]
+			var tri_b := [Vector2(9, 3.5), Vector2(9, 12.5), Vector2(13.5, 12.5)]
+			var axis := [Vector2(8, 1.5), Vector2(8, 14.5)]
+			var map := func(v: Vector2) -> Vector2:
+				return p.call(v.x, v.y) if icon == "flip_horizontal" else p.call(v.y, v.x)
+			var a := PackedVector2Array(tri_a.map(map))
+			a.append(a[0])
+			ci.draw_polyline(a, color, w, true)
+			ci.draw_colored_polygon(PackedVector2Array(tri_b.map(map)), color)
+			ci.draw_dashed_line(map.call(axis[0]), map.call(axis[1]), color, 0.9 * s, 1.6 * s)
 		"align_left", "align_hcenter", "align_right":
 			var x: float = {"align_left": 3.0, "align_hcenter": 8.0, "align_right": 13.0}[icon]
 			ci.draw_line(p.call(x, 2.5), p.call(x, 13.5), color, w, true)
