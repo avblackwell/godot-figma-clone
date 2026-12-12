@@ -9,8 +9,10 @@ extends Window
 ## Gradient or Image), then for colours: the gradient kind with flip and
 ## rotate, the stop strip, a colour picker for the solid colour or the
 ## selected stop, hex and opacity, and a list of stops; for images: the scale
-## mode, tile scale, rotation, a preview and buttons to replace the image or
-## adjust its crop. Colour changes come out as a whole new paint through
+## mode, tile scale, rotation, a preview, buttons to replace the image or
+## adjust its crop, and sliders for exposure, contrast, saturation,
+## temperature, tint, highlights and shadows (which, like colours, edit the
+## paint itself). Colour changes come out as a whole new paint through
 ## paint_changed; image settings come out as their own signals, since some
 ## depend on each layer's size. PropertiesPanel turns both into edits.
 
@@ -22,6 +24,9 @@ signal image_scale_committed(percent: float)
 signal image_rotate_requested
 signal image_choose_requested
 signal image_crop_requested
+## An adjustment slider started a change: the next paint_changed begins a
+## new undo step, and the ones after it while dragging merge into it.
+signal adjust_started
 
 const WIDTH := 248
 
@@ -47,6 +52,11 @@ var _image_preview: TextureRect
 var _image_empty: Label
 var _image_choose: Button
 var _image_crop: Button
+var _adjust_box: VBoxContainer
+var _adjust_reset: ToolbarButton
+## Adjustment key -> AdjustmentSlider / value Label.
+var _adjust_sliders := {}
+var _adjust_values := {}
 var _gradient_row: HBoxContainer
 var _kind: OptionButton
 var _bar: GradientBar
@@ -235,6 +245,72 @@ func _build_image_page() -> void:
 	_image_crop.tooltip_text = "Move and scale the image inside the layer (or double-click the layer)"
 	_image_crop.pressed.connect(func(): image_crop_requested.emit())
 	buttons.add_child(_image_crop)
+	_build_adjustments()
+
+
+func _build_adjustments() -> void:
+	_adjust_box = VBoxContainer.new()
+	_adjust_box.add_theme_constant_override("separation", 0)
+	_image_page.add_child(_adjust_box)
+	_adjust_box.add_child(HSeparator.new())
+	var header := _row(_adjust_box, 12, 6, 6, 2)
+	var title_label := Label.new()
+	title_label.text = "Adjustments"
+	title_label.theme_type_variation = "SectionLabel"
+	title_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	header.add_child(title_label)
+	_adjust_reset = ToolbarButton.new("reset", "Reset adjustments", Vector2(24, 24))
+	_adjust_reset.pressed.connect(func():
+		adjust_started.emit()
+		paint.erase("filters")
+		_emit()
+		_show_adjustments())
+	header.add_child(_adjust_reset)
+	var list := _margin(_adjust_box, 12, 0, 12, 10)
+	var rows := VBoxContainer.new()
+	rows.add_theme_constant_override("separation", 2)
+	list.add_child(rows)
+	for key in ImagePaint.ADJUSTMENTS:
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 8)
+		var label := Label.new()
+		label.text = ImagePaint.ADJUSTMENT_LABELS[key]
+		label.custom_minimum_size = Vector2(78, 0)
+		row.add_child(label)
+		var slider := AdjustmentSlider.new()
+		slider.edit_started.connect(func(): adjust_started.emit())
+		slider.value_changed.connect(_on_adjust.bind(key))
+		row.add_child(slider)
+		var value := Label.new()
+		value.theme_type_variation = "SecondaryLabel"
+		value.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		value.custom_minimum_size = Vector2(30, 0)
+		row.add_child(value)
+		rows.add_child(row)
+		_adjust_sliders[key] = slider
+		_adjust_values[key] = value
+
+
+func _show_adjustments() -> void:
+	var filters := Paint.get_filters(paint)
+	for key in ImagePaint.ADJUSTMENTS:
+		var v := float(filters.get(key, 0.0))
+		_adjust_sliders[key].set_value(v)
+		_adjust_values[key].text = str(roundi(v * 100.0))
+	_adjust_reset.disabled = filters.is_empty()
+
+
+func _on_adjust(v: float, key: String) -> void:
+	var filters := Paint.get_filters(paint)
+	filters[key] = v
+	filters = ImagePaint.normalize_filters(filters)
+	if filters.is_empty():
+		paint.erase("filters")
+	else:
+		paint["filters"] = filters
+	_adjust_values[key].text = str(roundi(v * 100.0))
+	_adjust_reset.disabled = filters.is_empty()
+	_emit()
 
 
 func _action(text: String) -> Button:
@@ -320,6 +396,8 @@ func show_paint(p_paint: Dictionary, p_stop: int, image_info := {}) -> void:
 		_image_scale.set_value(float(paint.get("scale", 1.0)) * 100.0)
 		_image_crop.visible = tex != null
 		_image_choose.text = "Choose image…" if tex == null else "Replace image…"
+		_adjust_box.visible = tex != null
+		_show_adjustments()
 		_updating = false
 		reset_size.call_deferred()
 		return
