@@ -58,6 +58,12 @@ static func table() -> Dictionary:
 			"frame_selection": ["Frame selection", c | a | KEY_G],
 			"group": ["Group selection", c | KEY_G],
 			"ungroup": ["Ungroup", c | s | KEY_G],
+			"create_component": ["Create component", c | a | KEY_K],
+			"create_multiple_components": ["Create multiple components", 0],
+			"detach_instance": ["Detach instance", c | a | KEY_B],
+			"reset_overrides": ["Reset all changes", 0],
+			"go_to_main": ["Go to main component", 0],
+			"assets": ["Assets", 0],
 			"select_children": ["Select children", KEY_ENTER],
 			"select_parent": ["Select parent", s | KEY_ENTER],
 			"align_left": ["Align left", a | KEY_A],
@@ -173,6 +179,8 @@ static func for_event(k: InputEventKey) -> String:
 			KEY_F:
 				return "find"
 			KEY_K:
+				if alt:
+					return "create_component"
 				return "tool_image" if shift else "quick_actions"
 			KEY_SLASH:
 				return "quick_actions"
@@ -193,7 +201,7 @@ static func for_event(k: InputEventKey) -> String:
 			KEY_L:
 				return "toggle_lock" if shift else ""
 			KEY_B:
-				return "text_bold"
+				return "detach_instance" if alt else "text_bold"
 			KEY_I:
 				return "text_italic"
 			KEY_PERIOD, KEY_GREATER:
