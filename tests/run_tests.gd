@@ -23,6 +23,11 @@ func _run() -> void:
 	_test("layer ordering commands", _test_ordering)
 	_test("clipboard and duplicate", _test_clipboard)
 	_test("bounds mapping", _test_map_props)
+	_test("document pages", _test_document_pages)
+	_test("pages save and load", _test_page_files)
+	_test("page editing with undo", _test_page_undo)
+	_test("undo follows the page an edit was made on", _test_cross_page_undo)
+	_test("pages keep frames and groups", _test_page_hierarchy)
 	_test("hierarchy in the document", _test_hierarchy_model)
 	_test("files keep the hierarchy", _test_hierarchy_files)
 	_test("group, frame and ungroup", _test_group_ungroup)
@@ -239,6 +244,156 @@ func _test_map_props() -> void:
 	check_eq(Vector2(m["width"], m["height"]), Vector2(100, 25), "size scaled")
 
 
+func _test_document_pages() -> void:
+	var doc := DesignDocument.new()
+	check_eq(doc.get_page_count(), 1, "new document has one page")
+	check_eq(doc.current_page.name, "Page 1", "first page is named")
+	var first := doc.current_page
+	var a := _rect(0, 0, 10, 10)
+	doc.add_node(a)
+	var second := DesignPage.create(doc.next_page_name())
+	check_eq(second.name, "Page 2", "next page name")
+	doc.add_page(second)
+	check_eq(doc.current_page, first, "adding a page does not open it")
+	doc.set_current_page(second.id)
+	check_eq(doc.get_node_count(), 0, "new page has no layers")
+	check(not doc.has_node_id(a.id), "layers of other pages are not on this one")
+	var b := _rect(0, 0, 5, 5)
+	doc.add_node(b)
+	doc.background = Color.BLACK
+	doc.set_current_page(first.id)
+	check_eq(doc.get_order(), [a.id], "first page keeps its layers")
+	check_eq(doc.background, DesignDocument.DEFAULT_BACKGROUND, "each page has its own background")
+	check_eq(doc.find_page_of(b.id), second, "find_page_of")
+	doc.set_page_order([second.id, first.id])
+	check_eq(doc.get_page_order(), [second.id, first.id], "pages reorder")
+	check_eq(doc.remove_page(first.id), 1, "remove returns the old index")
+	check_eq(doc.current_page, second, "removing the open page opens a neighbour")
+	check_eq(doc.remove_page(second.id), -1, "the last page cannot be removed")
+	doc.clear()
+	check_eq(doc.get_page_count(), 1, "clear leaves one empty page")
+
+
+func _test_page_files() -> void:
+	var doc := DesignDocument.new()
+	doc.add_node(_rect(0, 0, 10, 10))
+	var p2 := DesignPage.create("Icons")
+	p2.background = Color("#101010")
+	doc.add_page(p2)
+	doc.set_current_page(p2.id)
+	doc.add_node(_rect(1, 2, 3, 4))
+	var path := "user://test_pages.gdesign"
+	check_eq(doc.save_to_file(path), OK, "save with pages")
+	var loaded := DesignDocument.new()
+	check_eq(loaded.load_from_file(path), OK, "load with pages")
+	check_eq(loaded.to_dict(), doc.to_dict(), "pages round trip")
+	check_eq(loaded.current_page.name, "Icons", "the open page is remembered")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+	# A file saved before pages existed opens as one page.
+	var legacy := {
+		"format": DesignDocument.FORMAT, "version": 1, "background": "#202020ff",
+		"nodes": [_rect(0, 0, 10, 10).to_dict(), _rect(5, 5, 10, 10).to_dict()],
+	}
+	check_eq(loaded.load_dict(legacy), OK, "version 1 file opens")
+	check_eq(loaded.get_page_count(), 1, "version 1 file has one page")
+	check_eq(loaded.current_page.name, "Page 1", "version 1 page is named")
+	check_eq(loaded.get_node_count(), 2, "version 1 layers are kept")
+	check_eq(loaded.background, Color("#202020"), "version 1 background is kept")
+
+	# Layer ids repeated across pages are made unique.
+	var shared := _rect(0, 0, 1, 1).to_dict()
+	var dup := {"format": DesignDocument.FORMAT, "version": 2, "pages": [
+		{"id": "p", "name": "A", "nodes": [shared]},
+		{"id": "p", "name": "", "nodes": [shared]},
+	]}
+	check_eq(loaded.load_dict(dup), OK, "file with repeated ids opens")
+	check(loaded.pages[0].id != loaded.pages[1].id, "page ids made unique")
+	check(loaded.pages[0].nodes[0].id != loaded.pages[1].nodes[0].id, "layer ids made unique across pages")
+	check_eq(loaded.pages[1].name, "Page 2", "unnamed page gets a name")
+	check_eq(loaded.load_dict({"format": DesignDocument.FORMAT, "version": 2, "pages": []}), OK, "empty page list opens")
+	check_eq(loaded.get_page_count(), 1, "empty page list becomes one page")
+	check_eq(loaded.load_dict({"format": DesignDocument.FORMAT, "version": 2, "pages": "x"}), ERR_INVALID_DATA, "bad page list rejected")
+
+
+func _test_page_undo() -> void:
+	var s := _state()
+	var first := s.document.current_page.id
+	var a := _rect(0, 0, 10, 10)
+	s.add_new_nodes([a], "Add")
+	var second := s.add_page()
+	check_eq(s.document.get_page_count(), 2, "page added")
+	check_eq(s.document.current_page.id, second, "new page is opened")
+	check(s.selection.is_empty(), "new page starts with nothing selected")
+	s.switch_page(first)
+	check_eq(s.selection, [a.id], "selection is restored when returning to a page")
+	s.undo_redo.undo()
+	check_eq(s.document.get_page_count(), 1, "add page undone")
+	check_eq(s.document.current_page.id, first, "undo returns to the previous page")
+	s.undo_redo.redo()
+	check_eq(s.document.get_page_count(), 2, "add page redone")
+
+	s.rename_page(second, "  Drafts ")
+	check_eq(s.document.get_page(second).name, "Drafts", "rename trims")
+	s.rename_page(second, "   ")
+	check_eq(s.document.get_page(second).name, "Drafts", "blank rename is ignored")
+	s.undo_redo.undo()
+	check_eq(s.document.get_page(second).name, "Page 2", "rename undone")
+
+	var copy := s.duplicate_page(first)
+	check_eq(s.document.get_page_order(), [first, copy, second], "duplicate goes right after the original")
+	check_eq(s.document.current_page.name, "Page 1 copy", "duplicate is opened and named")
+	check_eq(s.document.get_node_count(), 1, "duplicate copies layers")
+	check(s.document.nodes[0].id != a.id, "duplicated layers get new ids")
+	s.move_page(copy, 3)
+	check_eq(s.document.get_page_order(), [first, second, copy], "move page to the end")
+	s.move_page(copy, 0)
+	check_eq(s.document.get_page_order(), [copy, first, second], "move page to the top")
+	s.undo_redo.undo()
+	check_eq(s.document.get_page_order(), [first, second, copy], "reorder undone")
+
+	s.switch_page(first)
+	s.delete_page(first)
+	check_eq(s.document.get_page_count(), 2, "page deleted")
+	check_eq(s.document.current_page.id, second, "deleting the open page opens the next one")
+	s.undo_redo.undo()
+	check_eq(s.document.get_page_order(), [first, second, copy], "delete undone in place")
+	check_eq(s.document.current_page.id, first, "undoing a delete reopens the page")
+	check(s.document.has_node_id(a.id), "undoing a delete restores its layers")
+	s.delete_page(second)
+	s.delete_page(copy)
+	s.delete_page(first)
+	check_eq(s.document.get_page_count(), 1, "the last page is never deleted")
+	s.free()
+
+
+func _test_cross_page_undo() -> void:
+	var s := _state()
+	var first := s.document.current_page.id
+	var a := _rect(0, 0, 10, 10)
+	s.add_new_nodes([a], "Add")
+	s.set_props([a.id], {"x": 40.0}, "Move")
+	var second := s.add_page()
+	var b := _rect(0, 0, 10, 10)
+	s.add_new_nodes([b], "Add")
+	s.undo_redo.undo()
+	check_eq(s.document.current_page.id, second, "undo on the same page stays")
+	check_eq(s.document.get_node_count(), 0, "layer add undone")
+	s.undo_redo.undo()  # add page
+	s.undo_redo.undo()  # move, on page 1
+	check_eq(s.document.current_page.id, first, "undo switched to the page of the edit")
+	check_eq(a.position.x, 0.0, "move on the other page undone")
+	s.undo_redo.redo()
+	s.undo_redo.redo()
+	s.undo_redo.redo()
+	check_eq(s.document.current_page.id, second, "redo follows the edits forward")
+	check_eq(s.document.get_node_count(), 1, "redo re-adds the layer on page 2")
+	s.switch_page(first)
+	s.set_selection([a.id])
+	s.copy_selected()
+	s.switch_page(second)
+	s.paste()
+	check_eq(s.document.get_node_count(), 2, "layers paste onto another page")
 # --- Frames and groups ------------------------------------------------------
 
 func _id(node: DesignNode) -> String:
@@ -503,6 +658,39 @@ func _test_nested_ordering() -> void:
 	s.free()
 
 
+func _test_page_hierarchy() -> void:
+	var s := _state()
+	var a := _rect(0, 0, 10, 10)
+	var b := _rect(20, 20, 10, 10)
+	s.add_new_nodes([a, b], "Add")
+	s.set_selection([a.id, b.id])
+	s.group_selected()
+	var group_id: String = s.selection[0]
+	check(s.document.get_node_by_id(group_id).is_group(), "grouped on page 1")
+	var copy := s.duplicate_page(s.document.pages[0].id)
+	check_eq(s.document.current_page.id, copy, "duplicate opened")
+	var new_group: DesignNode = s.document.nodes.filter(func(n): return n.is_group())[0]
+	check(new_group.id != group_id, "duplicated group has a new id")
+	check_eq(s.document.get_children(new_group.id).size(), 2, "duplicated children point at the new group")
+	var data := s.document.to_dict()
+	var loaded := DesignDocument.new()
+	check_eq(loaded.load_dict(data), OK, "pages with groups load")
+	for page in loaded.pages:
+		loaded.set_current_page(page.id)
+		var groups := loaded.nodes.filter(func(n): return n.is_group())
+		check_eq(groups.size(), 1, "each page keeps its group")
+		check_eq(loaded.get_children(groups[0].id).size(), 2, "each group keeps its children")
+	# Ungrouping on page 1 while page 2 is open, then undoing from page 2.
+	s.switch_page(s.document.pages[0].id)
+	s.set_selection([group_id])
+	s.ungroup_selected()
+	s.switch_page(copy)
+	s.undo_redo.undo()
+	check_eq(s.document.current_page.id, s.document.pages[0].id, "undoing a structure edit returns to its page")
+	check(s.document.has_node_id(group_id), "ungroup undone on the right page")
+	s.free()
+
+
 # --- UI smoke test ----------------------------------------------------------
 
 func _mouse(canvas: Control, pos: Vector2, pressed: bool, shift := false, double := false) -> void:
@@ -705,6 +893,64 @@ func _test_ui() -> void:
 	check(world_before.distance_to(canvas.screen_to_world(Vector2(10, 10))) < 0.001, "zoom keeps the point under the cursor")
 	_key(main, KEY_1, false, true)
 	check(canvas.zoom > 0.0, "shift+1 zooms to fit")
+
+	# Pages.
+	var pages: PagesPanel = main.pages
+	await process_frame
+	check_eq(pages.get_row_count(), 1, "pages panel lists the page")
+	var page1 := state.document.current_page.id
+	canvas.zoom_at(Vector2(10, 10), 2.0)
+	var view1 := [canvas.zoom, canvas.pan]
+	pages._add_button.pressed.emit()
+	await process_frame
+	await process_frame
+	check_eq(pages.get_row_count(), 2, "plus adds a page row")
+	var page2 := state.document.current_page.id
+	check(page2 != page1, "the new page is opened")
+	check(pages.get_row(page2).is_renaming(), "a new page starts in rename mode")
+	var edit: LineEdit = pages.get_row(page2)._rename_edit
+	edit.text = "Mobile"
+	edit.text_submitted.emit(edit.text)
+	await process_frame
+	check_eq(state.document.current_page.name, "Mobile", "page renamed inline")
+	await process_frame
+	check_eq(layers._list.get_child_count(), 0, "layers panel shows the new page's layers")
+	check(is_equal_approx(canvas.zoom, 1.0), "a new empty page starts at 100%")
+	state.set_tool(AppState.Tool.RECT)
+	_drag(canvas, canvas.world_to_screen(Vector2.ZERO), canvas.world_to_screen(Vector2(50, 50)))
+	check_eq(state.document.get_node_count(), 1, "drawing on the new page")
+	pages.row_clicked(page1)
+	await process_frame
+	check_eq(state.document.current_page.id, page1, "clicking a page row opens it")
+	check_eq([canvas.zoom, canvas.pan], view1, "each page keeps its view")
+	check_eq(layers._list.get_child_count(), 3, "layers panel switches back")
+	check(_key(main, KEY_PAGEDOWN), "Page Down handled")
+	check_eq(state.document.current_page.id, page2, "Page Down opens the next page")
+	_key(main, KEY_PAGEUP)
+	check_eq(state.document.current_page.id, page1, "Page Up opens the previous page")
+	pages.drop_page(page1, page2, true)
+	check_eq(state.document.get_page_order(), [page2, page1], "dragging reorders pages")
+	pages._menu_page = page2
+	pages._on_menu_id(1)
+	check_eq(state.document.get_page_count(), 3, "context menu duplicates a page")
+	pages._menu_page = state.document.current_page.id
+	pages._on_menu_id(2)
+	check_eq(state.document.get_page_count(), 2, "context menu deletes a page")
+	pages.set_collapsed(true)
+	check(not pages._scroll.visible, "pages section collapses")
+	check_eq(pages._title.text, state.document.current_page.name, "collapsed header names the open page")
+	state.rename_page(state.document.current_page.id, "A very long page name that goes on and on")
+	await process_frame
+	check(pages._title.text.begins_with("A very long") and pages._title.text.length() <= PagesPanel.MAX_TITLE_CHARS, "collapsed header shortens long names")
+	pages.set_collapsed(false)
+	var pages_path := ProjectSettings.globalize_path("user://ui_pages.gdesign")
+	check_eq(state.save_file(pages_path), OK, "save a file with pages")
+	var saved_pages := state.document.to_dict()
+	main.open_path(pages_path)
+	check_eq(state.document.to_dict(), saved_pages, "reopened file keeps its pages")
+	await process_frame
+	check_eq(pages.get_row_count(), 2, "pages panel lists reopened pages")
+	DirAccess.remove_absolute(pages_path)
 	await process_frame
 	main.queue_free()
 	await process_frame

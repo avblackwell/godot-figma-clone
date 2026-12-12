@@ -18,6 +18,9 @@ var canvas: CanvasView:
 var layers: LayersPanel:
 	get:
 		return active().layers
+var pages: PagesPanel:
+	get:
+		return active().pages
 var properties: PropertiesPanel:
 	get:
 		return active().properties

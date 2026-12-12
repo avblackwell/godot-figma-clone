@@ -40,6 +40,8 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			_stroke_rect(ci, Rect2(p.call(6.5, 6.5), Vector2(7, 7) * s), color, w)
 		"chevron_down":
 			ci.draw_polyline(PackedVector2Array([p.call(5, 6.5), p.call(8, 9.5), p.call(11, 6.5)]), color, w, true)
+		"chevron_right":
+			ci.draw_polyline(PackedVector2Array([p.call(6.5, 5), p.call(9.5, 8), p.call(6.5, 11)]), color, w, true)
 		"plus":
 			ci.draw_line(p.call(8, 3.5), p.call(8, 12.5), color, w, true)
 			ci.draw_line(p.call(3.5, 8), p.call(12.5, 8), color, w, true)
