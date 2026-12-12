@@ -172,6 +172,7 @@ tests/component_tests.gd  Components and instances (model and UI)
 tests/region_tests.gd     Masks, sections and slices (model, export and UI)
 tests/dev_mode_tests.gd   Dev Mode: inspect data, CSS and the read-only view
 tests/rough_edges_tests.gd Group angles, turned-layer snapping, exact masks, Exclude results, thumbnails, grid styles and guide measurements
+tests/benchmark.gd  Times opening, saving, drawing and editing a generated large file (tests/bench_documents.gd)
 tools/screenshot.gd Renders the screenshot above
 tools/effects_preview.gd Renders a sample of every effect
 tools/dev_mode_preview.gd Renders Dev Mode screenshots
@@ -191,6 +192,22 @@ godot --headless --path . --script res://tests/run_tests.gd
 ```
 
 The same commands run in GitHub Actions on every pull request.
+
+### Performance
+
+```
+godot --headless --path . --script res://tests/benchmark.gd -- boards=100 runs=5
+```
+
+generates a file of `boards` boards (about 60 layers each: auto layout, text, nested groups, shadows and blurs, an image, a boolean group, component instances, and on every fourth board a blend mode, a mask, gradient text and a background blur), opens it in the editor and prints the median time of opening, saving, redrawing, panning, zooming, hovering, selecting, dragging, editing, undo, grouping, typing, editing a main component and the layers panel. Add `json=path` to write the figures to a file. Headless runs measure the editor's own code, not GPU time.
+
+What keeps large files fast:
+
+- The canvas draws layers onto content surfaces only when the document, the zoom or the size changes. Hovering, selecting and other overlay changes redraw just the overlay, and panning moves the surfaces until the view leaves the region they hold (the view plus 40% on each side).
+- Layers outside that region are skipped (`CanvasContent.own_paint_bounds()` and `effect_paint_bounds()` are generous on purpose), and everything inside a clipping frame that is wholly in view is drawn without checking.
+- Effect chains are rendered again only when their own layer or its children change (`EffectsRenderer.content_fingerprint()`), or the zoom changes; a background blur still follows every edit.
+- `DesignDocument` keeps the child map, layer indices and each layer's `to_dict()` until they change (`get_child_map()`, `get_index_map()`, `get_node_dict()`), so undo snapshots and selection lookups do not rebuild them for every call. Layers must be changed through the document for this to hold; Present mode, which changes its copy directly, turns these caches off (`caches_enabled`).
+- Reordering lays out, refits and syncs only the containers whose children changed order.
 
 Export writes every layer as SVG and rasterizes PNG and JPG from that SVG with Godot's built-in SVG renderer, so bitmap and vector output match and export works without a GPU (the tests run it headless). A new layer type exports by adding a branch to `DesignExporter.node_to_svg()` (or `_geometry()` for a closed shape) and, if it paints outside its box, to `render_bounds()`.
 

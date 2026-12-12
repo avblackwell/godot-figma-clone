@@ -16,6 +16,11 @@ extends RefCounted
 ## exactly through the glyphs. Characters with their own colour follow as a
 ## normal text operation. Where such text is drawn some other way (inside a
 ## layer blur, or by an effects proxy) it falls back to one colour.
+##
+## Layers that paint nothing inside the canvas's content region (the view
+## plus a margin, see CanvasView.content_view()) are left out. The surfaces
+## keep what they drew until the document, the zoom or the size changes, or
+## the view leaves that region: panning inside it just moves them.
 
 const BLEND_SHADER := """
 shader_type canvas_item;
@@ -93,6 +98,8 @@ var _surfaces: Array[Control] = []
 var _copies: Array[Node] = []
 var _signature := ""
 var _plan: Array = []
+## True when the last update() left out layers outside the content region.
+var culled_any := false
 
 
 func _init(p_canvas: CanvasView) -> void:
@@ -123,21 +130,77 @@ static func blend_material(blend: String) -> ShaderMaterial:
 ## With `effects`, a layer that has effects becomes one "effects" operation
 ## (which also carries "child_map") that EffectsRenderer draws whole.
 ## With `root_id`, only that top-level layer is collected (Present mode).
-static func collect(document: DesignDocument, outline_mode := false, effects: EffectsRenderer = null, root_id := "") -> Array:
+## With a `view` (document coordinates), layers that paint nothing inside it
+## are left out, and `culled` (if given) gets "any": true when some were.
+static func collect(document: DesignDocument, outline_mode := false, effects: EffectsRenderer = null, root_id := "", view := Rect2(), culled := {}) -> Array:
 	var ops := []
 	if outline_mode:
 		for node in document.nodes:
 			if not node.fits_children() and not node.is_slice() and document.is_effectively_visible(node):
+				if view.has_area() and not view.intersects(own_paint_bounds(node)):
+					culled["any"] = true
+					continue
 				ops.append(_op(node, "outline", -1, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL))
 		return ops
 	var child_map := document.get_child_map()
 	if root_id != "":
 		var root := document.get_node_by_id(root_id)
 		if root:
-			collect_tree(root, child_map, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL, ops, effects)
+			collect_tree(root, child_map, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL, ops, effects, true, view, culled)
 		return ops
-	collect_children(child_map.get("", []), child_map, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL, ops, effects)
+	collect_children(child_map.get("", []), child_map, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL, ops, effects, view, culled)
 	return ops
+
+
+## Generous bounds (document coordinates) of what `node` paints itself:
+## fills, strokes (with joins, caps and arrow heads) and text (with glyphs
+## that reach past the box). Children and effects are not included.
+static func own_paint_bounds(node: DesignNode) -> Rect2:
+	if node.type == DesignNode.TYPE_TEXT:
+		var layout := node.get_text_layout()
+		var area := node.get_rect().merge(Rect2(node.position + Vector2(0.0, layout.offset_y), layout.content_size))
+		var largest := node.font_size
+		for st in layout.styles:
+			largest = maxf(largest, float(st["size"]))
+		area = area.grow(maxf(largest, 1.0) * 2.0)
+		if not node.is_transformed():
+			return area
+		var pts := node.get_transform() * PackedVector2Array([area.position, Vector2(area.end.x, area.position.y), area.end, Vector2(area.position.x, area.end.y)])
+		var b := Rect2(pts[0], Vector2.ZERO)
+		for p in pts:
+			b = b.expand(p)
+		return b
+	var b := node.get_bounds()
+	var reach := 1.0
+	if not node.strokes.is_empty():
+		reach += absf(node.stroke_width) * 8.0
+	if node.is_vector() or node.is_boolean():
+		reach += maxf(b.size.x, b.size.y) * 0.25
+	return b.grow(reach)
+
+
+## Generous bounds of what `node` paints with its effects, children included.
+static func effect_paint_bounds(node: DesignNode, child_map: Dictionary) -> Rect2:
+	var content := _subtree_paint_bounds(node, child_map)
+	var effects := DesignEffect.active(node.effects)
+	var turn := node.get_transform() if node.has_own_rotation() else Transform2D.IDENTITY
+	var max_reach := 0.0
+	for e in effects:
+		max_reach = maxf(max_reach, float(e["blur"]) * 1.5 + absf(float(e.get("spread", 0.0))))
+	return DesignEffect.visual_bounds(effects, content, turn).merge(content.grow(max_reach)).grow(2.0)
+
+
+static func _subtree_paint_bounds(node: DesignNode, child_map: Dictionary) -> Rect2:
+	var b := own_paint_bounds(node)
+	if node.is_frame() and node.clip_content:
+		return b
+	for child in child_map.get(node.id, []):
+		if child.visible:
+			var cb := _subtree_paint_bounds(child, child_map)
+			if not child.effects.is_empty():
+				cb = effect_paint_bounds(child, child_map)
+			b = b.merge(cb)
+	return b
 
 
 ## Collects one container's children (back to front). A mask paints nothing:
@@ -147,7 +210,7 @@ static func collect(document: DesignDocument, outline_mode := false, effects: Ef
 ## on the canvas (with `effects`) the layers it masks become one "masked"
 ## operation that EffectsRenderer draws through the mask's own pixels, as
 ## exports do. Without `effects` such masks fade evenly.
-static func collect_children(list: Array, child_map: Dictionary, alpha: float, clip: PackedVector2Array, blend: String, ops: Array, effects: EffectsRenderer = null) -> void:
+static func collect_children(list: Array, child_map: Dictionary, alpha: float, clip: PackedVector2Array, blend: String, ops: Array, effects: EffectsRenderer = null, view := Rect2(), culled := {}) -> void:
 	var masks := DesignDocument.mask_map(list)
 	var mask_clips := {}
 	var soft_done := {}
@@ -178,7 +241,7 @@ static func collect_children(list: Array, child_map: Dictionary, alpha: float, c
 			if c.is_empty():
 				continue
 			a *= mask_strength(mask)
-		collect_tree(child, child_map, a, c, blend, ops, effects)
+		collect_tree(child, child_map, a, c, blend, ops, effects, true, view, culled)
 
 
 ## The outline a mask clips to, inside `clip` (empty when nothing shows).
@@ -228,10 +291,15 @@ static func _op(node: DesignNode, part: String, index: int, alpha: float, clip: 
 ## composited group, and exact for a single child).
 ## Pass own_effects = false to draw `node` itself without its effects (its
 ## children keep theirs).
-static func collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array, inherited: String, ops: Array, effects: EffectsRenderer = null, own_effects := true) -> void:
+## With a `view`, parts that paint nothing inside it are left out (see
+## collect()).
+static func collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array, inherited: String, ops: Array, effects: EffectsRenderer = null, own_effects := true, view := Rect2(), culled := {}) -> void:
 	if not node.visible:
 		return
 	var blend := node.blend_mode if Paint.needs_blending(node.blend_mode) else inherited
+	if own_effects and effects and effects.handles(node) and view.has_area() and not view.intersects(effect_paint_bounds(node, child_map)):
+		culled["any"] = true
+		return
 	if own_effects and effects and effects.handles(node):
 		if EffectsRenderer.needs_split(node, child_map):
 			# Shadows under, the layer itself (so painted text gets its own
@@ -239,7 +307,7 @@ static func collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, 
 			var under := _op(node, "effects_under", -1, alpha, clip, blend)
 			under["child_map"] = child_map
 			ops.append(under)
-			collect_tree(node, child_map, alpha, clip, inherited, ops, effects, false)
+			collect_tree(node, child_map, alpha, clip, inherited, ops, effects, false, view, culled)
 			var over := _op(node, "effects_over", -1, alpha, clip, blend)
 			over["child_map"] = child_map
 			ops.append(over)
@@ -252,7 +320,20 @@ static func collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, 
 		return
 	var a := alpha * clampf(node.opacity, 0.0, 1.0)
 	if node.is_group():
-		collect_children(child_map.get(node.id, []), child_map, a, clip, blend, ops, effects)
+		collect_children(child_map.get(node.id, []), child_map, a, clip, blend, ops, effects, view, culled)
+		return
+	var own_bounds := own_paint_bounds(node) if view.has_area() else Rect2()
+	var shows := not view.has_area() or view.intersects(own_bounds)
+	if not shows:
+		culled["any"] = true
+		if not (node.is_section() or (node.is_frame() and not node.clip_content)):
+			# Nothing of it (or, for a clipping frame, inside it) is in view.
+			return
+		# A container that does not clip: its children may still show.
+		if node.is_section():
+			collect_children(child_map.get(node.id, []), child_map, a, clip, blend, ops, effects, view, culled)
+		else:
+			collect_children(DesignDocument.stacking_order(node, child_map.get(node.id, [])), child_map, a, clip, blend, ops, effects, view, culled)
 		return
 	if node.type == DesignNode.TYPE_TEXT:
 		if not node.uses_text_paints():
@@ -274,7 +355,7 @@ static func collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, 
 	if node.is_section():
 		if node.has_visible_stroke():
 			ops.append(_op(node, "strokes", -1, a, clip, blend))
-		collect_children(child_map.get(node.id, []), child_map, a, clip, blend, ops, effects)
+		collect_children(child_map.get(node.id, []), child_map, a, clip, blend, ops, effects, view, culled)
 		return
 	if not node.is_frame():
 		if node.has_visible_stroke():
@@ -288,8 +369,10 @@ static func collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, 
 		else:
 			var parts := Geometry2D.intersect_polygons(outline, clip)
 			inner = parts[0] if not parts.is_empty() else PackedVector2Array()
+	# Everything inside a clipping frame that is wholly in view shows.
+	var inner_view := Rect2() if node.clip_content and view.encloses(own_bounds) else view
 	if not (node.clip_content and inner.is_empty()):
-		collect_children(DesignDocument.stacking_order(node, child_map.get(node.id, [])), child_map, a, inner, blend, ops, effects)
+		collect_children(DesignDocument.stacking_order(node, child_map.get(node.id, [])), child_map, a, inner, blend, ops, effects, inner_view, culled)
 	# Frame strokes sit on top of the frame's contents.
 	if node.has_visible_stroke():
 		ops.append(_op(node, "strokes", -1, a, clip, blend))
@@ -333,7 +416,10 @@ static func plan(ops: Array) -> Array:
 ## Re-plans the surfaces and asks each one to redraw. Called from the
 ## canvas's own _draw().
 func update() -> void:
-	_plan = plan(collect(canvas.state.document, canvas.outline_mode, canvas.effects, canvas.present_root_id))
+	var culled := {}
+	var view := canvas.content_view() if canvas.present_root_id == "" else Rect2()
+	_plan = plan(collect(canvas.state.document, canvas.outline_mode, canvas.effects, canvas.present_root_id, view, culled))
+	culled_any = culled.get("any", false)
 	canvas.effects.begin_frame()
 	var signature := ""
 	for seg in _plan:
@@ -342,12 +428,20 @@ func update() -> void:
 		_rebuild()
 		_signature = signature
 	for s in _surfaces:
+		s.position = Vector2.ZERO
 		s.size = canvas.size
 		s.queue_redraw()
 		for c in s.get_children(true):
 			if c is Control:
 				c.size = canvas.size
 				c.queue_redraw()
+
+
+## Moves what the surfaces drew by `offset` (screen pixels), for a pan that
+## needs no redraw.
+func shift(offset: Vector2) -> void:
+	for s in _surfaces:
+		s.position = offset
 
 
 func get_surface_count() -> int:

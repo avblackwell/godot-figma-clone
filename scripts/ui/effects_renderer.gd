@@ -15,8 +15,10 @@ extends Node
 ## The canvas then draws the finished textures under and over the layer.
 ##
 ## Each pass is the parent of the pass before it, so Godot renders the chain
-## in order within one frame. Chains are rebuilt only when the document,
-## zoom or the visible part of a large layer changes; panning reuses them.
+## in order within one frame. Chains are rebuilt only when the layer (or one
+## of its children), the zoom or the visible part of a large layer changes;
+## panning, and edits to other layers, reuse them. A background blur, which
+## shows what is under the layer, is rebuilt after any edit.
 
 const PASS_SHADER := preload("res://shaders/effect_pass.gdshader")
 ## Blurs are computed at a resolution where the standard deviation is at most
@@ -29,13 +31,55 @@ enum Mode { DIST_ROWS, DIST_COMBINE, BLUR_ALPHA, BLUR_INVERSE, BLUR_COLOR, DROP,
 
 var canvas: CanvasView
 var _entries := {}
+## Counts document changes.
 var _version := 0
+## Counts changes that can change how any layer looks (a new page or file,
+## styles and variables, images that finished loading).
+var _global_version := 0
 var _used := {}
+## True when, in the frame drawn last, a layer too large for one texture
+## was rendered only around the content region (see CanvasView.content_view()).
+var area_limited := false
 
 
 func setup(p_canvas: CanvasView) -> void:
 	canvas = p_canvas
-	canvas.state.document.changed.connect(func(): _version += 1)
+	var doc := canvas.state.document
+	doc.changed.connect(func(): _version += 1)
+	for sig: Signal in [doc.reset, doc.library_changed, doc.image_textures_updated, doc.current_page_changed]:
+		sig.connect(func(): _global_version += 1)
+
+
+## A hash of everything that decides how the layers `ids` and their
+## children look (their saved properties, in stacking order).
+static func content_fingerprint(ids: Array, document: DesignDocument, child_map: Dictionary) -> int:
+	var parts := []
+	for id in ids:
+		_add_fingerprint(document.get_node_by_id(str(id)), child_map, parts)
+	return parts.hash()
+
+
+static func _add_fingerprint(node: DesignNode, child_map: Dictionary, parts: Array) -> void:
+	if node == null:
+		parts.append(null)
+		return
+	parts.append(node.to_dict())
+	for child in child_map.get(node.id, []):
+		_add_fingerprint(child, child_map, parts)
+
+
+## True when `entry` (made at document change `entry["version"]`) still
+## shows the layers `ids` as they are. Records the check, so the hash is only
+## worked out once per document change.
+func _content_current(entry: Dictionary, ids: Array, child_map: Dictionary, any_change: bool) -> bool:
+	if entry["version"] == _version:
+		return true
+	if any_change or entry.get("global", -1) != _global_version:
+		return false
+	if content_fingerprint(ids, canvas.state.document, child_map) != entry.get("fingerprint", 0):
+		return false
+	entry["version"] = _version
+	return true
 
 
 ## True if `node` has effects that change how it looks.
@@ -45,6 +89,7 @@ func handles(node: DesignNode) -> bool:
 
 func begin_frame() -> void:
 	_used.clear()
+	area_limited = false
 
 
 ## Frees the chains of layers that were not drawn this frame.
@@ -158,16 +203,18 @@ func handles_mask(mask: DesignNode) -> bool:
 func draw_masked(mask: DesignNode, ids: Array, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
 	var key := "mask:" + mask.id
 	var zoom := canvas.zoom
-	var view := Rect2(canvas.screen_to_world(Vector2.ZERO), canvas.size / zoom)
+	var view := canvas.content_view()
 	var full := DesignExporter.render_bounds(mask, child_map).grow(MARGIN_PX / zoom)
 	var needed := full.intersection(view)
 	if needed.size.x <= 0.0 or needed.size.y <= 0.0 or ids.is_empty():
 		return
+	if full.size.x * zoom > MAX_TEXTURE or full.size.y * zoom > MAX_TEXTURE:
+		area_limited = true
 	_used[key] = true
 	var signature := ",".join(ids)
 	var entry: Dictionary = _entries.get(key, {})
-	if entry.is_empty() or entry["version"] != _version or not is_equal_approx(entry["zoom"], zoom) \
-			or entry["signature"] != signature or not entry["area"].encloses(needed):
+	if entry.is_empty() or not is_equal_approx(entry["zoom"], zoom) or entry["signature"] != signature \
+			or not entry["area"].encloses(needed) or not _content_current(entry, [mask.id] + ids, child_map, false):
 		var area := full
 		if full.size.x * zoom > MAX_TEXTURE or full.size.y * zoom > MAX_TEXTURE:
 			area = full.intersection(view.grow_individual(view.size.x * 0.5, view.size.y * 0.5, view.size.x * 0.5, view.size.y * 0.5))
@@ -181,6 +228,8 @@ func draw_masked(mask: DesignNode, ids: Array, child_map: Dictionary, alpha: flo
 			entry = _build_mask()
 			_entries[key] = entry
 		entry["version"] = _version
+		entry["global"] = _global_version
+		entry["fingerprint"] = content_fingerprint([mask.id] + ids, canvas.state.document, child_map)
 		entry["zoom"] = zoom
 		entry["signature"] = signature
 		entry["area"] = area
@@ -246,15 +295,18 @@ func _prepare(node: DesignNode, child_map: Dictionary, effects: Array) -> Dictio
 	var zoom := canvas.zoom
 	var margin := MARGIN_PX / zoom
 	full = full.grow(margin)
-	var view := Rect2(canvas.screen_to_world(Vector2.ZERO), canvas.size / zoom)
+	var view := canvas.content_view()
 	var needed := full.intersection(view)
 	if needed.size.x <= 0.0 or needed.size.y <= 0.0:
 		return {}
+	if full.size.x * zoom > MAX_TEXTURE or full.size.y * zoom > MAX_TEXTURE:
+		area_limited = true
 
 	var signature := JSON.stringify(effects)
 	var entry: Dictionary = _entries.get(node.id, {})
-	if not entry.is_empty() and entry["version"] == _version and is_equal_approx(entry["zoom"], zoom) \
-			and entry["signature"] == signature and entry["area"].encloses(needed):
+	var backdrop := effects.any(func(e): return e["type"] == DesignEffect.BACKGROUND_BLUR)
+	if not entry.is_empty() and is_equal_approx(entry["zoom"], zoom) and entry["signature"] == signature \
+			and entry["area"].encloses(needed) and _content_current(entry, [node.id], child_map, backdrop):
 		return entry
 
 	# Render the whole effect area when it fits; otherwise the visible part
@@ -276,6 +328,8 @@ func _prepare(node: DesignNode, child_map: Dictionary, effects: Array) -> Dictio
 		entry["structure"] = structure
 		_entries[node.id] = entry
 	entry["version"] = _version
+	entry["global"] = _global_version
+	entry["fingerprint"] = 0 if backdrop else content_fingerprint([node.id], canvas.state.document, child_map)
 	entry["zoom"] = zoom
 	entry["signature"] = signature
 	entry["area"] = area

@@ -58,6 +58,9 @@ const SECTION_PADDING := 40.0
 var document := DesignDocument.new()
 var undo_redo := UndoRedo.new()
 var selection: Array = []
+## [[page, layer tree version], selection, selected layers] from the last
+## get_selected_nodes().
+var _selected_cache := []
 var tool: int = Tool.MOVE
 ## The shape tool the toolbar's shape button shows (last one used).
 var last_shape_tool: int = Tool.RECT
@@ -627,10 +630,17 @@ func toggle_selected(id: String) -> void:
 
 ## Selected layers in back-to-front order.
 func get_selected_nodes() -> Array:
+	var key := [document.current_page, document.get_structure_version()]
+	if _selected_cache.size() == 3 and _selected_cache[0] == key and _selected_cache[1] == selection:
+		return _selected_cache[2].duplicate()
+	var wanted := {}
+	for id in selection:
+		wanted[id] = true
 	var out := []
 	for node in document.nodes:
-		if selection.has(node.id):
+		if wanted.has(node.id):
 			out.append(node)
+	_selected_cache = [key, selection.duplicate(), out.duplicate()]
 	return out
 
 
@@ -1594,7 +1604,7 @@ func _remove_page(id: String, show: String) -> void:
 func capture() -> Dictionary:
 	var data := {}
 	for node in document.nodes:
-		data[node.id] = node.to_dict()
+		data[node.id] = document.get_node_dict(node)
 	return {"order": document.get_order(), "data": data}
 
 

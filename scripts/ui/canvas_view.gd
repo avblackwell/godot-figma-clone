@@ -150,6 +150,18 @@ var _crop_id := ""
 ## document, this control otherwise (overlays).
 var _ci: CanvasItem = self
 var _content: CanvasContent
+## What the content surfaces were last drawn for (see _update_content()).
+var _content_dirty := true
+var _content_key := []
+var _content_pan := Vector2.ZERO
+## The part of the document (view plus a margin) the surfaces hold; layers
+## outside it were left out.
+var _content_region := Rect2()
+## See overlay_nodes().
+var _overlay_nodes := {}
+## How far past each side of the view the surfaces draw, as a fraction of
+## the view, so panning a little needs no redraw.
+const CONTENT_MARGIN := 0.4
 var _gradient: GradientHandles
 var layout_handles: LayoutHandles
 ## Prototype connections, flow tags and the connection handle.
@@ -195,8 +207,8 @@ func setup(p_state: AppState) -> void:
 	effects.name = "Effects"
 	add_child(effects)
 	effects.setup(self)
-	state.document.changed.connect(queue_redraw)
-	state.document.image_textures_updated.connect(queue_redraw)
+	state.document.changed.connect(_on_content_changed)
+	state.document.image_textures_updated.connect(_on_content_changed)
 	state.document.current_page_changed.connect(_restore_page_view)
 	state.selection_changed.connect(queue_redraw)
 	state.tool_changed.connect(func(_t): end_text_edit(); end_crop_edit(); _update_cursor(); queue_redraw())
@@ -212,6 +224,34 @@ func setup(p_state: AppState) -> void:
 	state.document.reset.connect(end_crop_edit)
 	state.document.current_page_changing.connect(end_crop_edit)
 	path_tools = PathTools.new(self, state)
+
+
+func _on_content_changed() -> void:
+	_content_dirty = true
+	_overlay_nodes.clear()
+	queue_redraw()
+
+
+## The layers of the open page that overlays mark on the canvas, back to
+## front: "slices", "sets" (component sets) and "grids" (frames with layout
+## guides). Worked out once per document change.
+func overlay_nodes(kind: String) -> Array:
+	if _overlay_nodes.is_empty():
+		_overlay_nodes = {"slices": [], "sets": [], "grids": []}
+		for node in state.document.nodes:
+			if node.is_slice():
+				_overlay_nodes["slices"].append(node)
+			if node.is_component_set():
+				_overlay_nodes["sets"].append(node)
+			if not node.layout_grids.is_empty() and node.is_frame():
+				_overlay_nodes["grids"].append(node)
+	return _overlay_nodes[kind]
+
+
+## Asks for the layers to be drawn again on the next redraw (for changes the
+## document does not signal).
+func redraw_content() -> void:
+	_on_content_changed()
 
 
 func _ready() -> void:
@@ -1703,7 +1743,7 @@ func _draw() -> void:
 		return
 	# The background and layers are drawn by CanvasContent's surfaces, which
 	# sit behind this control; everything drawn here is overlay.
-	_content.update()
+	_update_content()
 	if present_root_id != "":
 		return
 	if show_layout_grids:
@@ -1726,6 +1766,36 @@ func _draw() -> void:
 		guide_overlay.draw_ruler_labels()
 
 
+## The part of the document the content surfaces draw: the view plus a
+## margin on each side (just the view for proxies and Present mode). Layers
+## outside it are left out, and effects are rendered for what lies inside.
+func content_view() -> Rect2:
+	var view := Rect2(screen_to_world(Vector2.ZERO), size / zoom)
+	if not proxy.is_empty() or present_root_id != "" or not _content_region.has_area():
+		return view
+	return _content_region
+
+
+## Redraws the layers when something they show changed. When only the view
+## moved, and it is still inside the region the surfaces hold, the surfaces
+## are moved instead: hovering, selecting and panning cost no redraw.
+func _update_content() -> void:
+	var key := [zoom, size, outline_mode, present_root_id, _crop_id, state.document, state.document.current_page]
+	var view := Rect2(screen_to_world(Vector2.ZERO), size / zoom)
+	# Outline mode draws in screen space, so it is always redrawn.
+	if not _content_dirty and present_root_id == "" and not outline_mode and key == _content_key \
+			and (_content_region.encloses(view) or (not _content.culled_any and not effects.area_limited)):
+		_content.shift(pan - _content_pan)
+		return
+	_content_dirty = false
+	_content_key = key
+	_content_pan = pan
+	_content_region = Rect2()
+	if present_root_id == "" and view.has_area():
+		_content_region = view.grow_individual(view.size.x * CONTENT_MARGIN, view.size.y * CONTENT_MARGIN, view.size.x * CONTENT_MARGIN, view.size.y * CONTENT_MARGIN)
+	_content.update()
+
+
 ## A proxy draws one layer without its effects ("id"), the layers under a
 ## soft mask with theirs ("ids"), or everything painted before a layer
 ## ("stop_id", the backdrop of a background blur).
@@ -1736,7 +1806,8 @@ func _draw_proxy() -> void:
 	if proxy.has("stop_id"):
 		draw_rect(Rect2(screen_to_world(Vector2.ZERO), size / zoom), state.document.background)
 		var stop_id := str(proxy["stop_id"])
-		for op in CanvasContent.collect(state.document, false, effects):
+		# Only what lies inside this proxy's area can show.
+		for op in CanvasContent.collect(state.document, false, effects, "", Rect2(screen_to_world(Vector2.ZERO), size / zoom)):
 			if _is_within(op["node"], stop_id):
 				break
 			_draw_op(op)
@@ -2006,7 +2077,7 @@ func _draw_stroke(node: DesignNode, alpha: float, clip: PackedVector2Array) -> v
 ## Component sets are always outlined with a dashed line in the component
 ## colour, like a container on the canvas rather than part of the design.
 func _draw_component_sets() -> void:
-	for node in state.document.nodes:
+	for node in overlay_nodes("sets"):
 		if not node.is_component_set() or not node.visible:
 			continue
 		var r := _bounds_to_screen(node.get_bounds())
@@ -2050,7 +2121,7 @@ func _draw_section_label(node: DesignNode, font: Font) -> void:
 
 ## Slices paint nothing; a faint dashed outline shows where they are.
 func _draw_slices() -> void:
-	for node in state.document.nodes:
+	for node in overlay_nodes("slices"):
 		if not node.is_slice() or not state.document.is_effectively_visible(node):
 			continue
 		var r := _bounds_to_screen(node.get_bounds())
