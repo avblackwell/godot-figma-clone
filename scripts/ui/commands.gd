@@ -1,0 +1,221 @@
+class_name Commands
+extends RefCounted
+## Every user-facing command: its label, shortcut and where it shows up.
+## Menus, the quick-actions search and keyboard handling all read from here.
+
+static var _table := {}
+
+
+static func table() -> Dictionary:
+	if _table.is_empty():
+		var c := KEY_MASK_CMD_OR_CTRL
+		var s := KEY_MASK_SHIFT
+		var a := KEY_MASK_ALT
+		_table = {
+			"new": ["New design file", c | KEY_N],
+			"open": ["Open…", c | KEY_O],
+			"save": ["Save", c | KEY_S],
+			"save_as": ["Save as…", c | s | KEY_S],
+			"close_tab": ["Close tab", c | KEY_W],
+			"next_tab": ["Next tab", c | KEY_TAB],
+			"previous_tab": ["Previous tab", c | s | KEY_TAB],
+			"quit": ["Quit", c | KEY_Q],
+			"undo": ["Undo", c | KEY_Z],
+			"redo": ["Redo", c | s | KEY_Z],
+			"copy": ["Copy", c | KEY_C],
+			"cut": ["Cut", c | KEY_X],
+			"paste": ["Paste", c | KEY_V],
+			"duplicate": ["Duplicate", c | KEY_D],
+			"delete": ["Delete", KEY_DELETE],
+			"select_all": ["Select all", c | KEY_A],
+			"deselect": ["Select none", KEY_ESCAPE],
+			"find": ["Find layers…", c | KEY_F],
+			"quick_actions": ["Quick actions…", c | KEY_K],
+			"zoom_in": ["Zoom in", c | KEY_EQUAL],
+			"zoom_out": ["Zoom out", c | KEY_MINUS],
+			"zoom_fit": ["Zoom to fit", s | KEY_1],
+			"zoom_selection": ["Zoom to selection", s | KEY_2],
+			"zoom_50": ["Zoom to 50%", 0],
+			"zoom_100": ["Zoom to 100%", s | KEY_0],
+			"zoom_200": ["Zoom to 200%", 0],
+			"toggle_rulers": ["Rulers", s | KEY_R],
+			"toggle_outlines": ["Outlines", c | KEY_Y],
+			"toggle_pixel_grid": ["Pixel grid", s | KEY_APOSTROPHE],
+			"toggle_minimize": ["Minimize UI", s | KEY_BACKSLASH],
+			"toggle_ui": ["Show/Hide UI", c | KEY_BACKSLASH],
+			"bring_to_front": ["Bring to front", c | a | KEY_BRACKETRIGHT],
+			"bring_forward": ["Bring forward", c | KEY_BRACKETRIGHT],
+			"send_backward": ["Send backward", c | KEY_BRACKETLEFT],
+			"send_to_back": ["Send to back", c | a | KEY_BRACKETLEFT],
+			"toggle_visible": ["Show/Hide selection", c | s | KEY_H],
+			"toggle_lock": ["Lock/Unlock selection", c | s | KEY_L],
+			"frame_selection": ["Frame selection", c | a | KEY_G],
+			"group": ["Group selection", c | KEY_G],
+			"ungroup": ["Ungroup", c | s | KEY_G],
+			"select_children": ["Select children", KEY_ENTER],
+			"select_parent": ["Select parent", s | KEY_ENTER],
+			"align_left": ["Align left", a | KEY_A],
+			"align_hcenter": ["Align horizontal centers", a | KEY_H],
+			"align_right": ["Align right", a | KEY_D],
+			"align_top": ["Align top", a | KEY_W],
+			"align_vcenter": ["Align vertical centers", a | KEY_V],
+			"align_bottom": ["Align bottom", a | KEY_S],
+			"tool_move": ["Move", KEY_V],
+			"tool_hand": ["Hand tool", KEY_H],
+			"tool_rect": ["Rectangle", KEY_R],
+			"tool_ellipse": ["Ellipse", KEY_O],
+			"tool_line": ["Line", KEY_L],
+			"tool_frame": ["Frame", KEY_F],
+		}
+	return _table
+
+
+static func label(command: String) -> String:
+	return table()[command][0]
+
+
+static func accel(command: String) -> int:
+	return table()[command][1]
+
+
+static func shortcut_text(command: String) -> String:
+	var key := accel(command)
+	if key == 0:
+		return ""
+	var ev := InputEventKey.new()
+	ev.keycode = key & KEY_CODE_MASK
+	ev.command_or_control_autoremap = (key & KEY_MASK_CMD_OR_CTRL) != 0
+	ev.shift_pressed = (key & KEY_MASK_SHIFT) != 0
+	ev.alt_pressed = (key & KEY_MASK_ALT) != 0
+	return ev.as_text_keycode()
+
+
+## A popup menu of `commands` ("-" for a separator) that calls `handler`
+## with the command name.
+static func make_menu(commands: Array, handler: Callable) -> PopupMenu:
+	var menu := PopupMenu.new()
+	fill_menu(menu, commands)
+	menu.index_pressed.connect(func(i):
+		var c = menu.get_item_metadata(i)
+		if c is String:
+			handler.call(c))
+	return menu
+
+
+static func fill_menu(menu: PopupMenu, commands: Array) -> void:
+	menu.clear()
+	for c in commands:
+		if c == "-":
+			menu.add_separator()
+			continue
+		menu.add_item(label(c), -1, accel(c))
+		menu.set_item_metadata(menu.item_count - 1, c)
+
+
+## Maps a key event to a command name, or "" if it is not a shortcut.
+## Arrow-key nudging is handled separately by the workspace.
+static func for_event(k: InputEventKey) -> String:
+	var cmd := k.is_command_or_control_pressed()
+	var shift := k.shift_pressed
+	var alt := k.alt_pressed
+	var code := k.keycode
+	if cmd:
+		match code:
+			KEY_Z:
+				return "redo" if shift else "undo"
+			KEY_Y:
+				return "toggle_outlines"
+			KEY_S:
+				return "save_as" if shift else "save"
+			KEY_O:
+				return "open"
+			KEY_N:
+				return "new"
+			KEY_W:
+				return "close_tab"
+			KEY_TAB:
+				return "previous_tab" if shift else "next_tab"
+			KEY_Q:
+				return "quit"
+			KEY_C:
+				return "copy"
+			KEY_X:
+				return "cut"
+			KEY_V:
+				return "paste"
+			KEY_D:
+				return "duplicate"
+			KEY_A:
+				return "select_all"
+			KEY_F:
+				return "find"
+			KEY_K, KEY_SLASH:
+				return "quick_actions"
+			KEY_EQUAL, KEY_PLUS, KEY_KP_ADD:
+				return "zoom_in"
+			KEY_MINUS, KEY_KP_SUBTRACT:
+				return "zoom_out"
+			KEY_0:
+				return "zoom_100"
+			KEY_BACKSLASH:
+				return "toggle_ui"
+			KEY_BRACKETRIGHT:
+				return "bring_to_front" if alt else "bring_forward"
+			KEY_BRACKETLEFT:
+				return "send_to_back" if alt else "send_backward"
+			KEY_H:
+				return "toggle_visible" if shift else ""
+			KEY_L:
+				return "toggle_lock" if shift else ""
+			KEY_G:
+				return "frame_selection" if alt else ("ungroup" if shift else "group")
+		return ""
+	if alt:
+		match code:
+			KEY_A:
+				return "align_left"
+			KEY_H:
+				return "align_hcenter"
+			KEY_D:
+				return "align_right"
+			KEY_W:
+				return "align_top"
+			KEY_V:
+				return "align_vcenter"
+			KEY_S:
+				return "align_bottom"
+		return ""
+	match code:
+		KEY_V:
+			return "tool_move"
+		KEY_H:
+			return "tool_hand"
+		KEY_R:
+			return "toggle_rulers" if shift else "tool_rect"
+		KEY_O:
+			return "tool_ellipse"
+		KEY_L:
+			return "tool_line"
+		KEY_F, KEY_A:
+			return "tool_frame"
+		KEY_ENTER, KEY_KP_ENTER:
+			return "select_parent" if shift else "select_children"
+		KEY_DELETE, KEY_BACKSPACE:
+			return "delete"
+		KEY_ESCAPE:
+			return "deselect"
+		KEY_1:
+			return "zoom_fit" if shift else ""
+		KEY_2:
+			return "zoom_selection" if shift else ""
+		KEY_0:
+			return "zoom_100" if shift else ""
+		KEY_BACKSLASH:
+			return "toggle_minimize" if shift else ""
+		KEY_APOSTROPHE, KEY_QUOTEDBL:
+			return "toggle_pixel_grid" if shift else ""
+		KEY_EQUAL, KEY_PLUS, KEY_KP_ADD:
+			return "zoom_in"
+		KEY_MINUS, KEY_KP_SUBTRACT:
+			return "zoom_out"
+	return ""

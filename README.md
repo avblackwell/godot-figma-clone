@@ -11,6 +11,10 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 
 ## What works today
 
+- **Window chrome:** a dark tab strip along the top with a Home tab (recent files with thumbnails, new and open) and one tab per open file (each its own document and undo history; hover to close, middle-click to close, drag to reorder, unsaved files marked with a dot), a navigation rail on the left (Layers, Find), a file header with the main menu and file actions, Minimize UI (Shift + \\) and Show/Hide UI (Ctrl + \\), and side panels you can resize by dragging their inner edge.
+- **Quick actions:** the Actions button in the tool bar, or Ctrl + K / Ctrl + /, opens a searchable list of every command.
+- **View options** in the zoom menu: pixel grid, rulers (Shift + R) and outline mode (Ctrl + Y).
+
 - **Infinite canvas** with scroll to pan, Ctrl/Cmd+scroll or pinch to zoom around the pointer, Space-drag, middle-drag or the Hand tool to pan, and a pixel grid from 800% zoom.
 - **Shapes:** rectangles (with corner radius), ellipses and lines. Drag to draw, click to place a default size, Shift to constrain, Alt to draw from the centre. The tool returns to Move after drawing.
 - **Frames:** draw with the Frame tool (F or A); a frame drawn around layers takes them in, and shapes drawn inside a frame go into it. Frames clip their contents (toggle **Clip content** in the design panel), show their name above the canvas (click or drag it to grab the frame), and can nest. Dragging a layer onto a frame moves it in; dragging it off moves it out. Resizing a frame keeps its children's size and their offset from its top-left corner.
@@ -18,7 +22,7 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 - **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label. A click picks a whole group or nested frame, while top-level frames let clicks through to their children. Double-click goes one level in, Ctrl-click picks the innermost layer, Enter selects children, Shift+Enter or Esc selects the parent, and a marquee started inside a top-level frame selects within it.
 - **Move and resize:** drag to move (Shift locks the axis, Alt-drag duplicates), corner and edge handles to resize one or many layers (Shift keeps proportions, Alt resizes from the centre), line end points with 45° snapping, arrow-key nudges (Shift for 10 px).
 - **Layers panel:** frontmost first, with children indented under their frame or group and arrows to expand or collapse them (selecting a nested layer on the canvas reveals it). Rename by double-click, drag to reorder, drop onto the middle of a frame or group row to move layers into it, hover to show and toggle visibility and lock.
-- **Design panel:** X, Y, W and H for one layer or a whole selection (X and Y measured from the parent frame), opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
+- **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection (X and Y measured from the parent frame), opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
 - **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt.
 
@@ -44,7 +48,12 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Bring forward / backward | Ctrl + ] / Ctrl + [ |
 | Bring to front / back | Ctrl + Alt + ] / Ctrl + Alt + [ |
 | Show/hide, lock/unlock | Ctrl + Shift + H / Ctrl + Shift + L |
-| Hide panels | Ctrl + \\ |
+| Align left / h-center / right | Alt + A / Alt + H / Alt + D |
+| Align top / v-center / bottom | Alt + W / Alt + V / Alt + S |
+| Rulers / Outlines / Pixel grid | Shift + R / Ctrl + Y / Shift + ' |
+| Find layers / Quick actions | Ctrl + F / Ctrl + K |
+| Minimize UI / Hide UI | Shift + \\ / Ctrl + \\ |
+| New tab / Close tab / Next tab | Ctrl + N / Ctrl + W / Ctrl + Tab |
 | New / Open / Save / Save as | Ctrl + N / O / S / Shift + S |
 
 ## Project layout

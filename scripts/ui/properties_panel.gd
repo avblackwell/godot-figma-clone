@@ -29,6 +29,10 @@ var _stroke_rows: VBoxContainer
 var _stroke_swatch: ColorPickerButton
 var _stroke_hex: LineEdit
 var _stroke_toggle: ToolbarButton
+var _align_buttons: Array = []
+var _ratio_button: ToolbarButton
+var _keep_ratio := false
+var _visibility_button: ToolbarButton
 var _updating := false
 var _refresh_queued := false
 var _scrub_before := {}
@@ -40,14 +44,13 @@ func setup(p_state: AppState) -> void:
 	state = p_state
 	add_theme_constant_override("separation", 0)
 
-	var tab_row := MarginContainer.new()
-	_margins(tab_row, 16, 10, 16, 8)
+	var title_row := MarginContainer.new()
+	_margins(title_row, 16, 10, 16, 2)
 	_title = Label.new()
-	_title.text = "Design"
+	_title.text = ""
 	_title.theme_type_variation = "SectionLabel"
-	tab_row.add_child(_title)
-	add_child(tab_row)
-	add_child(HSeparator.new())
+	title_row.add_child(_title)
+	add_child(title_row)
 
 	_build_page_section()
 	_build_selection_section()
@@ -69,10 +72,10 @@ func _margins(c: MarginContainer, l: int, t: int, r: int, b: int) -> void:
 ## A titled section with an optional button on the right of the header.
 func _section(parent: Container, title: String, header_button: Control = null) -> VBoxContainer:
 	var margin := MarginContainer.new()
-	_margins(margin, 16, 10, 12, 12)
+	_margins(margin, 16, 8, 12, 10)
 	parent.add_child(margin)
 	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 8)
+	box.add_theme_constant_override("separation", 6)
 	margin.add_child(box)
 	var header := HBoxContainer.new()
 	header.custom_minimum_size = Vector2(0, 24)
@@ -111,7 +114,7 @@ func _number(key: String, label: String, icon := "", min_value := -1.0e7, suffix
 func _paint_row(swatch: ColorPickerButton, hex: LineEdit, opacity_key: String, key: String) -> HBoxContainer:
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 6)
-	swatch.custom_minimum_size = Vector2(28, 28)
+	swatch.custom_minimum_size = Vector2(24, 24)
 	swatch.edit_alpha = false
 	swatch.focus_mode = FOCUS_NONE
 	swatch.flat = true
@@ -120,14 +123,14 @@ func _paint_row(swatch: ColorPickerButton, hex: LineEdit, opacity_key: String, k
 	swatch.popup_closed.connect(_on_color_closed.bind(key))
 	row.add_child(swatch)
 	hex.size_flags_horizontal = SIZE_EXPAND_FILL
-	hex.custom_minimum_size = Vector2(0, 28)
+	hex.custom_minimum_size = Vector2(0, 26)
 	hex.select_all_on_focus = true
 	hex.text_submitted.connect(func(_t): _on_hex_committed(hex, key); hex.release_focus())
 	hex.focus_exited.connect(func(): _on_hex_committed(hex, key))
 	row.add_child(hex)
 	var opacity := _number(opacity_key, "", "opacity", 0.0, "%")
 	opacity.max_value = 100.0
-	opacity.custom_minimum_size = Vector2(72, 28)
+	opacity.custom_minimum_size = Vector2(70, 26)
 	opacity.size_flags_horizontal = SIZE_SHRINK_END
 	row.add_child(opacity)
 	return row
@@ -137,10 +140,10 @@ func _build_page_section() -> void:
 	_page_section = VBoxContainer.new()
 	_page_section.add_theme_constant_override("separation", 0)
 	add_child(_page_section)
-	var box := _section(_page_section, "Page")
+	var box := _section(_page_section, "Background")
 	_background_swatch = ColorPickerButton.new()
 	_background_hex = LineEdit.new()
-	_background_swatch.custom_minimum_size = Vector2(28, 28)
+	_background_swatch.custom_minimum_size = Vector2(24, 24)
 	_background_swatch.flat = true
 	_background_swatch.focus_mode = FOCUS_NONE
 	_background_swatch.pressed.connect(func(): _background_before = state.document.background)
@@ -159,12 +162,32 @@ func _build_selection_section() -> void:
 	add_child(_selection_section)
 
 	var position_box := _section(_selection_section, "Position")
+	var align_row := HBoxContainer.new()
+	align_row.add_theme_constant_override("separation", 0)
+	var align_group := PanelContainer.new()
+	align_group.add_theme_stylebox_override("panel", UiTheme.box(UiTheme.FIELD, 5, 2, 0))
+	align_group.add_child(align_row)
+	for mode in ["left", "hcenter", "right", "top", "vcenter", "bottom"]:
+		var b := ToolbarButton.new("align_" + mode, "%s (%s)" % [Commands.label("align_" + mode), Commands.shortcut_text("align_" + mode)], Vector2(30, 26))
+		b.pressed.connect(func(): state.align_selection(mode))
+		align_row.add_child(b)
+		_align_buttons.append(b)
+	position_box.add_child(align_group)
 	position_box.add_child(_pair(_number("x", "X"), _number("y", "Y")))
 
 	var layout_box := _section(_selection_section, "Layout")
-	layout_box.add_child(_pair(_number("width", "W", "", 0.0), _number("height", "H", "", 0.0)))
+	var size_row := _pair(_number("width", "W", "", 0.0), _number("height", "H", "", 0.0))
+	_ratio_button = ToolbarButton.new("unlink", "Constrain proportions", Vector2(26, 26))
+	_ratio_button.pressed.connect(func():
+		_keep_ratio = not _keep_ratio
+		_ratio_button.icon_name = "link" if _keep_ratio else "unlink"
+		_ratio_button.active = _keep_ratio)
+	size_row.add_child(_ratio_button)
+	layout_box.add_child(size_row)
 
-	var appearance_box := _section(_selection_section, "Appearance")
+	_visibility_button = ToolbarButton.new("eye", "Show/Hide selection", Vector2(24, 24))
+	_visibility_button.pressed.connect(func(): state.toggle_visible_selected())
+	var appearance_box := _section(_selection_section, "Appearance", _visibility_button)
 	var opacity := _number("opacity", "", "opacity", 0.0, "%")
 	opacity.max_value = 100.0
 	_radius_field = _number("corner_radius", "", "radius", 0.0)
@@ -216,7 +239,7 @@ func _refresh() -> void:
 	_page_section.visible = nodes.is_empty()
 	_selection_section.visible = not nodes.is_empty()
 	if nodes.is_empty():
-		_title.text = "Design"
+		_title.text = "Page"
 		_background_swatch.color = state.document.background
 		if not _background_hex.has_focus():
 			_background_hex.text = _hex(state.document.background)
@@ -229,6 +252,14 @@ func _refresh() -> void:
 	for f in _fields.values():
 		f.editable = editable
 		f.queue_redraw()
+
+	var can_align := state.get_editable_ids().size() >= 2
+	for b in _align_buttons:
+		b.disabled = not can_align
+		b.queue_redraw()
+	var all_hidden := nodes.all(func(n): return not n.visible)
+	_visibility_button.icon_name = "eye_off" if all_hidden else "eye"
+	_visibility_button.queue_redraw()
 
 	var bounds := state.get_selection_bounds(false)
 	var origin := _coordinate_origin()
@@ -362,8 +393,12 @@ func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 			target.position.y = value + origin.y
 		"width":
 			target.size.x = maxf(value, 0.0)
+			if _keep_ratio and bounds.size.x > 0.0:
+				target.size.y = bounds.size.y * target.size.x / bounds.size.x
 		"height":
 			target.size.y = maxf(value, 0.0)
+			if _keep_ratio and bounds.size.y > 0.0:
+				target.size.x = bounds.size.x * target.size.y / bounds.size.y
 	if key in ["x", "y", "width", "height"]:
 		return AppState.resize_subtrees(before, roots, bounds, target)
 	var after := {}

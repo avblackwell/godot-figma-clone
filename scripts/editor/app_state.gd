@@ -755,6 +755,37 @@ func move_layers(ids: Array, parent_id: String, anchor_id := "", above := true, 
 	set_selection(roots)
 
 
+## Aligns the editable selection to its own bounding box.
+## mode: left, hcenter, right, top, vcenter, bottom.
+func align_selection(mode: String) -> void:
+	var ids := get_editable_ids()
+	if ids.size() < 2:
+		return
+	var bounds := get_selection_bounds()
+	var before := snapshot_subtrees(ids)
+	var root_after := {}
+	for id in ids:
+		var d: Dictionary = before[id]
+		var r := Rect2(float(d["x"]), float(d["y"]), float(d["width"]), float(d["height"])).abs()
+		var shift := Vector2.ZERO
+		match mode:
+			"left":
+				shift.x = bounds.position.x - r.position.x
+			"hcenter":
+				shift.x = bounds.get_center().x - r.get_center().x
+			"right":
+				shift.x = bounds.end.x - r.end.x
+			"top":
+				shift.y = bounds.position.y - r.position.y
+			"vcenter":
+				shift.y = bounds.get_center().y - r.get_center().y
+			"bottom":
+				shift.y = bounds.end.y - r.end.y
+		root_after[id] = {"x": roundf(float(d["x"]) + shift.x), "y": roundf(float(d["y"]) + shift.y)}
+	# Frames and groups carry their children.
+	commit_props("Align " + mode, before, transform_subtrees(before, root_after))
+
+
 # --- Layer order ------------------------------------------------------------
 
 func set_order(new_order: Array, action := "Reorder layers") -> void:
