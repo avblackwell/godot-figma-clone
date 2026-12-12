@@ -1,21 +1,97 @@
 class_name DesignNode
 extends RefCounted
-## One layer in a design document: a rectangle, ellipse or line.
+## One layer in a design document: a rectangle, ellipse, polygon, star,
+## line (arrows are lines with end caps), vector path, text, frame or group.
 ##
 ## Holds plain data plus geometry helpers (bounds, outline, hit testing).
 ## Rendering lives in CanvasView and persistence goes through to_dict() and
 ## apply_dict(), which are also what undo/redo snapshots are made of.
 ##
-## For rectangles and ellipses `position` is the top-left corner and `size` is
-## never negative. For lines `position` is the start point and `size` is the
-## vector from start to end, so it can be negative.
+## For rectangles, ellipses, polygons and stars `position` is the top-left
+## corner of the unrotated box and `size` is never negative. `rotation` (degrees, positive is
+## counter-clockwise on screen, as in the design panel) and the flips turn that
+## box about its centre; get_transform() maps the box into the document.
+##
+## For lines `position` is the start point and `size` is the vector from start
+## to end, so it can be negative. Lines never store a rotation or flip: turning
+## a line moves its end points, and get_rotation_degrees() reports its angle.
+##
+## Text layers keep their box in `position` and `size`. Auto width text sizes
+## the box to its content, auto height text keeps its width and grows down,
+## and fixed text keeps both. The box is refitted whenever a property that
+## changes the text's layout is applied.
+##
+## Vector layers keep their bezier vertices in `path_points`, relative to
+## `position`, with handles as offsets from each vertex (see PathGeometry).
+## `position` and `size` always match the exact bounds of the curve, so moving
+## and resizing work like any other layer: changing the size without new
+## points scales the path.
+##
+## Frames and groups are containers: other layers point at them through
+## `parent_id`. Every layer keeps absolute document coordinates, so moving a
+## container means moving its descendants too (AppState does that). A group's
+## position and size always fit its children; DesignDocument keeps them in
+## sync, so like a line a group stores no rotation of its own: turning it turns
+## its children. A frame has its own geometry, fill, stroke and rotation, and
+## can clip its children.
+##
+## A layer's fill is either a solid colour or an image. With an image fill,
+## `fill_image` holds the image's hash in the document's image store and the
+## alpha of `fill` is the image's opacity (its colour is kept for switching
+## back to solid).
 
 const TYPE_RECT := "rect"
 const TYPE_ELLIPSE := "ellipse"
 const TYPE_LINE := "line"
-const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE]
+const TYPE_POLYGON := "polygon"
+const TYPE_STAR := "star"
+const TYPE_VECTOR := "vector"
+const TYPE_TEXT := "text"
+const TYPE_FRAME := "frame"
+const TYPE_GROUP := "group"
+const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_POLYGON, TYPE_STAR, TYPE_VECTOR, TYPE_TEXT, TYPE_FRAME, TYPE_GROUP]
+const CONTAINER_TYPES := [TYPE_FRAME, TYPE_GROUP]
+
+## Stroke end caps for lines, in the order the design panel lists them.
+const CAP_NONE := "none"
+const CAP_LINE_ARROW := "line_arrow"
+const CAP_TRIANGLE_ARROW := "triangle_arrow"
+const CAP_REVERSED_TRIANGLE := "reversed_triangle"
+const CAP_CIRCLE_ARROW := "circle_arrow"
+const CAP_DIAMOND_ARROW := "diamond_arrow"
+const CAP_ROUND := "round"
+const CAP_SQUARE := "square"
+const CAPS := [CAP_NONE, CAP_LINE_ARROW, CAP_TRIANGLE_ARROW, CAP_REVERSED_TRIANGLE, CAP_CIRCLE_ARROW, CAP_DIAMOND_ARROW, CAP_ROUND, CAP_SQUARE]
+
+const MIN_POINTS := 3
+const MAX_POINTS := 60
+const DEFAULT_POLYGON_POINTS := 3
+const DEFAULT_STAR_POINTS := 5
+const DEFAULT_STAR_RATIO := 0.382
+const MIN_STAR_RATIO := 0.001
+
+
+const RESIZE_AUTO_WIDTH := "auto_width"
+const RESIZE_AUTO_HEIGHT := "auto_height"
+const RESIZE_FIXED := "fixed"
+const ALIGN_LEFT := "left"
+const ALIGN_CENTER := "center"
+const ALIGN_RIGHT := "right"
+const ALIGN_JUSTIFY := "justify"
+const ALIGN_TOP := "top"
+const ALIGN_BOTTOM := "bottom"
+const LINE_HEIGHT_AUTO := "auto"
+const LINE_HEIGHT_PX := "px"
+const LINE_HEIGHT_PERCENT := "percent"
+const DEFAULT_FONT_SIZE := 12.0
+const DEFAULT_TEXT_COLOR := Color.BLACK
+## Properties that change how text is laid out (and so the box of auto
+## width and auto height text).
+const TEXT_LAYOUT_KEYS := ["text", "font_family", "font_weight", "font_italic", "font_size",
+	"line_height", "line_height_unit", "letter_spacing", "text_align", "text_resize", "width", "height", "type"]
 
 const DEFAULT_FILL := Color("#d9d9d9")
+const DEFAULT_FRAME_FILL := Color("#ffffff")
 const ELLIPSE_SEGMENTS := 96
 const CORNER_SEGMENTS := 12
 
@@ -28,12 +104,56 @@ var corner_radius := 0.0
 var fill := DEFAULT_FILL
 var stroke := Color(0, 0, 0, 0)
 var stroke_width := 1.0
+var fill_image := ""
+var image_mode := ImagePaint.MODE_FILL
+var image_rotation := 0
+var image_scale := 1.0
+## Visible part of the image in crop mode, in image units (0..1).
+var image_crop := Rect2(0, 0, 1, 1)
+## Polygons: number of corners. Stars: number of points.
+var point_count := DEFAULT_POLYGON_POINTS
+## Stars: inner radius as a fraction of the outer radius (0..1).
+var star_ratio := DEFAULT_STAR_RATIO
+## Lines: decoration at the start and end points (one of CAPS).
+var start_cap := CAP_NONE
+var end_cap := CAP_NONE
 var opacity := 1.0
 var visible := true
 var locked := false
+## Vector layers only: vertices relative to `position`, and handle offsets.
+var path_points := PackedVector2Array()
+var path_in := PackedVector2Array()
+var path_out := PackedVector2Array()
+var path_closed := false
+var rotation := 0.0
+var flip_x := false
+var flip_y := false
+## Id of the containing frame or group, or "" for a layer on the page.
+var parent_id := ""
+## Frames only: hide the parts of children outside the frame.
+var clip_content := true
 ## Export settings shown in the design panel's Export section. Each entry is a
 ## dictionary as made by DesignExporter.make_setting().
 var export_settings: Array = []
+
+# Text layers only.
+var text := ""
+var font_family := FontLibrary.DEFAULT_FAMILY
+var font_weight := 400
+var font_italic := false
+var font_size := DEFAULT_FONT_SIZE
+## Meaning depends on line_height_unit; ignored when it is "auto".
+var line_height := 0.0
+var line_height_unit := LINE_HEIGHT_AUTO
+## Percent of the font size, as in "2%".
+var letter_spacing := 0.0
+var text_align := ALIGN_LEFT
+var text_align_vertical := ALIGN_TOP
+var text_resize := RESIZE_AUTO_WIDTH
+## While true the layer's name follows its text (until it is renamed).
+var auto_name := true
+var _layout: TextLayout
+var _layout_key := ""
 
 
 static func create(node_type: String) -> DesignNode:
@@ -45,7 +165,47 @@ static func create(node_type: String) -> DesignNode:
 		node.stroke = Color.BLACK
 		node.stroke_width = 1.0
 		node.size = Vector2(100, 0)
+	elif node_type == TYPE_STAR:
+		node.point_count = DEFAULT_STAR_POINTS
+	elif node_type == TYPE_VECTOR:
+		node.fill = Color(0, 0, 0, 0)
+		node.stroke = Color.BLACK
+		node.stroke_width = 1.0
+		node.size = Vector2.ZERO
+	elif node_type == TYPE_TEXT:
+		node.fill = DEFAULT_TEXT_COLOR
+		node.size = Vector2.ZERO
+		node.name = "Text"
+	elif node_type == TYPE_FRAME:
+		node.fill = DEFAULT_FRAME_FILL
+	elif node_type == TYPE_GROUP:
+		node.fill = Color(0, 0, 0, 0)
 	return node
+
+
+## A line with a line-arrow end cap, as the Arrow tool draws it.
+static func create_arrow() -> DesignNode:
+	var node := create(TYPE_LINE)
+	node.end_cap = CAP_LINE_ARROW
+	return node
+
+
+## True for lines that carry an arrowhead-style cap at either end (round
+## and square caps only change how the line ends, so they do not count).
+func is_arrow() -> bool:
+	if type != TYPE_LINE:
+		return false
+	for cap in [start_cap, end_cap]:
+		if cap != CAP_NONE and cap != CAP_ROUND and cap != CAP_SQUARE:
+			return true
+	return false
+
+
+## Icon name for this layer in the layers panel.
+func get_icon() -> String:
+	if has_image_fill():
+		return "image"
+	return "arrow" if is_arrow() else type
 
 
 static func generate_id() -> String:
@@ -60,24 +220,250 @@ static func type_label(node_type: String) -> String:
 			return "Ellipse"
 		TYPE_LINE:
 			return "Line"
+		TYPE_POLYGON:
+			return "Polygon"
+		TYPE_STAR:
+			return "Star"
+		TYPE_VECTOR:
+			return "Vector"
+		TYPE_TEXT:
+			return "Text"
+		TYPE_FRAME:
+			return "Frame"
+		TYPE_GROUP:
+			return "Group"
 	return "Layer"
+
+
+static func cap_label(cap: String) -> String:
+	match cap:
+		CAP_LINE_ARROW:
+			return "Line arrow"
+		CAP_TRIANGLE_ARROW:
+			return "Triangle arrow"
+		CAP_REVERSED_TRIANGLE:
+			return "Reversed triangle"
+		CAP_CIRCLE_ARROW:
+			return "Circle arrow"
+		CAP_DIAMOND_ARROW:
+			return "Diamond arrow"
+		CAP_ROUND:
+			return "Round"
+		CAP_SQUARE:
+			return "Square"
+	return "None"
+
+
+static func is_container_type(node_type: String) -> bool:
+	return CONTAINER_TYPES.has(node_type)
+
+
+func is_container() -> bool:
+	return is_container_type(type)
+
+
+func is_frame() -> bool:
+	return type == TYPE_FRAME
+
+
+func is_group() -> bool:
+	return type == TYPE_GROUP
+
+
+func has_fill() -> bool:
+	return type != TYPE_LINE and (fill_image != "" or fill.a > 0.0)
+
+
+func has_image_fill() -> bool:
+	return accepts_image_fill() and fill_image != ""
+
+
+## Text and lines have no area for an image (groups have no fill at all).
+func accepts_image_fill() -> bool:
+	return not (type in [TYPE_LINE, TYPE_TEXT, TYPE_GROUP])
 
 
 func get_end() -> Vector2:
 	return position + size
 
 
-func get_bounds() -> Rect2:
+## The unrotated box (for lines, the normalised box between the end points).
+func get_rect() -> Rect2:
 	return Rect2(position, size).abs()
+
+
+# --- Vector paths -----------------------------------------------------------
+
+func is_vector() -> bool:
+	return type == TYPE_VECTOR
+
+
+## Vertices in document coordinates.
+func get_path_world_points() -> PackedVector2Array:
+	var out := PackedVector2Array()
+	for p in path_points:
+		out.append(p + position)
+	return out
+
+
+## The flattened curve in document coordinates.
+func get_path_polyline() -> PackedVector2Array:
+	return PathGeometry.flatten(get_path_world_points(), path_in, path_out, path_closed)
+
+
+## Properties for a vector layer whose vertices are given in document
+## coordinates. Works out the position and size from the curve bounds and
+## stores vertices relative to it. Use with DesignDocument.set_node_props().
+static func path_props(world_points: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool) -> Dictionary:
+	var b := PathGeometry.bounds(world_points, ins, outs, closed)
+	var local := []
+	for i in world_points.size():
+		var p := world_points[i] - b.position
+		var h_in: Vector2 = ins[i] if i < ins.size() else Vector2.ZERO
+		var h_out: Vector2 = outs[i] if i < outs.size() else Vector2.ZERO
+		local.append([p.x, p.y, h_in.x, h_in.y, h_out.x, h_out.y])
+	return {
+		"x": b.position.x,
+		"y": b.position.y,
+		"width": b.size.x,
+		"height": b.size.y,
+		"points": local,
+		"closed": closed,
+	}
+
+
+## Like path_props(), for new vertices of this layer given in its unrotated
+## frame as it was when `ref_rect` was its box. For a rotated or flipped
+## layer the box moves so that vertices that did not change stay where they
+## are drawn, even though the box (and so its pivot) changed.
+func path_props_keep(world_points: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool, ref_rect := Rect2()) -> Dictionary:
+	var props := path_props(world_points, ins, outs, closed)
+	if not is_transformed():
+		return props
+	if ref_rect == Rect2():
+		ref_rect = get_rect()
+	var linear := get_transform()
+	linear.origin = Vector2.ZERO
+	var shift: Vector2 = Rect2(props["x"], props["y"], props["width"], props["height"]).get_center() - ref_rect.get_center()
+	var d := linear * shift - shift
+	props["x"] += d.x
+	props["y"] += d.y
+	return props
+
+
+## Converts a document point to this layer's unrotated frame.
+func to_local_frame(p: Vector2) -> Vector2:
+	return get_transform().affine_inverse() * p if is_transformed() else p
+
+
+func _path_to_array() -> Array:
+	var out := []
+	for i in path_points.size():
+		var p := path_points[i]
+		out.append([p.x, p.y, path_in[i].x, path_in[i].y, path_out[i].x, path_out[i].y])
+	return out
+
+
+func _path_from_array(raw: Variant) -> void:
+	path_points = PackedVector2Array()
+	path_in = PackedVector2Array()
+	path_out = PackedVector2Array()
+	if not (raw is Array):
+		return
+	for item in raw:
+		if not (item is Array) or item.size() < 2:
+			continue
+		var v := []
+		for k in 6:
+			v.append(float(item[k]) if k < item.size() else 0.0)
+		path_points.append(Vector2(v[0], v[1]))
+		path_in.append(Vector2(v[2], v[3]))
+		path_out.append(Vector2(v[4], v[5]))
+
+
+## Scales the path when the layer was resized without new points. An axis
+## with no extent cannot be scaled, so it stays flat.
+func _scale_path(old_size: Vector2) -> void:
+	var factor := Vector2(
+		size.x / old_size.x if old_size.x > 0.0 else 1.0,
+		size.y / old_size.y if old_size.y > 0.0 else 1.0)
+	if old_size.x <= 0.0:
+		size.x = 0.0
+	if old_size.y <= 0.0:
+		size.y = 0.0
+	for i in path_points.size():
+		path_points[i] *= factor
+		path_in[i] *= factor
+		path_out[i] *= factor
+func get_center() -> Vector2:
+	return position + size * 0.5
+
+
+func is_transformed() -> bool:
+	return has_own_rotation() and (not is_zero_approx(normalize_degrees(rotation)) or flip_x or flip_y)
+
+
+## Maps points of the unrotated box (document coordinates) to where they are
+## drawn: flip, then rotate, both about the box centre.
+func get_transform() -> Transform2D:
+	if not is_transformed():
+		return Transform2D.IDENTITY
+	var c := get_center()
+	var scale := Vector2(-1.0 if flip_x else 1.0, -1.0 if flip_y else 1.0)
+	var turn := Transform2D(-deg_to_rad(rotation), scale, 0.0, Vector2.ZERO)
+	return Transform2D(0.0, c) * turn * Transform2D(0.0, -c)
+
+
+## Where the box's own top-left corner ends up: what X and Y show for a single
+## rotated or flipped layer.
+func get_origin() -> Vector2:
+	return get_transform() * position
+
+
+## The angle shown in the rotation field, in (-180, 180].
+func get_rotation_degrees() -> float:
+	if type == TYPE_LINE:
+		if size == Vector2.ZERO:
+			return 0.0
+		return normalize_degrees(-rad_to_deg(size.angle()))
+	return normalize_degrees(rotation)
+
+
+## Corners of the (possibly rotated) box, clockwise from the box's top-left.
+func get_corners() -> PackedVector2Array:
+	var r := get_rect()
+	var xf := get_transform()
+	return PackedVector2Array([xf * r.position, xf * Vector2(r.end.x, r.position.y), xf * r.end, xf * Vector2(r.position.x, r.end.y)])
+
+
+## Axis-aligned bounds of what is drawn (ignoring stroke width).
+func get_bounds() -> Rect2:
+	if not is_transformed():
+		return get_rect()
+	var corners := get_corners()
+	var b := Rect2(corners[0], Vector2.ZERO)
+	for p in corners:
+		b = b.expand(p)
+	return b
 
 
 ## Closed outline in document coordinates (for lines, the two end points).
 ## Shapes are kept as polygons so later features such as boolean operations
 ## (Geometry2D.merge_polygons and friends) can work on the same data.
 func get_outline() -> PackedVector2Array:
+	var pts := get_local_outline()
+	if is_transformed():
+		pts = get_transform() * pts
+	return pts
+
+
+## Outline of the unrotated shape.
+func get_local_outline() -> PackedVector2Array:
 	var pts := PackedVector2Array()
-	var b := get_bounds()
+	var b := get_rect()
 	match type:
+		TYPE_VECTOR:
+			return get_path_polyline()
 		TYPE_LINE:
 			pts.append(position)
 			pts.append(get_end())
@@ -87,6 +473,8 @@ func get_outline() -> PackedVector2Array:
 			for i in ELLIPSE_SEGMENTS:
 				var a := TAU * i / ELLIPSE_SEGMENTS
 				pts.append(c + Vector2(cos(a) * r.x, sin(a) * r.y))
+		TYPE_POLYGON, TYPE_STAR:
+			pts = round_corners(get_vertices(), corner_radius)
 		_:
 			var radius := minf(corner_radius, minf(b.size.x, b.size.y) * 0.5)
 			if radius <= 0.0:
@@ -113,23 +501,197 @@ func get_outline() -> PackedVector2Array:
 	return pts
 
 
+## Corner points of a polygon or star, clockwise from the top, before any
+## corner rounding. Like a regular shape inscribed in a circle, then stretched
+## so its outer corners touch every side of the bounding box.
+func get_vertices() -> PackedVector2Array:
+	var unit := regular_vertices(type == TYPE_STAR, point_count, star_ratio)
+	var ub := Rect2(unit[0], Vector2.ZERO)
+	for p in unit:
+		ub = ub.expand(p)
+	var b := get_rect()
+	var pts := PackedVector2Array()
+	for p in unit:
+		var t := Vector2(
+			(p.x - ub.position.x) / ub.size.x if ub.size.x > 0.0 else 0.5,
+			(p.y - ub.position.y) / ub.size.y if ub.size.y > 0.0 else 0.5)
+		pts.append(b.position + t * b.size)
+	return pts
+
+
+## Unit-circle corners for a regular polygon (count corners) or a star
+## (count points alternating with inner corners at `ratio`), starting at the
+## top and going clockwise.
+static func regular_vertices(star: bool, count: int, ratio: float) -> PackedVector2Array:
+	count = clampi(count, MIN_POINTS, MAX_POINTS)
+	var pts := PackedVector2Array()
+	var steps := count * 2 if star else count
+	for i in steps:
+		var a := -PI * 0.5 + TAU * i / steps
+		var r := ratio if star and i % 2 == 1 else 1.0
+		pts.append(Vector2(cos(a), sin(a)) * r)
+	return pts
+
+
+## Rounds every corner of a closed polygon with an arc of up to `radius`,
+## shrinking the arc where the neighbouring edges are too short. Works for
+## convex and concave corners alike (star points and their inner corners).
+static func round_corners(pts: PackedVector2Array, radius: float) -> PackedVector2Array:
+	if radius <= 0.0 or pts.size() < 3:
+		return pts
+	var out := PackedVector2Array()
+	var n := pts.size()
+	for i in n:
+		var p := pts[i]
+		var prev := pts[(i - 1 + n) % n]
+		var next := pts[(i + 1) % n]
+		var u := prev - p
+		var v := next - p
+		var lu := u.length()
+		var lv := v.length()
+		if lu < 0.0001 or lv < 0.0001:
+			out.append(p)
+			continue
+		u /= lu
+		v /= lv
+		var theta := acos(clampf(u.dot(v), -1.0, 1.0))
+		if theta < 0.0001 or theta > PI - 0.0001:
+			out.append(p)
+			continue
+		var half := theta * 0.5
+		var t := minf(radius / tan(half), minf(lu, lv) * 0.5)
+		var r := t * tan(half)
+		var t1 := p + u * t
+		var t2 := p + v * t
+		var center := p + (u + v).normalized() * (r / sin(half))
+		var a1 := (t1 - center).angle()
+		var sweep := wrapf((t2 - center).angle() - a1, -PI, PI)
+		var segs := maxi(2, ceili(absf(sweep) / (PI * 0.5) * CORNER_SEGMENTS))
+		for s in segs + 1:
+			out.append(center + Vector2.from_angle(a1 + sweep * s / segs) * r)
+	return out
+
+
 func hit_test(point: Vector2, tolerance: float) -> bool:
+	if is_transformed():
+		point = get_transform().affine_inverse() * point
 	match type:
+		TYPE_POLYGON, TYPE_STAR:
+			var outline := get_local_outline()
+			if Geometry2D.is_point_in_polygon(point, outline):
+				return true
+			var reach := tolerance + (stroke_width * 0.5 if stroke.a > 0.0 else 0.0)
+			for i in outline.size():
+				var q := Geometry2D.get_closest_point_to_segment(point, outline[i], outline[(i + 1) % outline.size()])
+				if q.distance_to(point) <= reach:
+					return true
+			return false
+		TYPE_VECTOR:
+			if not get_rect().grow(tolerance + stroke_width * 0.5).has_point(point):
+				return false
+			var pts := get_path_polyline()
+			if pts.size() == 1:
+				return pts[0].distance_to(point) <= tolerance
+			var reach := tolerance + maxf(stroke_width * 0.5, 0.0)
+			var count := pts.size() if path_closed else pts.size() - 1
+			for i in count:
+				var q := Geometry2D.get_closest_point_to_segment(point, pts[i], pts[(i + 1) % pts.size()])
+				if q.distance_to(point) <= reach:
+					return true
+			return fill.a > 0.0 and pts.size() > 2 and Geometry2D.is_point_in_polygon(point, pts)
 		TYPE_LINE:
 			var closest := Geometry2D.get_closest_point_to_segment(point, position, get_end())
 			return closest.distance_to(point) <= tolerance + stroke_width * 0.5
 		TYPE_ELLIPSE:
-			var b := get_bounds()
+			var b := get_rect()
 			var r := b.size * 0.5 + Vector2(tolerance, tolerance)
 			if r.x <= 0.0 or r.y <= 0.0:
 				return false
 			var d := (point - b.get_center()) / r
 			return d.length_squared() <= 1.0
-	return get_bounds().grow(tolerance).has_point(point)
+		TYPE_GROUP:
+			# A group is only hit through its children (see DesignDocument).
+			return false
+		TYPE_FRAME:
+			return get_rect().has_point(point)
+	return get_rect().grow(tolerance).has_point(point)
+
+
+## True if the layer's box touches `rect` (marquee selection).
+func intersects_rect(rect: Rect2) -> bool:
+	if not rect.intersects(get_bounds(), true):
+		return false
+	if not is_transformed():
+		return true
+	var box := PackedVector2Array([rect.position, Vector2(rect.end.x, rect.position.y), rect.end, Vector2(rect.position.x, rect.end.y)])
+	return not Geometry2D.intersect_polygons(get_corners(), box).is_empty()
+
+
+# --- Rotation and flipping --------------------------------------------------
+
+## True for layers whose own box can be turned or flipped. Lines turn their
+## end points instead, and groups turn their children.
+func has_own_rotation() -> bool:
+	return type != TYPE_LINE and type != TYPE_GROUP
+
+
+## Turns the layer about `pivot` by `degrees` (positive is counter-clockwise).
+## For a container this turns only the container itself; AppState turns its
+## descendants with it.
+func rotate_about(pivot: Vector2, degrees: float) -> void:
+	var turn := Transform2D(-deg_to_rad(degrees), Vector2.ZERO)
+	if type == TYPE_LINE:
+		var start := pivot + turn * (position - pivot)
+		var end := pivot + turn * (get_end() - pivot)
+		position = start
+		size = end - start
+		return
+	var c := pivot + turn * (get_center() - pivot)
+	position = c - size * 0.5
+	if has_own_rotation():
+		rotation = normalize_degrees(rotation + degrees)
+
+
+## Mirrors the layer across the vertical (horizontal=true) or horizontal line
+## through `pivot`.
+func flip_about(pivot: Vector2, horizontal: bool) -> void:
+	var mirror := func(p: Vector2) -> Vector2:
+		return Vector2(2.0 * pivot.x - p.x, p.y) if horizontal else Vector2(p.x, 2.0 * pivot.y - p.y)
+	if type == TYPE_LINE:
+		var start: Vector2 = mirror.call(position)
+		var end: Vector2 = mirror.call(get_end())
+		position = start
+		size = end - start
+		return
+	var c: Vector2 = mirror.call(get_center())
+	position = c - size * 0.5
+	if not has_own_rotation():
+		return
+	# Mirroring a turned box equals turning the other way with the box's own
+	# axis flipped.
+	rotation = normalize_degrees(-rotation)
+	if horizontal:
+		flip_x = not flip_x
+	else:
+		flip_y = not flip_y
+
+
+## Sets the angle shown in the rotation field, turning about the centre.
+func set_rotation_degrees(degrees: float) -> void:
+	rotate_about(get_center(), normalize_degrees(degrees - get_rotation_degrees()))
+
+
+static func normalize_degrees(degrees: float) -> float:
+	var d := fposmod(degrees + 180.0, 360.0) - 180.0
+	if d <= -180.0 + 1e-9:
+		d = 180.0
+	if absf(d) < 1e-9:
+		d = 0.0
+	return d
 
 
 func to_dict() -> Dictionary:
-	return {
+	var d := {
 		"id": id,
 		"type": type,
 		"name": name,
@@ -139,23 +701,59 @@ func to_dict() -> Dictionary:
 		"height": size.y,
 		"corner_radius": corner_radius,
 		"fill": fill.to_html(true),
+		"fill_image": fill_image,
+		"image_mode": image_mode,
+		"image_rotation": image_rotation,
+		"image_scale": image_scale,
+		"image_crop": [image_crop.position.x, image_crop.position.y, image_crop.size.x, image_crop.size.y],
 		"stroke": stroke.to_html(true),
 		"stroke_width": stroke_width,
+		"point_count": point_count,
+		"star_ratio": star_ratio,
+		"start_cap": start_cap,
+		"end_cap": end_cap,
 		"opacity": opacity,
 		"visible": visible,
 		"locked": locked,
+		"rotation": rotation,
+		"flip_x": flip_x,
+		"flip_y": flip_y,
+		"parent_id": parent_id,
+		"clip_content": clip_content,
 		"exports": export_settings.duplicate(true),
 	}
+	if type == TYPE_VECTOR:
+		d["points"] = _path_to_array()
+		d["closed"] = path_closed
+	if type == TYPE_TEXT:
+		d.merge({
+			"text": text,
+			"font_family": font_family,
+			"font_weight": font_weight,
+			"font_italic": font_italic,
+			"font_size": font_size,
+			"line_height": line_height,
+			"line_height_unit": line_height_unit,
+			"letter_spacing": letter_spacing,
+			"text_align": text_align,
+			"text_align_vertical": text_align_vertical,
+			"text_resize": text_resize,
+			"auto_name": auto_name,
+		})
+	return d
 
 
 ## Applies any subset of the keys produced by to_dict().
 func apply_dict(data: Dictionary, include_id := true) -> void:
+	var old_size := size
 	if include_id and data.has("id"):
 		id = str(data["id"])
 	if data.has("type"):
 		type = str(data["type"])
 	if data.has("name"):
 		name = str(data["name"])
+	if data.has("exports"):
+		export_settings = DesignExporter.normalize_settings(data["exports"])
 	if data.has("x"):
 		position.x = float(data["x"])
 	if data.has("y"):
@@ -168,20 +766,146 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		corner_radius = maxf(0.0, float(data["corner_radius"]))
 	if data.has("fill"):
 		fill = parse_color(data["fill"], fill)
+	if data.has("fill_image"):
+		fill_image = str(data["fill_image"]) if data["fill_image"] != null else ""
+	if data.has("image_mode"):
+		var mode := str(data["image_mode"])
+		image_mode = mode if ImagePaint.MODES.has(mode) else ImagePaint.MODE_FILL
+	if data.has("image_rotation"):
+		image_rotation = posmod(snappedi(int(data["image_rotation"]), 90), 360)
+	if data.has("image_scale"):
+		image_scale = maxf(ImagePaint.MIN_TILE_SCALE, float(data["image_scale"]))
+	if data.has("image_crop"):
+		image_crop = _parse_crop(data["image_crop"])
 	if data.has("stroke"):
 		stroke = parse_color(data["stroke"], stroke)
 	if data.has("stroke_width"):
 		stroke_width = maxf(0.0, float(data["stroke_width"]))
+	if data.has("point_count"):
+		point_count = clampi(int(data["point_count"]), MIN_POINTS, MAX_POINTS)
+	if data.has("star_ratio"):
+		star_ratio = clampf(float(data["star_ratio"]), MIN_STAR_RATIO, 1.0)
+	if data.has("start_cap"):
+		start_cap = _parse_cap(data["start_cap"])
+	if data.has("end_cap"):
+		end_cap = _parse_cap(data["end_cap"])
 	if data.has("opacity"):
 		opacity = clampf(float(data["opacity"]), 0.0, 1.0)
 	if data.has("visible"):
 		visible = bool(data["visible"])
 	if data.has("locked"):
 		locked = bool(data["locked"])
-	if data.has("exports"):
-		export_settings = DesignExporter.normalize_settings(data["exports"])
+	if data.has("closed"):
+		path_closed = bool(data["closed"])
+	if data.has("text"):
+		text = str(data["text"])
+	if data.has("font_family"):
+		font_family = str(data["font_family"])
+	if data.has("font_weight"):
+		font_weight = clampi(int(data["font_weight"]), 100, 900)
+	if data.has("font_italic"):
+		font_italic = bool(data["font_italic"])
+	if data.has("font_size"):
+		font_size = clampf(float(data["font_size"]), 1.0, 10000.0)
+	if data.has("line_height"):
+		line_height = maxf(0.0, float(data["line_height"]))
+	if data.has("line_height_unit"):
+		line_height_unit = _pick(data["line_height_unit"], [LINE_HEIGHT_AUTO, LINE_HEIGHT_PX, LINE_HEIGHT_PERCENT], line_height_unit)
+	if data.has("letter_spacing"):
+		letter_spacing = float(data["letter_spacing"])
+	if data.has("text_align"):
+		text_align = _pick(data["text_align"], [ALIGN_LEFT, ALIGN_CENTER, ALIGN_RIGHT, ALIGN_JUSTIFY], text_align)
+	if data.has("text_align_vertical"):
+		text_align_vertical = _pick(data["text_align_vertical"], [ALIGN_TOP, ALIGN_CENTER, ALIGN_BOTTOM], text_align_vertical)
+	if data.has("text_resize"):
+		text_resize = _pick(data["text_resize"], [RESIZE_AUTO_WIDTH, RESIZE_AUTO_HEIGHT, RESIZE_FIXED], text_resize)
+	if data.has("auto_name"):
+		auto_name = bool(data["auto_name"])
+	if data.has("rotation"):
+		rotation = normalize_degrees(float(data["rotation"]))
+	if data.has("flip_x"):
+		flip_x = bool(data["flip_x"])
+	if data.has("flip_y"):
+		flip_y = bool(data["flip_y"])
+	if data.has("parent_id"):
+		parent_id = str(data["parent_id"])
+	if data.has("clip_content"):
+		clip_content = bool(data["clip_content"])
+	if not has_own_rotation():
+		rotation = 0.0
+		flip_x = false
+		flip_y = false
 	if type != TYPE_LINE:
 		size = size.max(Vector2.ZERO)
+	if type == TYPE_VECTOR:
+		if data.has("points"):
+			_path_from_array(data["points"])
+		elif size != old_size:
+			_scale_path(old_size)
+	if type == TYPE_TEXT:
+		if auto_name and data.has("text"):
+			name = name_for_text(text)
+		if TEXT_LAYOUT_KEYS.any(func(k): return data.has(k)):
+			fit_text()
+
+
+static func _pick(value: Variant, allowed: Array, fallback: String) -> String:
+	var s := str(value)
+	return s if allowed.has(s) else fallback
+
+
+## Layer name for a text layer that follows its content.
+static func name_for_text(content: String) -> String:
+	var first := content.strip_edges().split("\n")[0].strip_edges()
+	if first == "":
+		return "Text"
+	return first.left(40)
+
+
+## Line layout for a text layer, cached until a property it depends on
+## changes.
+func get_text_layout() -> TextLayout:
+	var key := "%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s" % [text, font_family, font_weight, font_italic, font_size,
+		line_height, line_height_unit, letter_spacing, text_align, text_align_vertical, text_resize,
+		_layout_box_key()]
+	if _layout == null or key != _layout_key:
+		_layout = TextLayout.build(self)
+		_layout_key = key
+	return _layout
+
+
+func _layout_box_key() -> String:
+	match text_resize:
+		RESIZE_AUTO_WIDTH:
+			return ""
+		RESIZE_AUTO_HEIGHT:
+			return str(size.x)
+	return str(size)
+
+
+## Resizes the box of auto width and auto height text to fit its content.
+## Auto width text grows away from its alignment edge: left-aligned text
+## grows to the right, centred text both ways, right-aligned text leftwards;
+## text always grows downwards, along its own axes when rotated.
+func fit_text() -> void:
+	if type != TYPE_TEXT or text_resize == RESIZE_FIXED:
+		return
+	var layout := get_text_layout()
+	var new_size := Vector2(size.x, layout.content_size.y)
+	if text_resize == RESIZE_AUTO_WIDTH:
+		new_size.x = maxf(ceilf(layout.content_size.x * 100.0) / 100.0, 1.0)
+	if new_size.is_equal_approx(size):
+		size = new_size
+		return
+	# The point on the top edge at the alignment side stays where it is drawn,
+	# also when the layer is rotated or flipped.
+	var ax := 0.0
+	if size.x > 0.0:
+		ax = {ALIGN_CENTER: 0.5, ALIGN_RIGHT: 1.0}.get(text_align, 0.0) if text_resize == RESIZE_AUTO_WIDTH else 0.0
+	var before := get_transform() * (position + Vector2(size.x * ax, 0.0))
+	size = new_size
+	var after := get_transform() * (position + Vector2(size.x * ax, 0.0))
+	position += before - after
 
 
 static func from_dict(data: Dictionary) -> DesignNode:
@@ -199,6 +923,93 @@ func clone_with_new_id() -> DesignNode:
 	var copy := DesignNode.from_dict(to_dict())
 	copy.id = generate_id()
 	return copy
+
+
+static func _parse_crop(value: Variant) -> Rect2:
+	if value is Rect2:
+		return value
+	if value is Array and value.size() == 4:
+		var r := Rect2(float(value[0]), float(value[1]), float(value[2]), float(value[3]))
+		if r.size.x > 0.0 and r.size.y > 0.0:
+			return r
+	return Rect2(0, 0, 1, 1)
+
+
+static func _parse_cap(value: Variant) -> String:
+	var cap := str(value)
+	return cap if CAPS.has(cap) else CAP_NONE
+
+
+# --- Line caps ----------------------------------------------------------------
+
+## How far a cap reaches along the line, in document units, for a stroke of
+## weight `w`. Caps grow with the stroke weight.
+static func cap_size(w: float) -> float:
+	return 4.0 + w * 3.0
+
+
+## Geometry for drawing a line with its caps, in document coordinates:
+## "shaft" is the stroked segment (trimmed or extended to meet the caps),
+## "strokes" are open polylines stroked at the line's weight and "fills" are
+## closed polygons filled with the stroke colour.
+func get_line_geometry() -> Dictionary:
+	var a := position
+	var b := get_end()
+	var out := {"shaft": PackedVector2Array([a, b]), "strokes": [], "fills": []}
+	var length := a.distance_to(b)
+	if length <= 0.0:
+		return out
+	var dir := (b - a) / length
+	var trim_a := _add_cap(out, start_cap, a, -dir)
+	var trim_b := _add_cap(out, end_cap, b, dir)
+	# Never trim past the middle, so very short arrows keep a shaft.
+	var limit := length * 0.5
+	var shaft_a := a + dir * minf(trim_a, limit)
+	var shaft_b := b - dir * minf(trim_b, limit)
+	out["shaft"] = PackedVector2Array([shaft_a, shaft_b])
+	return out
+
+
+## Adds the shapes for one cap at `tip`, facing outward along `dir`, and
+## returns how far the shaft should be trimmed back from the tip (negative
+## extends it).
+func _add_cap(out: Dictionary, cap: String, tip: Vector2, dir: Vector2) -> float:
+	var w := maxf(stroke_width, 0.0)
+	var size := cap_size(w)
+	var side := dir.orthogonal()
+	match cap:
+		CAP_LINE_ARROW:
+			var back := tip - dir * size
+			out["strokes"].append(PackedVector2Array([back + side * size * 0.75, tip, back - side * size * 0.75]))
+			return w * 0.5
+		CAP_TRIANGLE_ARROW:
+			var back := tip - dir * size * 1.2
+			out["fills"].append(PackedVector2Array([tip, back + side * size * 0.6, back - side * size * 0.6]))
+			return size
+		CAP_REVERSED_TRIANGLE:
+			var back := tip - dir * size * 1.2
+			out["fills"].append(PackedVector2Array([back, tip - side * size * 0.6, tip + side * size * 0.6]))
+			return 0.0
+		CAP_CIRCLE_ARROW:
+			out["fills"].append(_circle(tip, size * 0.5))
+			return 0.0
+		CAP_DIAMOND_ARROW:
+			var h := size * 0.6
+			out["fills"].append(PackedVector2Array([tip + dir * h, tip + side * h, tip - dir * h, tip - side * h]))
+			return 0.0
+		CAP_ROUND:
+			out["fills"].append(_circle(tip, w * 0.5))
+			return 0.0
+		CAP_SQUARE:
+			return -w * 0.5
+	return 0.0
+
+
+static func _circle(c: Vector2, r: float) -> PackedVector2Array:
+	var pts := PackedVector2Array()
+	for i in 24:
+		pts.append(c + Vector2.from_angle(TAU * i / 24.0) * r)
+	return pts
 
 
 static func parse_color(value: Variant, fallback: Color) -> Color:

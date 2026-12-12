@@ -165,9 +165,9 @@ func _refresh() -> void:
 	_export_button.visible = not mixed and not list.is_empty()
 	var nodes := state.get_selected_nodes()
 	if nodes.is_empty():
-		_export_button.text = "Export " + DesignExporter.PAGE_NAME
+		_export_button.text = "Export " + (state.document.current_page.name if state.document.current_page.name != "" else DesignExporter.PAGE_NAME)
 	elif nodes.size() == 1:
-		_export_button.text = "Export " + str(DesignExporter.layer_target(nodes[0])["name"])
+		_export_button.text = "Export " + (nodes[0].name if nodes[0].name != "" else DesignNode.type_label(nodes[0].type))
 	else:
 		_export_button.text = "Export %d layers" % nodes.size()
 

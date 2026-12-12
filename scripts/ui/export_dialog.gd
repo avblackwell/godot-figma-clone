@@ -34,7 +34,7 @@ func open(state: AppState) -> void:
 	_targets = state.get_all_export_targets()
 	if _targets.is_empty() and not state.selection.is_empty():
 		var defaults := [DesignExporter.make_setting()]
-		_targets = state.get_selected_nodes().map(func(n): return DesignExporter.layer_target(n, defaults))
+		_targets = state.get_selected_nodes().map(func(n): return DesignExporter.layer_target(state.document, n, defaults))
 	for child in _list.get_children():
 		_list.remove_child(child)
 		child.queue_free()

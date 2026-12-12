@@ -3,10 +3,18 @@ extends Control
 ## One row in the layers panel: type icon, name, and lock/visibility toggles
 ## that show on hover (or always, when the layer is hidden or locked).
 ## Click to select, Shift/Ctrl-click to add, double-click to rename, drag to
-## reorder.
+## reorder (or onto the middle of a frame or group row to move into it).
+## Children are indented under their container, which has an arrow to expand
+## or collapse them.
+
+const INDENT := 16.0
+## Drop hint values: -1 above, 1 below, 2 into.
+const DROP_INTO := 2
 
 var panel: LayersPanel
 var node_id := ""
+var depth := 0
+var has_children := false
 var _hovered := false
 var _rename_edit: LineEdit
 
@@ -32,6 +40,14 @@ func _lock_rect() -> Rect2:
 	return Rect2(Vector2(size.x - 52, (size.y - 16) * 0.5), Vector2(16, 16))
 
 
+func _indent() -> float:
+	return depth * INDENT
+
+
+func _arrow_rect() -> Rect2:
+	return Rect2(Vector2(_indent() + 4, (size.y - 12) * 0.5), Vector2(12, 12))
+
+
 func _draw() -> void:
 	var node := _node()
 	if node == null:
@@ -40,25 +56,35 @@ func _draw() -> void:
 	var r := Rect2(Vector2(6, 1), size - Vector2(12, 2))
 	if selected:
 		draw_style_box(UiTheme.box(UiTheme.ACCENT_SOFT, 5), r)
+	elif panel.is_inside_selection(node_id):
+		draw_style_box(UiTheme.box(Color(UiTheme.ACCENT_SOFT, 0.45), 0), Rect2(Vector2(6, 0), size - Vector2(12, 0)))
 	elif _hovered:
 		draw_style_box(UiTheme.box(UiTheme.HOVER, 5), r)
 	var dim := 0.4 if not node.visible else 1.0
 	var icon_color := Color(UiTheme.TEXT_SECONDARY, dim)
-	Icons.draw(self, node.type, Rect2(Vector2(14, (size.y - 14) * 0.5), Vector2(14, 14)), icon_color)
+	var x := _indent()
+	if has_children:
+		Icons.draw(self, "chevron_down" if panel.is_expanded(node_id) else "chevron_right", _arrow_rect(), UiTheme.TEXT_SECONDARY)
+	Icons.draw(self, node.get_icon(), Rect2(Vector2(x + 18, (size.y - 14) * 0.5), Vector2(14, 14)), icon_color)
 	if _rename_edit == null:
 		var font := get_theme_font("font", "Label")
 		var fs := get_theme_font_size("font_size", "Label")
 		var y := (size.y - font.get_height(fs)) * 0.5 + font.get_ascent(fs)
-		var max_w := size.x - 36 - 60
-		draw_string(font, Vector2(36, y), node.name, HORIZONTAL_ALIGNMENT_LEFT, max_w, fs, Color(UiTheme.TEXT, dim))
+		var max_w := size.x - (x + 40) - 60
+		draw_string(font, Vector2(x + 40, y), node.name, HORIZONTAL_ALIGNMENT_LEFT, max_w, fs, Color(UiTheme.TEXT, dim))
 	if _hovered or node.locked:
 		Icons.draw(self, "lock" if node.locked else "unlock", _lock_rect(), UiTheme.TEXT if _hovered else UiTheme.TEXT_SECONDARY)
 	if _hovered or not node.visible:
 		Icons.draw(self, "eye" if node.visible else "eye_off", _eye_rect(), UiTheme.TEXT if _hovered else UiTheme.TEXT_SECONDARY)
 	var drop := panel.get_drop_hint(self)
-	if drop != 0:
+	if drop == DROP_INTO:
+		var outline := UiTheme.box(Color(0, 0, 0, 0), 5)
+		outline.set_border_width_all(2)
+		outline.border_color = UiTheme.ACCENT
+		draw_style_box(outline, r)
+	elif drop != 0:
 		var y := 0.0 if drop < 0 else size.y - 1.0
-		draw_line(Vector2(8, y), Vector2(size.x - 8, y), UiTheme.ACCENT, 2.0)
+		draw_line(Vector2(x + 8, y), Vector2(size.x - 8, y), UiTheme.ACCENT, 2.0)
 
 
 func _gui_input(event: InputEvent) -> void:
@@ -68,6 +94,9 @@ func _gui_input(event: InputEvent) -> void:
 	if mb.button_index != MOUSE_BUTTON_LEFT:
 		return
 	accept_event()
+	if has_children and _arrow_rect().grow(4).has_point(mb.position):
+		panel.toggle_expanded(node_id)
+		return
 	if _eye_rect().grow(4).has_point(mb.position):
 		panel.toggle_visible(node_id)
 		return
@@ -94,12 +123,24 @@ func _get_drag_data(_at_position: Vector2) -> Variant:
 func _can_drop_data(at_position: Vector2, data: Variant) -> bool:
 	if not (data is Dictionary and data.get("type") == "design_layers"):
 		return false
-	panel.set_drop_hint(self, -1 if at_position.y < size.y * 0.5 else 1)
+	panel.set_drop_hint(self, _drop_zone(at_position))
 	return true
 
 
+## Above or below the row; the middle of a frame or group row means "into".
+func _drop_zone(at_position: Vector2) -> int:
+	var node := _node()
+	if node and node.is_container() and at_position.y > size.y * 0.25 and at_position.y < size.y * 0.75:
+		return DROP_INTO
+	return -1 if at_position.y < size.y * 0.5 else 1
+
+
 func _drop_data(at_position: Vector2, data: Variant) -> void:
-	panel.drop_layers(data["ids"], node_id, at_position.y < size.y * 0.5)
+	var zone := _drop_zone(at_position)
+	if zone == DROP_INTO:
+		panel.drop_into(data["ids"], node_id)
+	else:
+		panel.drop_layers(data["ids"], node_id, zone < 0)
 
 
 func start_rename() -> void:
@@ -108,8 +149,8 @@ func start_rename() -> void:
 		return
 	_rename_edit = LineEdit.new()
 	_rename_edit.text = node.name
-	_rename_edit.position = Vector2(30, 3)
-	_rename_edit.size = Vector2(size.x - 40, size.y - 6)
+	_rename_edit.position = Vector2(_indent() + 34, 3)
+	_rename_edit.size = Vector2(size.x - _indent() - 44, size.y - 6)
 	add_child(_rename_edit)
 	_rename_edit.grab_focus()
 	_rename_edit.select_all()
