@@ -235,7 +235,7 @@ func _start_pen(p: Vector2) -> void:
 	_outs = PackedVector2Array([Vector2.ZERO])
 	_closed = false
 	node.apply_dict(DesignNode.path_props(_pts, _ins, _outs, false), false)
-	state.document.add_node(node)
+	_add_live(node, p)
 	_pen_id = node.id
 	_pen_new = true
 	_pen_before = {}
@@ -287,6 +287,18 @@ func _pen_edit_press(world: Vector2) -> bool:
 		insert_point(hit[0], hit[1])
 		return true
 	return false
+
+
+## Adds a new layer while drawing. Paths started inside a frame go into it,
+## in front of its other contents, like shapes do.
+func _add_live(node: DesignNode, world: Vector2) -> void:
+	var parent := state.frame_at(world)
+	var index := -1
+	if parent:
+		node.parent_id = parent.id
+		for id in [parent.id] + state.document.get_descendant_ids(parent.id):
+			index = maxi(index, state.document.index_of(id) + 1)
+	state.document.add_node(node, index)
 
 
 func _begin_pen_handle(index: int) -> void:
@@ -372,7 +384,7 @@ func _pencil_press(world: Vector2) -> void:
 	node.stroke_width = PENCIL_STROKE
 	_stroke = PackedVector2Array([world])
 	node.apply_dict(DesignNode.path_props(_stroke, PackedVector2Array(), PackedVector2Array(), false), false)
-	state.document.add_node(node)
+	_add_live(node, world)
 	_pen_id = ""
 	_before = {"id": node.id}
 	_mode = Mode.PENCIL

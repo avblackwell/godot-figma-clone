@@ -19,10 +19,12 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 - **Shapes:** rectangles (with corner radius), ellipses and lines. Drag to draw, click to place a default size, Shift to constrain, Alt to draw from the centre. The tool returns to Move after drawing.
 - **Pen and pencil:** the pen (P) draws bezier paths: click for corner points, drag for curves (Alt moves only the outgoing handle, Shift snaps to 45°), click the first point to close, and Enter or Esc to finish; Backspace removes the last point while drawing. The pencil (Shift+P) draws freehand and smooths the stroke into a bezier path.
 - **Point editing:** Enter or double-click a vector layer to edit its points. Click, Shift-click or drag a marquee to select points; drag points, segments or handles (handles stay mirrored unless you hold Alt); Ctrl/Cmd-drag a point to bend out handles; double-click a point to switch corner and smooth; double-click a segment to add a point; arrow keys nudge; Delete removes points. With the pen active, click a segment to add a point or an open end to keep drawing. Enter or Esc stops editing.
-- **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label.
+- **Frames:** draw with the Frame tool (F or A); a frame drawn around layers takes them in, and shapes drawn inside a frame go into it. Frames clip their contents (toggle **Clip content** in the design panel), show their name above the canvas (click or drag it to grab the frame), and can nest. Dragging a layer onto a frame moves it in; dragging it off moves it out. Resizing a frame keeps its children's size and their offset from its top-left corner.
+- **Groups:** Ctrl+G groups the selection, Ctrl+Alt+G wraps it in a frame, Ctrl+Shift+G ungroups (or removes a frame, keeping its contents). A group always fits its children, scales them when resized, and disappears when its last child leaves.
+- **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label. A click picks a whole group or nested frame, while top-level frames let clicks through to their children. Double-click goes one level in, Ctrl-click picks the innermost layer, Enter selects children, Shift+Enter or Esc selects the parent, and a marquee started inside a top-level frame selects within it.
 - **Move and resize:** drag to move (Shift locks the axis, Alt-drag duplicates), corner and edge handles to resize one or many layers (Shift keeps proportions, Alt resizes from the centre), line end points with 45° snapping, arrow-key nudges (Shift for 10 px).
-- **Layers panel:** frontmost first, rename by double-click, drag to reorder, hover to show and toggle visibility and lock.
-- **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
+- **Layers panel:** frontmost first, with children indented under their frame or group and arrows to expand or collapse them (selecting a nested layer on the canvas reveals it). Rename by double-click, drag to reorder, drop onto the middle of a frame or group row to move layers into it, hover to show and toggle visibility and lock.
+- **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection (X and Y measured from the parent frame), opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
 - **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt.
 
@@ -33,6 +35,7 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Action | Shortcut |
 | --- | --- |
 | Move / Hand tool | V / H |
+| Frame | F or A |
 | Rectangle / Ellipse / Line | R / O / L |
 | Pen / Pencil | P / Shift + P |
 | Edit points / stop editing | Enter / Enter or Esc |
@@ -42,7 +45,10 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Undo / Redo | Ctrl + Z / Ctrl + Shift + Z |
 | Copy / Cut / Paste / Duplicate | Ctrl + C / X / V / D |
 | Delete | Delete or Backspace |
-| Select all / none | Ctrl + A / Esc |
+| Select all (at the current level) / none | Ctrl + A / Esc |
+| Group / Frame selection / Ungroup | Ctrl + G / Ctrl + Alt + G / Ctrl + Shift + G |
+| Select children / parent | Enter / Shift + Enter (or Esc) |
+| Select inside a group | Double-click, or Ctrl + click for the innermost layer |
 | Bring forward / backward | Ctrl + ] / Ctrl + [ |
 | Bring to front / back | Ctrl + Alt + ] / Ctrl + Alt + [ |
 | Show/hide, lock/unlock | Ctrl + Shift + H / Ctrl + Shift + L |
@@ -57,7 +63,7 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 ## Project layout
 
 ```
-scripts/model/      DesignNode (a layer), DesignDocument (ordered layers, file format), PathGeometry (bezier math)
+scripts/model/      DesignNode (a layer), DesignDocument (ordered layer tree, file format), PathGeometry (bezier math)
 scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state
 scripts/ui/         CanvasView, PathTools (pen, pencil, point editing), LayersPanel, PropertiesPanel, NumberField, theme and icons
 scripts/main.gd     Window layout, menus, shortcuts, dialogs
@@ -65,7 +71,7 @@ tests/run_tests.gd  Headless tests (model, undo, and a scripted UI session)
 tools/screenshot.gd Renders the screenshot above
 ```
 
-The model knows nothing about the UI. Every edit goes through `AppState` as one of four operations (insert layers, remove layers, set properties, reorder), each recorded in Godot's `UndoRedo`. Shapes expose polygon outlines, so boolean operations can later build on `Geometry2D`, and the small set of operations is the natural unit to sync for multiplayer.
+The model knows nothing about the UI. Every edit goes through `AppState` as one of four operations (insert layers, remove layers, set properties, reorder), each recorded in Godot's `UndoRedo`. Frames and groups fit the same scheme: a layer's container is just its `parent_id` property, layers keep absolute coordinates, and structural edits such as grouping are recorded as a diff of those four operations (`AppState.commit_structure`). Frames clip by intersecting outlines with `Geometry2D`. Shapes expose polygon outlines, so boolean operations can later build on `Geometry2D`, and the small set of operations is the natural unit to sync for multiplayer.
 
 ## Tests
 
@@ -78,4 +84,4 @@ The same commands run in GitHub Actions on every pull request.
 
 ## Not built yet
 
-Frames and groups, rotation, boolean operations, text, images, components, export, and real-time collaboration.
+Auto layout and constraints, rotation, boolean operations, text, images, components, export, and real-time collaboration.

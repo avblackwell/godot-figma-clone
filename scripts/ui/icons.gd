@@ -48,6 +48,18 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			ci.draw_polyline(curve, color, w, true)
 			ci.draw_rect(Rect2(p.call(1.5, 10.5), Vector2(3, 3) * s), color)
 			ci.draw_rect(Rect2(p.call(11.5, 2.5), Vector2(3, 3) * s), color)
+		"chevron_right":
+			ci.draw_polyline(PackedVector2Array([p.call(6.5, 5), p.call(9.5, 8), p.call(6.5, 11)]), color, w, true)
+		"frame":
+			# Four corner brackets around a small dot, like a viewfinder.
+			for c in [Vector2(3, 3), Vector2(13, 3), Vector2(13, 13), Vector2(3, 13)]:
+				var inward := Vector2(signf(8.0 - c.x), signf(8.0 - c.y)) * 3.5
+				ci.draw_polyline(PackedVector2Array([p.call(c.x + inward.x, c.y), p.call(c.x, c.y), p.call(c.x, c.y + inward.y)]), color, w, true)
+			ci.draw_circle(p.call(8, 8), 1.4 * s, color)
+		"group":
+			# Two overlapping squares joined by a bracket.
+			_stroke_rect(ci, Rect2(p.call(2.5, 2.5), Vector2(7, 7) * s), color, w)
+			_stroke_rect(ci, Rect2(p.call(6.5, 6.5), Vector2(7, 7) * s), color, w)
 		"chevron_down":
 			ci.draw_polyline(PackedVector2Array([p.call(5, 6.5), p.call(8, 9.5), p.call(11, 6.5)]), color, w, true)
 		"plus":
