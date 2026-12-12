@@ -93,7 +93,8 @@ const DEFAULT_TEXT_COLOR := Color.BLACK
 ## Properties that change how text is laid out (and so the box of auto
 ## width and auto height text).
 const TEXT_LAYOUT_KEYS := ["text", "font_family", "font_weight", "font_italic", "font_size",
-	"line_height", "line_height_unit", "letter_spacing", "text_align", "text_resize", "width", "height", "type"]
+	"line_height", "line_height_unit", "letter_spacing", "text_align", "text_resize", "width", "height", "type",
+	"styles", "text_case", "list_type", "paragraph_spacing", "paragraph_indent"]
 
 const DEFAULT_FILL := Color("#d9d9d9")
 const DEFAULT_FRAME_FILL := Color("#ffffff")
@@ -204,6 +205,16 @@ var letter_spacing := 0.0
 var text_align := ALIGN_LEFT
 var text_align_vertical := ALIGN_TOP
 var text_resize := RESIZE_AUTO_WIDTH
+var text_decoration := TextStyles.DECORATION_NONE
+var text_case := TextStyles.CASE_ORIGINAL
+## Bulleted or numbered list (per paragraph; this is the base value).
+var list_type := TextStyles.LIST_NONE
+## Extra space after each paragraph, in px.
+var paragraph_spacing := 0.0
+## Indent of the first line of each paragraph, in px.
+var paragraph_indent := 0.0
+## Ranges with their own style (see TextStyles).
+var style_runs: Array = []
 ## While true the layer's name follows its text (until it is renamed).
 var auto_name := true
 var _layout: TextLayout
@@ -836,6 +847,12 @@ func to_dict() -> Dictionary:
 			"text_align": text_align,
 			"text_align_vertical": text_align_vertical,
 			"text_resize": text_resize,
+			"text_decoration": text_decoration,
+			"text_case": text_case,
+			"list_type": list_type,
+			"paragraph_spacing": paragraph_spacing,
+			"paragraph_indent": paragraph_indent,
+			"styles": style_runs.duplicate(true),
 			"auto_name": auto_name,
 		})
 	return d
@@ -914,6 +931,20 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		text_align_vertical = _pick(data["text_align_vertical"], [ALIGN_TOP, ALIGN_CENTER, ALIGN_BOTTOM], text_align_vertical)
 	if data.has("text_resize"):
 		text_resize = _pick(data["text_resize"], [RESIZE_AUTO_WIDTH, RESIZE_AUTO_HEIGHT, RESIZE_FIXED], text_resize)
+	if data.has("text_decoration"):
+		text_decoration = _pick(data["text_decoration"], TextStyles.DECORATIONS, text_decoration)
+	if data.has("text_case"):
+		text_case = _pick(data["text_case"], TextStyles.CASES, text_case)
+	if data.has("list_type"):
+		list_type = _pick(data["list_type"], TextStyles.LISTS, list_type)
+	if data.has("paragraph_spacing"):
+		paragraph_spacing = maxf(0.0, float(data["paragraph_spacing"]))
+	if data.has("paragraph_indent"):
+		paragraph_indent = maxf(0.0, float(data["paragraph_indent"]))
+	if data.has("styles"):
+		style_runs = TextStyles.sanitize(data["styles"], text.length())
+	elif data.has("text"):
+		style_runs = TextStyles.sanitize(style_runs, text.length())
 	if data.has("auto_name"):
 		auto_name = bool(data["auto_name"])
 	if data.has("rotation"):
@@ -962,13 +993,122 @@ static func name_for_text(content: String) -> String:
 ## Line layout for a text layer, cached until a property it depends on
 ## changes.
 func get_text_layout() -> TextLayout:
-	var key := "%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s" % [text, font_family, font_weight, font_italic, font_size,
+	var key := "%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" % [text, font_family, font_weight, font_italic, font_size,
 		line_height, line_height_unit, letter_spacing, text_align, text_align_vertical, text_resize,
-		_layout_box_key()]
+		_layout_box_key(), fill.to_html(true), text_decoration, text_case, list_type, paragraph_spacing, paragraph_indent,
+		str(style_runs)]
 	if _layout == null or key != _layout_key:
 		_layout = TextLayout.build(self)
 		_layout_key = key
 	return _layout
+
+
+## The base style as stored in runs (see TextStyles.CHAR_KEYS).
+func base_text_style() -> Dictionary:
+	return {
+		"font_family": font_family,
+		"font_weight": font_weight,
+		"font_italic": font_italic,
+		"font_size": font_size,
+		"line_height": line_height,
+		"line_height_unit": line_height_unit,
+		"letter_spacing": letter_spacing,
+		"fill": fill.to_html(true),
+		"text_decoration": text_decoration,
+		"text_case": text_case,
+		"list_type": list_type,
+	}
+
+
+func has_mixed_styles() -> bool:
+	return not style_runs.is_empty()
+
+
+## Distinct values of a character key over characters from..to. With
+## from == to, the value at that caret position (as typing would get it).
+func text_style_values(key: String, from := 0, to := -1) -> Array:
+	if to < 0:
+		to = text.length()
+	var base: Variant = base_text_style()[key]
+	if from >= to:
+		if key == "line_height":
+			return [line_height_pair_at(from)]
+		return [typing_overrides(from).get(key, base)]
+	if key == "line_height":
+		var pairs := []
+		for ov in TextStyles.expand(style_runs, text.length()).slice(from, to):
+			var pair := [float(ov.get("line_height", line_height)), str(ov.get("line_height_unit", line_height_unit))]
+			if not pairs.has(pair):
+				pairs.append(pair)
+		return pairs
+	return TextStyles.values(style_runs, text.length(), from, to, key, base)
+
+
+## [line height, unit] at a caret position.
+func line_height_pair_at(index: int) -> Array:
+	var ov := typing_overrides(index)
+	return [float(ov.get("line_height", line_height)), str(ov.get("line_height_unit", line_height_unit))]
+
+
+## Overrides that text typed at `index` takes: those of the character before
+## it, or of the first character at the start.
+func typing_overrides(index: int) -> Dictionary:
+	if style_runs.is_empty():
+		return {}
+	return TextStyles.at(style_runs, maxi(index - 1, 0))
+
+
+## Properties that set `props` (character keys) on characters from..to,
+## for apply_dict(). Widened to whole paragraphs for paragraph keys.
+func range_style_props(from: int, to: int, props: Dictionary) -> Dictionary:
+	if props.keys().any(func(k): return TextStyles.PARAGRAPH_KEYS.has(k)):
+		var r := TextStyles.paragraph_range(text, from, to)
+		from = r.x
+		to = r.y
+	if from <= 0 and to >= text.length():
+		return whole_text_style_props(props)
+	return {"styles": TextStyles.apply(style_runs, text.length(), from, to, props, base_text_style())}
+
+
+## Properties that set `props` on the whole layer: the base style changes
+## and the ranges lose their own value for those keys.
+func whole_text_style_props(props: Dictionary) -> Dictionary:
+	var out := props.duplicate()
+	out["styles"] = TextStyles.without_keys(style_runs, text.length(), props.keys())
+	return out
+
+
+## Properties that change character key `key` on characters from..to with
+## `fn` (old value -> new value), keeping each range's own value as its
+## starting point (font size steps, fill opacity). Over the whole text the
+## base style changes too.
+func map_style_props(from: int, to: int, key: String, fn: Callable) -> Dictionary:
+	var n := text.length()
+	var whole := from <= 0 and to >= n
+	var old_base := base_text_style()
+	var base := old_base.duplicate()
+	var out := {}
+	if whole:
+		base[key] = TextStyles.clean_value(key, fn.call(old_base[key]))
+		out[key] = base[key]
+	var chars := TextStyles.expand(style_runs, n)
+	var cache := {}
+	for i in range(clampi(from, 0, n), clampi(to, 0, n)):
+		var ov: Dictionary = chars[i]
+		if not cache.has(ov):
+			cache[ov] = TextStyles.merge_overrides(ov, {key: fn.call(ov.get(key, old_base[key]))}, base)
+		chars[i] = cache[ov]
+	out["styles"] = TextStyles.compress(chars)
+	return out
+
+
+## Same as whole_text_style_props() for a snapshot dictionary.
+static func whole_text_style_data(data: Dictionary, props: Dictionary) -> Dictionary:
+	var d := data.duplicate()
+	d.merge(props, true)
+	if d.get("type") == TYPE_TEXT and d.has("styles"):
+		d["styles"] = TextStyles.without_keys(d["styles"], str(d.get("text", "")).length(), props.keys())
+	return d
 
 
 func _layout_box_key() -> String:

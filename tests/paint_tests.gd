@@ -341,5 +341,24 @@ func _test_ui() -> void:
 	state.clear_selection()
 	await t.process_frame
 	check(not picker.visible, "clearing the selection closes the picker")
+
+	# Text with characters of their own colour: one row for the colours.
+	var txt := DesignNode.create(DesignNode.TYPE_TEXT)
+	txt.apply_dict({"text": "Hello world", "fill": "000000ff"})
+	txt.apply_dict(txt.range_style_props(0, 5, {"fill": "ff0000ff"}))
+	state.add_new_nodes([txt], "Add")
+	txt = state.document.get_node_by_id(txt.id)
+	await t.process_frame
+	check_eq(fills._row_controls.size(), 1, "text colours have one row")
+	check_eq(fills._row_controls[0].hex.text, "Mixed", "differing character colours show Mixed")
+	fills.set_opacity(0, 50.0, false)
+	check_eq(txt.text_style_values("fill"), ["ff000080", "00000080"], "opacity keeps each range's colour")
+	fills.set_color(0, Color.BLUE)
+	check_eq(txt.text_style_values("fill"), ["0000ff80"], "a colour applies to every character")
+	state.undo_redo.undo()
+	check_eq(txt.text_style_values("fill").size(), 2, "one undo step brings the ranges back")
+	fills.char_colors = []
+	fills.add_paint()
+	check_eq(txt.text_style_values("fill").size(), 1, "new layer fills replace character colours")
 	main.queue_free()
 	await t.process_frame

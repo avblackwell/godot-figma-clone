@@ -19,6 +19,12 @@ signal file_state_changed
 signal paint_focus_changed
 ## Point editing of a vector layer started, ended, or its selected points changed.
 signal path_edit_changed
+## Text editing on the canvas started or ended, or its caret, selection or
+## typing style changed.
+signal text_edit_changed
+
+## The text layer being edited on the canvas, if any (set by the canvas).
+var text_session: TextEditSession
 
 enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL, ARROW, POLYGON, STAR, IMAGE }
 
@@ -670,9 +676,17 @@ func edit_paints(key: String, fn: Callable, action: String, merge := false) -> v
 		var data: Dictionary = before[id].duplicate()
 		var stack: Array = data.get(key, []).duplicate(true)
 		var result: Variant = fn.call(stack)
-		data[key] = result if result is Array else stack
-		after[id] = data
+		after[id] = with_paints(data, key, result if result is Array else stack)
 	commit_props(action, before, after, false, merge)
+
+
+## `data` (a layer snapshot) with paint stack `key` set to `stack`. Text
+## characters lose their own colours when the whole layer gets new fills.
+static func with_paints(data: Dictionary, key: String, stack: Array) -> Dictionary:
+	data[key] = stack
+	if key == "fills" and data.get("type") == DesignNode.TYPE_TEXT and data.has("styles"):
+		data["styles"] = TextStyles.without_keys(data["styles"], str(data.get("text", "")).length(), ["fill"])
+	return data
 
 
 func set_paint_focus(focus: Dictionary) -> void:

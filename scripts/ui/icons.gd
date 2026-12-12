@@ -324,6 +324,35 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 		"close":
 			ci.draw_line(p.call(4.5, 4.5), p.call(11.5, 11.5), color, w, true)
 			ci.draw_line(p.call(11.5, 4.5), p.call(4.5, 11.5), color, w, true)
+		"underline":
+			ci.draw_polyline(PackedVector2Array([p.call(4.5, 2.5), p.call(4.5, 8), p.call(5.5, 10.2), p.call(8, 11), p.call(10.5, 10.2), p.call(11.5, 8), p.call(11.5, 2.5)]), color, w, true)
+			ci.draw_line(p.call(3, 13.8), p.call(13, 13.8), color, w, true)
+		"strikethrough":
+			ci.draw_polyline(PackedVector2Array([p.call(11.5, 4), p.call(10, 2.8), p.call(8, 2.5), p.call(5.8, 3), p.call(4.8, 4.5), p.call(5.5, 6.2), p.call(8, 7.2)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(10.2, 9.5), p.call(11, 11), p.call(10, 12.8), p.call(8, 13.3), p.call(5.8, 13), p.call(4.5, 11.8)]), color, w, true)
+			ci.draw_line(p.call(2.5, 8.3), p.call(13.5, 8.3), color, w, true)
+		"list_bullet", "list_number":
+			for i in 3:
+				var y := 4.0 + i * 4.0
+				if icon == "list_bullet":
+					ci.draw_circle(p.call(3.5, y), 1.1 * s, color)
+				else:
+					ci.draw_line(p.call(3.5, y - 1.6), p.call(3.5, y + 1.6), color, 0.9 * s, true)
+				ci.draw_line(p.call(6.5, y), p.call(13.5, y), color, w, true)
+		"type_settings":
+			# Three sliders.
+			for row in [[4.0, 10.0], [8.0, 5.0], [12.0, 9.0]]:
+				ci.draw_line(p.call(2.5, row[0]), p.call(13.5, row[0]), color, 0.9 * s, true)
+				ci.draw_circle(p.call(row[1], row[0]), 1.6 * s, color)
+		_:
+			if icon.begins_with("txt:"):
+				# A short text label in place of a drawn icon ("txt:Aa").
+				var label := icon.substr(4)
+				var font := ThemeDB.fallback_font
+				var fs := int(roundf(11.0 * s))
+				var tw := font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x
+				var at := rect.position + Vector2((rect.size.x - tw) * 0.5, (rect.size.y + font.get_ascent(fs) - font.get_descent(fs)) * 0.5)
+				ci.draw_string(font, at, label, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, color)
 
 
 static func _stroke_round(ci: CanvasItem, r: Rect2, color: Color, width: float, radius := -1.0) -> void:

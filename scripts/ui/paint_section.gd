@@ -11,6 +11,10 @@ extends VBoxContainer
 
 ## The user asked to open the picker for paint `index` of this section.
 signal picker_requested(section: PaintSection, index: int, anchor: Vector2)
+## Text colour mode: a colour or opacity edit of the text characters, as
+## fn (Color -> Color); `kind` is "scrub" while a field is scrubbed and
+## `merge` joins it to the previous edit (picker drags).
+signal char_edited(fn: Callable, kind: String, merge: bool)
 
 var state: AppState
 var key := "fills"
@@ -25,6 +29,11 @@ var _row_controls: Array = []
 var _live_before := {}
 var _stack: Array = []
 var _nodes: Array = []
+## Colours of the text characters the section acts on. When not empty the
+## section shows one solid row for them ("Mixed" when they differ) and
+## reports colour edits through char_edited instead of changing stacks.
+var char_colors: Array = []
+var char_mixed := false
 
 
 func _init(p_state: AppState, p_key: String, p_title: String) -> void:
@@ -91,6 +100,12 @@ func refresh(nodes: Array) -> void:
 			mixed = true
 			break
 	_stack = [] if mixed or stacks.is_empty() else stacks[0]
+	char_mixed = false
+	if not char_colors.is_empty():
+		var c: Color = char_colors[0]
+		_stack = [Paint.solid(c, c.a)]
+		mixed = false
+		char_mixed = char_colors.any(func(o: Color): return o.to_html(false) != c.to_html(false))
 	_mixed_label.visible = mixed
 	_rows.visible = not mixed
 	_add_button.disabled = not nodes.any(func(n): return not n.locked)
@@ -192,6 +207,10 @@ func move_paint(from: int, to: int) -> void:
 
 
 func set_paint(index: int, paint: Dictionary, action: String, merge := false) -> void:
+	if not char_colors.is_empty() and paint.get("type") == Paint.SOLID:
+		var c := Paint.get_color(paint)
+		char_edited.emit(func(_old: Color): return c, "style", merge)
+		return
 	var fn := func(stack: Array) -> Array:
 		if index < stack.size():
 			stack[index] = paint
@@ -206,10 +225,15 @@ func set_color(index: int, color: Color) -> void:
 	if p["type"] != Paint.SOLID:
 		return
 	p["color"] = color.to_html(false)
+	if not char_colors.is_empty():
+		char_edited.emit(func(old: Color): return Color(color, old.a), "style", false)
+		return
 	set_paint(index, p, "Change " + _label() + " color")
 
 
 func begin_live() -> void:
+	if not char_colors.is_empty():
+		return
 	_live_before = state.snapshot(state.get_editable_ids())
 
 
@@ -221,7 +245,7 @@ func live(fn: Callable) -> void:
 	for id in _live_before:
 		var stack: Array = _live_before[id].get(key, []).duplicate(true)
 		var result: Variant = fn.call(stack)
-		state.document.set_node_props(id, {key: result if result is Array else stack})
+		state.document.set_node_props(id, AppState.with_paints(_live_before[id].duplicate(), key, result if result is Array else stack))
 
 
 func commit_live(action: String) -> void:
@@ -233,6 +257,10 @@ func commit_live(action: String) -> void:
 
 
 func set_opacity(index: int, percent: float, scrubbing: bool) -> void:
+	if not char_colors.is_empty():
+		var a := clampf(percent / 100.0, 0.0, 1.0)
+		char_edited.emit(func(old: Color): return Color(old, a), "scrub" if scrubbing else "style", false)
+		return
 	var fn := func(stack: Array) -> Array:
 		if index < stack.size():
 			stack[index]["opacity"] = clampf(percent / 100.0, 0.0, 1.0)
@@ -338,9 +366,14 @@ class PaintRow extends HBoxContainer:
 		hex.visible = solid
 		kind.visible = not solid
 		if solid and not hex.has_focus():
-			hex.text = Paint.get_color(paint).to_html(false).to_upper()
+			hex.text = _hex_text()
 		kind.text = Paint.TYPE_LABELS.get(paint["type"], "")
 		opacity.set_value(float(paint.get("opacity", 1.0)) * 100.0)
+		# Text colours have one row without stack controls.
+		var chars := not section.char_colors.is_empty()
+		grip.visible = not chars
+		eye.visible = not chars
+		remove.visible = not chars
 		var shown := Paint.is_visible(paint)
 		eye.icon_name = "eye" if shown else "eye_off"
 		eye.queue_redraw()
@@ -351,15 +384,18 @@ class PaintRow extends HBoxContainer:
 			c.editable = not locked
 		chip.disabled = locked
 
+	func _hex_text() -> String:
+		return "Mixed" if section.char_mixed else Paint.get_color(paint).to_html(false).to_upper()
+
 	func _commit_hex() -> void:
 		var text := hex.text.strip_edges().trim_prefix("#")
 		if paint.get("type") == Paint.SOLID and Color.html_is_valid(text):
 			var c := Color.html(text)
-			if c.to_html(false) != Paint.get_color(paint).to_html(false):
+			if c.to_html(false) != Paint.get_color(paint).to_html(false) or section.char_mixed:
 				section.set_color(index, c)
 				return
 		if paint.get("type") == Paint.SOLID:
-			hex.text = Paint.get_color(paint).to_html(false).to_upper()
+			hex.text = _hex_text()
 
 	func _drag_data(_pos: Vector2) -> Variant:
 		var preview := Label.new()
