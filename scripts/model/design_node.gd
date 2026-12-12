@@ -1,6 +1,6 @@
 class_name DesignNode
 extends RefCounted
-## One layer in a design document: a rectangle, ellipse, line or text.
+## One layer in a design document: a rectangle, ellipse, line, text, frame or group.
 ##
 ## Holds plain data plus geometry helpers (bounds, outline, hit testing).
 ## Rendering lives in CanvasView and persistence goes through to_dict() and
@@ -14,12 +14,22 @@ extends RefCounted
 ## the box to its content, auto height text keeps its width and grows down,
 ## and fixed text keeps both. The box is refitted whenever a property that
 ## changes the text's layout is applied.
+##
+## Frames and groups are containers: other layers point at them through
+## `parent_id`. Every layer keeps absolute document coordinates, so moving a
+## container means moving its descendants too (AppState does that). A group's
+## position and size always fit its children; DesignDocument keeps them in
+## sync. A frame has its own geometry, fill and stroke, and can clip its
+## children.
 
 const TYPE_RECT := "rect"
 const TYPE_ELLIPSE := "ellipse"
 const TYPE_LINE := "line"
 const TYPE_TEXT := "text"
-const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_TEXT]
+const TYPE_FRAME := "frame"
+const TYPE_GROUP := "group"
+const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_TEXT, TYPE_FRAME, TYPE_GROUP]
+const CONTAINER_TYPES := [TYPE_FRAME, TYPE_GROUP]
 
 const RESIZE_AUTO_WIDTH := "auto_width"
 const RESIZE_AUTO_HEIGHT := "auto_height"
@@ -41,6 +51,7 @@ const TEXT_LAYOUT_KEYS := ["text", "font_family", "font_weight", "font_italic", 
 	"line_height", "line_height_unit", "letter_spacing", "text_align", "text_resize", "width", "height", "type"]
 
 const DEFAULT_FILL := Color("#d9d9d9")
+const DEFAULT_FRAME_FILL := Color("#ffffff")
 const ELLIPSE_SEGMENTS := 96
 const CORNER_SEGMENTS := 12
 
@@ -56,6 +67,10 @@ var stroke_width := 1.0
 var opacity := 1.0
 var visible := true
 var locked := false
+## Id of the containing frame or group, or "" for a layer on the page.
+var parent_id := ""
+## Frames only: hide the parts of children outside the frame.
+var clip_content := true
 
 # Text layers only.
 var text := ""
@@ -90,6 +105,10 @@ static func create(node_type: String) -> DesignNode:
 		node.fill = DEFAULT_TEXT_COLOR
 		node.size = Vector2.ZERO
 		node.name = "Text"
+	elif node_type == TYPE_FRAME:
+		node.fill = DEFAULT_FRAME_FILL
+	elif node_type == TYPE_GROUP:
+		node.fill = Color(0, 0, 0, 0)
 	return node
 
 
@@ -107,7 +126,27 @@ static func type_label(node_type: String) -> String:
 			return "Line"
 		TYPE_TEXT:
 			return "Text"
+		TYPE_FRAME:
+			return "Frame"
+		TYPE_GROUP:
+			return "Group"
 	return "Layer"
+
+
+static func is_container_type(node_type: String) -> bool:
+	return CONTAINER_TYPES.has(node_type)
+
+
+func is_container() -> bool:
+	return is_container_type(type)
+
+
+func is_frame() -> bool:
+	return type == TYPE_FRAME
+
+
+func is_group() -> bool:
+	return type == TYPE_GROUP
 
 
 func get_end() -> Vector2:
@@ -172,6 +211,11 @@ func hit_test(point: Vector2, tolerance: float) -> bool:
 				return false
 			var d := (point - b.get_center()) / r
 			return d.length_squared() <= 1.0
+		TYPE_GROUP:
+			# A group is only hit through its children (see DesignDocument).
+			return false
+		TYPE_FRAME:
+			return get_bounds().has_point(point)
 	return get_bounds().grow(tolerance).has_point(point)
 
 
@@ -191,6 +235,8 @@ func to_dict() -> Dictionary:
 		"opacity": opacity,
 		"visible": visible,
 		"locked": locked,
+		"parent_id": parent_id,
+		"clip_content": clip_content,
 	}
 	if type == TYPE_TEXT:
 		d.merge({
@@ -264,6 +310,10 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		text_resize = _pick(data["text_resize"], [RESIZE_AUTO_WIDTH, RESIZE_AUTO_HEIGHT, RESIZE_FIXED], text_resize)
 	if data.has("auto_name"):
 		auto_name = bool(data["auto_name"])
+	if data.has("parent_id"):
+		parent_id = str(data["parent_id"])
+	if data.has("clip_content"):
+		clip_content = bool(data["clip_content"])
 	if type != TYPE_LINE:
 		size = size.max(Vector2.ZERO)
 	if type == TYPE_TEXT:

@@ -40,6 +40,7 @@ var _zoom_button: Button
 var _move_button: ToolbarButton
 var _shape_button: ToolbarButton
 var _text_button: ToolbarButton
+var _frame_button: ToolbarButton
 var _view_menu: PopupMenu
 var _context_menu: PopupMenu
 
@@ -107,8 +108,25 @@ func run_command(command: String) -> void:
 				layers.show_search(false)
 			elif state.tool != AppState.Tool.MOVE:
 				state.set_tool(AppState.Tool.MOVE)
-			else:
+			elif not state.select_parent():
+				# Esc steps out of frames and groups before clearing.
 				state.clear_selection()
+		"frame_selection":
+			state.frame_selected()
+		"group":
+			state.group_selected()
+		"ungroup":
+			state.ungroup_selected()
+		"select_children":
+			var picked := state.get_selected_nodes()
+			if picked.size() == 1 and picked[0].type == DesignNode.TYPE_TEXT:
+				canvas.begin_text_edit(picked[0].id, true)
+			else:
+				state.select_children()
+		"select_parent":
+			state.select_parent()
+		"tool_frame":
+			state.set_tool(AppState.Tool.FRAME)
 		"find":
 			_show_left("find")
 		"zoom_in":
@@ -329,7 +347,7 @@ func _main_menu() -> PopupMenu:
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_minimize", "toggle_ui"]],
 		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_bigger", "text_smaller"]],
-		["Object", ["align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]],
+		["Object", ["frame_selection", "group", "ungroup", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]],
 	]:
 		menu.add_submenu_node_item(entry[0], Commands.make_menu(entry[1], _send))
 	menu.add_separator()
@@ -457,6 +475,10 @@ func _build_toolbar() -> PanelContainer:
 	move_more.add_child(move_menu)
 	move_more.pressed.connect(func(): _popup_above(move_menu, _move_button))
 
+	_frame_button = ToolbarButton.new("frame", "Frame (F)")
+	_frame_button.pressed.connect(func(): state.set_tool(AppState.Tool.FRAME))
+	row.add_child(_frame_button)
+
 	_shape_button = ToolbarButton.new("rect", "Rectangle (R)")
 	_shape_button.pressed.connect(func(): state.set_tool(state.last_shape_tool))
 	row.add_child(_shape_button)
@@ -519,7 +541,10 @@ func _popup_above(menu: PopupMenu, anchor: Control) -> void:
 func _show_context_menu(screen_position: Vector2) -> void:
 	var items := ["paste", "-", "select_all", "-", "zoom_fit"]
 	if not state.selection.is_empty():
-		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]
+		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "frame_selection", "group"]
+		if state.get_selected_nodes().any(func(n): return n.is_container()):
+			items.append("ungroup")
+		items += ["-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]
 	Commands.fill_menu(_context_menu, items)
 	_context_menu.reset_size()
 	_context_menu.popup(Rect2i(Vector2i(screen_position), Vector2i.ZERO))
@@ -585,7 +610,8 @@ func _update_tool_buttons() -> void:
 	var shape := state.last_shape_tool
 	_shape_button.icon_name = AppState.node_type_for_tool(shape)
 	_shape_button.tooltip_text = {AppState.Tool.RECT: "Rectangle (R)", AppState.Tool.ELLIPSE: "Ellipse (O)", AppState.Tool.LINE: "Line (L)"}[shape]
-	_shape_button.active = AppState.is_shape_tool(t)
+	_shape_button.active = t in [AppState.Tool.RECT, AppState.Tool.ELLIPSE, AppState.Tool.LINE]
+	_frame_button.active = t == AppState.Tool.FRAME
 	_text_button.active = t == AppState.Tool.TEXT
 
 

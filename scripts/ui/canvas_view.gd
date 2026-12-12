@@ -2,8 +2,9 @@ class_name CanvasView
 extends Control
 ## The infinite canvas. Draws the document and handles navigation (scroll to
 ## pan, Ctrl/Cmd+scroll or pinch to zoom, Space/middle-drag or Hand tool to
-## pan) and the editing tools (select, move, resize, marquee, draw shapes,
-## create and edit text).
+## pan) and the editing tools (select, move, resize, marquee, draw shapes and
+## frames, create and edit text). Frames clip their children by intersecting
+## outlines with the frame's outline, so clipping needs no extra render passes.
 
 signal view_changed
 signal context_menu_requested(screen_position: Vector2)
@@ -20,6 +21,8 @@ const ACCENT := UiTheme.ACCENT
 const GRID_COLOR := Color(0, 0, 0, 0.07)
 const HANDLE_LINE_START := 100
 const HANDLE_LINE_END := 101
+const FRAME_LABEL_SIZE := 11
+const FRAME_LABEL_GAP := 4.0
 
 enum Drag { NONE, PAN, MOVE, RESIZE, MARQUEE, CREATE, CREATE_TEXT, TEXT_SELECT }
 
@@ -51,6 +54,16 @@ var _press_screen := Vector2.ZERO
 var _press_world := Vector2.ZERO
 var _last_screen := Vector2.ZERO
 var _before := {}
+## The layers being moved or resized; _before also holds their descendants.
+var _roots := []
+## Document state at the start of a drag that may change structure.
+var _structure_before := {}
+## Frame that dragged layers would move into (outlined while dragging).
+var _drop_target_id := ""
+## A press on a top-level frame's background: selects the frame if released
+## without dragging, otherwise draws a marquee inside it.
+var _click_select_id := ""
+var _marquee_parent := ""
 var _handle := -1
 var _start_bounds := Rect2()
 var _creating_id := ""
@@ -232,7 +245,7 @@ func _on_mouse_button(mb: InputEventMouseButton) -> void:
 			if mb.pressed and _drag == Drag.NONE:
 				grab_focus()
 				end_text_edit()
-				var hit := state.document.node_at(screen_to_world(mb.position), HIT_TOLERANCE / zoom)
+				var hit := _pick(mb.position, mb.is_command_or_control_pressed())
 				if hit and not state.is_selected(hit.id):
 					state.set_selection([hit.id])
 				elif hit == null:
@@ -273,6 +286,13 @@ func _begin(kind: Drag, screen: Vector2) -> void:
 	_update_cursor()
 
 
+func _pick(screen: Vector2, deep := false) -> DesignNode:
+	var label_hit := _frame_label_at(screen)
+	if label_hit:
+		return label_hit
+	return state.pick_at(screen_to_world(screen), HIT_TOLERANCE / zoom, deep)
+
+
 func _on_left_press(mb: InputEventMouseButton) -> void:
 	if AppState.is_shape_tool(state.tool):
 		_begin_create(mb.position)
@@ -290,8 +310,10 @@ func _on_left_press(mb: InputEventMouseButton) -> void:
 			_text_rect = Rect2(screen_to_world(mb.position).round(), Vector2.ZERO)
 		return
 	if mb.double_click:
+		# Double-clicking a selected text layer (or one on its own, outside any
+		# group) edits it; inside a group the first double-click selects it.
 		var dbl := state.document.node_at(screen_to_world(mb.position), HIT_TOLERANCE / zoom)
-		if dbl and dbl.type == DesignNode.TYPE_TEXT and not mb.shift_pressed:
+		if dbl and dbl.type == DesignNode.TYPE_TEXT and not mb.shift_pressed and (state.is_selected(dbl.id) or _pick(mb.position) == dbl):
 			begin_text_edit(dbl.id)
 			text_session.set_caret(_text_index_at(dbl, mb.position))
 			_begin(Drag.TEXT_SELECT, mb.position)
@@ -300,10 +322,28 @@ func _on_left_press(mb: InputEventMouseButton) -> void:
 	if handle != -1:
 		_begin(Drag.RESIZE, mb.position)
 		_handle = handle
-		_before = state.snapshot(state.get_editable_ids())
+		_roots = state.get_editable_ids()
+		_before = state.snapshot_subtrees(_roots)
 		_start_bounds = state.get_selection_bounds()
 		return
-	var hit := state.document.node_at(screen_to_world(mb.position), HIT_TOLERANCE / zoom)
+	if mb.double_click and not mb.shift_pressed:
+		# Double-click goes one level into the selected frame or group.
+		var child := state.pick_child_at(screen_to_world(mb.position), HIT_TOLERANCE / zoom)
+		if child:
+			state.set_selection([child.id])
+			_begin_move(mb)
+			return
+	var on_label := _frame_label_at(mb.position) != null
+	var hit := _pick(mb.position, mb.is_command_or_control_pressed())
+	if hit and not on_label and _is_see_through_frame(hit) and not state.is_selected(hit.id) and not mb.shift_pressed:
+		# Pressing a top-level frame's background starts a marquee inside it;
+		# a plain click still selects the frame.
+		_begin(Drag.MARQUEE, mb.position)
+		_marquee_base = []
+		_marquee_parent = hit.id
+		_click_select_id = hit.id
+		state.clear_selection()
+		return
 	if hit:
 		if mb.shift_pressed:
 			state.toggle_selected(hit.id)
@@ -311,14 +351,27 @@ func _on_left_press(mb: InputEventMouseButton) -> void:
 				return
 		elif not state.is_selected(hit.id):
 			state.set_selection([hit.id])
-		_begin(Drag.MOVE, mb.position)
-		_duplicating = mb.alt_pressed
-		_before = state.snapshot(state.get_editable_ids())
+		_begin_move(mb)
 	else:
 		_begin(Drag.MARQUEE, mb.position)
+		_marquee_parent = ""
 		_marquee_base = state.selection.duplicate() if mb.shift_pressed else []
 		if not mb.shift_pressed:
 			state.clear_selection()
+
+
+func _begin_move(mb: InputEventMouseButton) -> void:
+	_begin(Drag.MOVE, mb.position)
+	_duplicating = mb.alt_pressed
+	_roots = state.get_editable_ids()
+	_before = state.snapshot_subtrees(_roots)
+	_structure_before = state.capture()
+
+
+## Top-level frames with children act like artboards: clicking their empty
+## background does not grab them.
+func _is_see_through_frame(node: DesignNode) -> bool:
+	return node.is_frame() and node.parent_id == "" and not state.document.get_children(node.id).is_empty()
 
 
 func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
@@ -364,10 +417,10 @@ func _finish_drag() -> void:
 	_drag_active = false
 	match kind:
 		Drag.MOVE:
-			if _duplicating and was_active:
-				state.commit_live_insert(_before.keys(), "Duplicate")
-			elif was_active:
-				state.commit_props("Move", _before, state.snapshot(_before.keys()), true)
+			if was_active:
+				_reparent_dragged()
+				state.commit_structure("Duplicate" if _duplicating else "Move", _structure_before)
+				state.set_selection(_roots)
 		Drag.RESIZE:
 			if was_active:
 				state.commit_props("Resize", _before, state.snapshot(_before.keys()), true)
@@ -375,7 +428,14 @@ func _finish_drag() -> void:
 			_finish_create(was_active)
 		Drag.CREATE_TEXT:
 			_finish_create_text(was_active)
+		Drag.MARQUEE:
+			if not was_active and _click_select_id != "":
+				state.set_selection([_click_select_id])
 	_before = {}
+	_roots = []
+	_structure_before = {}
+	_drop_target_id = ""
+	_click_select_id = ""
 	_handle = -1
 	_duplicating = false
 	_marquee_rect = Rect2()
@@ -387,16 +447,9 @@ func _finish_drag() -> void:
 
 ## Alt-drag: leave the originals in place and drag copies placed above them.
 func _start_duplicate_drag() -> void:
-	var copies := {}
-	var ids := []
-	for id in _before:
-		var original := state.document.get_node_by_id(id)
-		var copy := original.clone_with_new_id()
-		state.document.add_node(copy, state.document.index_of(id) + 1)
-		copies[copy.id] = copy.to_dict()
-		ids.append(copy.id)
-	_before = copies
-	state.set_selection(ids)
+	_roots = state.insert_copies(_roots, Vector2.ZERO)
+	_before = state.snapshot_subtrees(_roots)
+	state.set_selection(_roots)
 
 
 func _drag_move(world: Vector2, constrain: bool) -> void:
@@ -406,10 +459,44 @@ func _drag_move(world: Vector2, constrain: bool) -> void:
 			delta.y = 0.0
 		else:
 			delta.x = 0.0
-	for id in _before:
-		var d: Dictionary = _before[id]
-		var p := (Vector2(float(d["x"]), float(d["y"])) + delta).round()
-		state.document.set_node_props(id, {"x": p.x, "y": p.y})
+	# Keep whole-pixel positions for the dragged layers.
+	if not _roots.is_empty() and _before.has(_roots[0]):
+		var first := Vector2(float(_before[_roots[0]]["x"]), float(_before[_roots[0]]["y"]))
+		delta = (first + delta).round() - first
+	state.apply_live(AppState.move_subtrees(_before, _roots, delta))
+	var target := _drop_target(world)
+	_drop_target_id = target.id if target else ""
+
+
+## The frame the dragged layers would land in, or null for the page. Layers
+## inside groups stay in their group.
+func _drop_target(world: Vector2) -> DesignNode:
+	return state.frame_at(world, _before)
+
+
+## Moves dragged layers into the frame under the pointer, or out onto the
+## page, the way frames adopt layers dropped on them.
+func _reparent_dragged() -> void:
+	var target := _drop_target(screen_to_world(_last_screen))
+	var target_id := target.id if target else ""
+	var moving := _roots.filter(func(id):
+		var node := state.document.get_node_by_id(id)
+		if node == null or node.parent_id == target_id:
+			return false
+		var parent := state.document.get_parent(node)
+		return parent == null or not parent.is_group())
+	if moving.is_empty():
+		return
+	for id in moving:
+		state.document.set_node_props(id, {"parent_id": target_id})
+	# Adopted layers go to the front of their new container.
+	var order := state.document.get_order()
+	var block := []
+	for id in moving:
+		block.append(id)
+		block.append_array(state.document.get_descendant_ids(id))
+	state.document.set_order(order.filter(func(id): return not block.has(id)) + block)
+	state.document.set_order(state.document.get_tree_order())
 
 
 # --- Resize -----------------------------------------------------------------
@@ -485,8 +572,7 @@ func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool) -> void:
 		else:
 			b = t + h
 	var new_bounds := Rect2(l, t, r - l, b - t).abs()
-	for id in _before:
-		state.document.set_node_props(id, AppState.map_props(_before[id], ob, new_bounds))
+	state.apply_live(AppState.resize_subtrees(_before, _roots, ob, new_bounds))
 
 
 static func _sign1(v: float) -> float:
@@ -558,11 +644,16 @@ func _handle_at(screen: Vector2) -> int:
 
 # --- Marquee ----------------------------------------------------------------
 
+## Selects the layers the marquee touches, at one level: on the page, or
+## inside the top-level frame the drag started in. Top-level frames are only
+## selected when the marquee encloses them.
 func _drag_marquee(pos: Vector2) -> void:
 	_marquee_rect = Rect2(_press_screen, pos - _press_screen).abs()
 	var world_rect := Rect2(screen_to_world(_marquee_rect.position), _marquee_rect.size / zoom)
 	var ids := _marquee_base.duplicate()
-	for node in state.document.nodes_in_rect(world_rect):
+	for node in state.document.nodes_in_rect(world_rect, _marquee_parent):
+		if node.is_frame() and node.parent_id == "" and not world_rect.encloses(node.get_bounds()):
+			continue
 		if not ids.has(node.id):
 			ids.append(node.id)
 	state.set_selection(ids)
@@ -571,12 +662,21 @@ func _drag_marquee(pos: Vector2) -> void:
 # --- Create -----------------------------------------------------------------
 
 func _begin_create(screen: Vector2) -> void:
+	_structure_before = state.capture()
 	var node_type := AppState.node_type_for_tool(state.tool)
 	var node := DesignNode.create(node_type)
 	node.name = state.document.next_name(node_type)
 	node.position = screen_to_world(screen).round()
 	node.size = Vector2.ZERO
-	state.document.add_node(node)
+	# Shapes and frames drawn inside a frame go into it, in front.
+	var parent := state.frame_at(node.position)
+	var index := -1
+	if parent:
+		node.parent_id = parent.id
+		var subtree := [parent.id] + state.document.get_descendant_ids(parent.id)
+		for id in subtree:
+			index = maxi(index, state.document.index_of(id) + 1)
+	state.document.add_node(node, index)
 	_creating_id = node.id
 	state.set_selection([node.id])
 	_begin(Drag.CREATE, screen)
@@ -617,7 +717,10 @@ func _finish_create(was_dragged: bool) -> void:
 		state.document.set_node_props(node.id, {"width": default_size.x, "height": default_size.y})
 	elif node.type != DesignNode.TYPE_LINE:
 		state.document.set_node_props(node.id, {"width": maxf(node.size.x, 1.0), "height": maxf(node.size.y, 1.0)})
-	state.commit_live_insert([node.id], "Add " + DesignNode.type_label(node.type).to_lower())
+	if node.is_frame() and was_dragged:
+		_adopt_enclosed(node)
+	state.commit_structure("Add " + DesignNode.type_label(node.type).to_lower(), _structure_before)
+	_structure_before = {}
 	state.set_tool(AppState.Tool.MOVE)
 
 
@@ -731,9 +834,53 @@ func _finish_create_text(was_dragged: bool) -> void:
 		var p := _text_rect.position - Vector2(0, roundf(node.size.y * 0.5))
 		node.apply_dict({"x": p.x, "y": p.y})
 	_text_rect = Rect2()
-	state.document.add_node(node)
+	# Text made inside a frame goes into it, in front.
+	var parent := state.frame_at(node.position)
+	var index := -1
+	if parent:
+		node.parent_id = parent.id
+		for id in [parent.id] + state.document.get_descendant_ids(parent.id):
+			index = maxi(index, state.document.index_of(id) + 1)
+	state.document.add_node(node, index)
 	state.set_tool(AppState.Tool.MOVE)
 	begin_text_edit(node.id, false, true)
+
+
+## A frame drawn around layers takes in the ones it fully encloses.
+func _adopt_enclosed(frame: DesignNode) -> void:
+	var bounds := frame.get_bounds()
+	var adopted := []
+	for sibling in state.document.get_children(frame.parent_id):
+		if sibling != frame and sibling.visible and not sibling.locked and bounds.encloses(sibling.get_bounds()):
+			adopted.append(sibling.id)
+	if adopted.is_empty():
+		return
+	for id in adopted:
+		state.document.set_node_props(id, {"parent_id": frame.id})
+	state.document.set_order(state.document.get_tree_order())
+
+
+# --- Frame labels -----------------------------------------------------------
+
+## Name labels above top-level frames, in screen space.
+func _frame_label_rect(frame: DesignNode) -> Rect2:
+	var font := get_theme_default_font()
+	var r := _bounds_to_screen(frame.get_bounds())
+	var text_w := font.get_string_size(frame.name, HORIZONTAL_ALIGNMENT_LEFT, -1, FRAME_LABEL_SIZE).x
+	var h := font.get_height(FRAME_LABEL_SIZE)
+	var w := minf(text_w, maxf(r.size.x, 24.0))
+	return Rect2(Vector2(r.position.x, r.position.y - FRAME_LABEL_GAP - h), Vector2(w, h))
+
+
+func _frame_label_at(screen: Vector2) -> DesignNode:
+	if state == null or state.tool != AppState.Tool.MOVE:
+		return null
+	var roots := state.document.get_children("")
+	for i in range(roots.size() - 1, -1, -1):
+		var node: DesignNode = roots[i]
+		if node.is_frame() and node.visible and not node.locked and _frame_label_rect(node).grow(2).has_point(screen):
+			return node
+	return null
 
 
 # --- Hover and cursor -------------------------------------------------------
@@ -741,8 +888,8 @@ func _finish_create_text(was_dragged: bool) -> void:
 func _update_hover(pos: Vector2) -> void:
 	var id := ""
 	if state.tool == AppState.Tool.MOVE and not _space_held and text_session == null:
-		var node := state.document.node_at(screen_to_world(pos), HIT_TOLERANCE / zoom)
-		if node:
+		var node := _pick(pos)
+		if node and not (_is_see_through_frame(node) and _frame_label_at(pos) == null):
 			id = node.id
 	if id != _hover_id:
 		_hover_id = id
@@ -784,9 +931,10 @@ func _draw() -> void:
 	if state == null:
 		return
 	draw_rect(Rect2(Vector2.ZERO, size), state.document.background)
+	var child_map := state.document.get_child_map()
 	if outline_mode:
 		for node in state.document.nodes:
-			if not node.visible:
+			if node.is_group() or not state.document.is_effectively_visible(node):
 				continue
 			if node.type == DesignNode.TYPE_TEXT:
 				# Text stays readable in outline mode, in plain black.
@@ -795,10 +943,10 @@ func _draw() -> void:
 				_draw_outline(node, Color(0, 0, 0, 0.85), 1.0)
 	else:
 		draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
-		for node in state.document.nodes:
-			if node.visible:
-				_draw_node(node)
+		for node in child_map[""]:
+			_draw_tree(node, child_map, 1.0, PackedVector2Array())
 		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	_draw_frame_labels(child_map[""])
 	if show_pixel_grid and zoom >= PIXEL_GRID_MIN_ZOOM:
 		_draw_pixel_grid()
 	_draw_overlay()
@@ -817,15 +965,45 @@ func _draw_pixel_grid() -> void:
 		draw_line(Vector2(0, sy), Vector2(size.x, sy), GRID_COLOR, 1.0)
 
 
-func _draw_node(node: DesignNode) -> void:
-	var alpha := clampf(node.opacity, 0.0, 1.0)
-	if node.type == DesignNode.TYPE_TEXT:
-		_draw_text(node, alpha)
+## Draws a layer and its children. `alpha` is the opacity inherited from
+## containers; `clip` (empty for none) is the area that clipping frames
+## around this layer leave visible.
+func _draw_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
+	if not node.visible:
 		return
-	var has_stroke := node.stroke.a > 0.0 and node.stroke_width > 0.0
-	if node.type == DesignNode.TYPE_LINE:
-		if has_stroke:
-			draw_line(node.position, node.get_end(), _fade(node.stroke, alpha), node.stroke_width, true)
+	var a := alpha * clampf(node.opacity, 0.0, 1.0)
+	if node.is_group():
+		for child in child_map.get(node.id, []):
+			_draw_tree(child, child_map, a, clip)
+		return
+	if node.type == DesignNode.TYPE_TEXT:
+		_draw_text(node, a, Color(0, 0, 0, 0), clip)
+		return
+	if not node.is_frame():
+		_draw_fill(node, a, clip)
+		_draw_stroke(node, a, clip)
+		return
+	_draw_fill(node, a, clip)
+	var inner := clip
+	if node.clip_content:
+		var outline := node.get_outline()
+		if clip.is_empty():
+			inner = outline
+		else:
+			var parts := Geometry2D.intersect_polygons(outline, clip)
+			if parts.is_empty():
+				inner = PackedVector2Array()
+				_draw_stroke(node, a, clip)
+				return
+			inner = parts[0]
+	for child in child_map.get(node.id, []):
+		_draw_tree(child, child_map, a, inner)
+	# Frame strokes sit on top of the frame's contents.
+	_draw_stroke(node, a, clip)
+
+
+func _draw_fill(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
+	if node.type == DesignNode.TYPE_LINE or node.fill.a <= 0.0:
 		return
 	var b := node.get_bounds()
 	if b.size.x <= 0.0 or b.size.y <= 0.0:
@@ -833,21 +1011,57 @@ func _draw_node(node: DesignNode) -> void:
 	var pts := node.get_outline()
 	if pts.size() < 3:
 		return
-	if node.fill.a > 0.0:
-		var fill_color := _fade(node.fill, alpha)
-		draw_colored_polygon(pts, fill_color)
+	var fill_color := _fade(node.fill, alpha)
+	var has_stroke := node.stroke.a > 0.0 and node.stroke_width > 0.0
+	var polys: Array = [pts] if clip.is_empty() else Geometry2D.intersect_polygons(pts, clip)
+	for poly in polys:
+		if poly.size() < 3 or Geometry2D.is_polygon_clockwise(poly) != Geometry2D.is_polygon_clockwise(pts):
+			continue
+		draw_colored_polygon(poly, fill_color)
 		if not has_stroke and fill_color.a >= 0.99:
 			# Polygons are not antialiased; a hairline of the fill smooths the edge.
-			draw_polyline(_closed(pts), fill_color, 1.0 / zoom, true)
-	if has_stroke:
-		# Strokes are centred on the outline.
-		draw_polyline(_closed(pts), _fade(node.stroke, alpha), node.stroke_width, true)
+			draw_polyline(_closed(poly), fill_color, 1.0 / zoom, true)
+
+
+func _draw_stroke(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
+	if node.stroke.a <= 0.0 or node.stroke_width <= 0.0:
+		return
+	var color := _fade(node.stroke, alpha)
+	var line: PackedVector2Array
+	if node.type == DesignNode.TYPE_LINE:
+		line = PackedVector2Array([node.position, node.get_end()])
+	else:
+		var b := node.get_bounds()
+		if b.size.x <= 0.0 or b.size.y <= 0.0:
+			return
+		var pts := node.get_outline()
+		if pts.size() < 3:
+			return
+		line = _closed(pts)
+	# Strokes are centred on the outline.
+	var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
+	for piece in pieces:
+		if piece.size() >= 2:
+			draw_polyline(piece, color, node.stroke_width, true)
+
+
+func _draw_frame_labels(roots: Array) -> void:
+	var font := get_theme_default_font()
+	for node in roots:
+		if not node.is_frame() or not node.visible:
+			continue
+		var r := _frame_label_rect(node)
+		var selected := state.is_selected(node.id)
+		var color := ACCENT if selected or node.id == _hover_id else UiTheme.TEXT_SECONDARY
+		draw_string(font, r.position + Vector2(0, font.get_ascent(FRAME_LABEL_SIZE)), node.name, HORIZONTAL_ALIGNMENT_LEFT, r.size.x, FRAME_LABEL_SIZE, color, TextServer.JUSTIFICATION_NONE)
 
 
 ## Text is drawn in screen space at a font size close to its size on screen
 ## (FontLibrary.render_size), with a small scale making up the rest, so it is
 ## sharp at any zoom while glyphs land exactly where the layout puts them.
-func _draw_text(node: DesignNode, alpha: float, override := Color(0, 0, 0, 0)) -> void:
+## Inside a clipping frame, lines entirely outside the visible area are
+## skipped (lines that cross its edge are drawn whole for now).
+func _draw_text(node: DesignNode, alpha: float, override := Color(0, 0, 0, 0), clip := PackedVector2Array()) -> void:
 	var color := override if override.a > 0.0 else _fade(node.fill, alpha)
 	if color.a <= 0.0 or node.text == "":
 		return
@@ -861,10 +1075,19 @@ func _draw_text(node: DesignNode, alpha: float, override := Color(0, 0, 0, 0)) -
 	var correction := screen_size / raster
 	var k := zoom / correction
 	draw_set_transform(world_to_screen(node.position), 0.0, Vector2(correction, correction))
+	var clip_rect := Rect2()
+	if not clip.is_empty():
+		clip_rect = Rect2(clip[0], Vector2.ZERO)
+		for pt in clip:
+			clip_rect = clip_rect.expand(pt)
 	for line in layout.lines:
 		var t: String = line["text"]
 		if t.strip_edges() == "":
 			continue
+		if not clip.is_empty():
+			var line_rect := Rect2(node.position + Vector2(float(line["x"]), float(line["top"])), Vector2(float(line["width"]), layout.line_height))
+			if not clip_rect.intersects(line_rect):
+				continue
 		var origin := Vector2(float(line["x"]), float(line["baseline"])) * k
 		var carets: PackedFloat32Array = line["carets"]
 		var per_char: bool = layout.letter_spacing != 0.0 or line["justify"] or t.contains("\t")
@@ -902,6 +1125,10 @@ func _draw_overlay() -> void:
 		if hovered and hovered.visible:
 			_draw_outline(hovered, ACCENT, 2.0)
 	var moving := _drag == Drag.MOVE and _drag_active
+	if moving and _drop_target_id != "":
+		var target := state.document.get_node_by_id(_drop_target_id)
+		if target:
+			_draw_outline(target, ACCENT, 1.0)
 	for node in state.get_selected_nodes():
 		if node.visible:
 			_draw_outline(node, ACCENT, 1.0)
@@ -949,6 +1176,9 @@ func _draw_text_session() -> void:
 
 
 func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
+	if node.is_container():
+		draw_rect(_bounds_to_screen(node.get_bounds()), color, false, width)
+		return
 	if node.type == DesignNode.TYPE_LINE:
 		draw_line(world_to_screen(node.position), world_to_screen(node.get_end()), color, width, true)
 		return

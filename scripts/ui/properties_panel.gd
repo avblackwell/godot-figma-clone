@@ -4,7 +4,10 @@ extends VBoxContainer
 ## selection's position, size, appearance, typography, fill and stroke.
 ##
 ## X/Y/W/H describe the selection's bounding box, so they work the same for
-## one layer or many. Number fields scrub live and commit one undo step.
+## one layer or many. X and Y are measured from the parent frame's top-left
+## corner when the selection sits inside one. Number fields scrub live and
+## commit one undo step. Moving or resizing a frame or group carries its
+## children along (see AppState.transform_subtrees).
 
 var state: AppState
 var _title: Label
@@ -15,6 +18,8 @@ var _background_hex: LineEdit
 var _fields := {}
 var _radius_field: NumberField
 var _appearance_row: HBoxContainer
+var _clip_check: CheckBox
+var _stroke_section: VBoxContainer
 var _fill_section: VBoxContainer
 var _fill_row: HBoxContainer
 var _fill_swatch: ColorPickerButton
@@ -24,7 +29,6 @@ var _stroke_rows: VBoxContainer
 var _stroke_swatch: ColorPickerButton
 var _stroke_hex: LineEdit
 var _stroke_toggle: ToolbarButton
-var _stroke_box: VBoxContainer
 var _resize_row: Control
 var _typography_box: VBoxContainer
 var _family_button: DropdownField
@@ -204,6 +208,11 @@ func _build_selection_section() -> void:
 	_radius_field = _number("corner_radius", "", "radius", 0.0)
 	_appearance_row = _pair(opacity, _radius_field)
 	appearance_box.add_child(_appearance_row)
+	_clip_check = CheckBox.new()
+	_clip_check.text = "Clip content"
+	_clip_check.focus_mode = FOCUS_NONE
+	_clip_check.toggled.connect(_on_clip_toggled)
+	appearance_box.add_child(_clip_check)
 
 	_build_typography_section()
 
@@ -218,7 +227,7 @@ func _build_selection_section() -> void:
 	_stroke_toggle = ToolbarButton.new("plus", "Add stroke", Vector2(24, 24))
 	_stroke_toggle.pressed.connect(_on_paint_toggle.bind("stroke"))
 	var stroke_box := _section(_selection_section, "Stroke", _stroke_toggle)
-	_stroke_box = stroke_box
+	_stroke_section = stroke_box
 	_stroke_rows = VBoxContainer.new()
 	_stroke_rows.add_theme_constant_override("separation", 8)
 	stroke_box.add_child(_stroke_rows)
@@ -387,20 +396,29 @@ func _refresh() -> void:
 	_visibility_button.queue_redraw()
 
 	var bounds := state.get_selection_bounds(false)
-	_fields["x"].set_value(bounds.position.x)
-	_fields["y"].set_value(bounds.position.y)
+	var origin := _coordinate_origin()
+	_fields["x"].set_value(bounds.position.x - origin.x)
+	_fields["y"].set_value(bounds.position.y - origin.y)
 	_fields["width"].set_value(bounds.size.x)
 	_fields["height"].set_value(bounds.size.y)
 	_set_field("opacity", nodes, func(n): return n.opacity * 100.0)
 	_set_field("corner_radius", nodes, func(n): return n.corner_radius)
-	_radius_field.visible = nodes.all(func(n): return n.type == DesignNode.TYPE_RECT)
+	_radius_field.visible = nodes.all(func(n): return n.type == DesignNode.TYPE_RECT or n.is_frame())
+	var frames_only := nodes.all(func(n): return n.is_frame())
+	_clip_check.visible = frames_only
+	if frames_only:
+		_clip_check.set_pressed_no_signal(nodes.all(func(n): return n.clip_content))
 
 	_refresh_typography(nodes)
 
 	var has_fill := nodes.any(func(n): return n.fill.a > 0.0)
 	var lines_only := nodes.all(func(n): return n.type == DesignNode.TYPE_LINE)
-	_fill_section.get_parent().visible = not lines_only
-	_fill_section.get_parent().get_parent().get_child(_fill_section.get_parent().get_index() + 1).visible = not lines_only
+	# Groups have no paint of their own.
+	var groups_only := nodes.all(func(n): return n.is_group())
+	_set_section_visible(_fill_section, not lines_only and not groups_only)
+	# Text has no stroke yet.
+	var text_only := nodes.all(func(n): return n.type == DesignNode.TYPE_TEXT)
+	_set_section_visible(_stroke_section, not groups_only and not text_only)
 	_fill_row.visible = has_fill
 	_fill_toggle.icon_name = "minus" if has_fill else "plus"
 	_fill_toggle.tooltip_text = "Remove fill" if has_fill else "Add fill"
@@ -413,10 +431,6 @@ func _refresh() -> void:
 		_set_field("fill_opacity", nodes, func(n): return n.fill.a * 100.0)
 
 	# Text has no stroke yet.
-	var text_only := nodes.all(func(n): return n.type == DesignNode.TYPE_TEXT)
-	var stroke_margin := _stroke_box.get_parent()
-	stroke_margin.visible = not text_only
-	stroke_margin.get_parent().get_child(stroke_margin.get_index() + 1).visible = not text_only
 	var has_stroke := nodes.any(func(n): return n.stroke.a > 0.0)
 	_stroke_rows.visible = has_stroke
 	_stroke_toggle.icon_name = "minus" if has_stroke else "plus"
@@ -434,9 +448,7 @@ func _refresh() -> void:
 
 func _refresh_typography(nodes: Array) -> void:
 	var texts := nodes.filter(func(n): return n.type == DesignNode.TYPE_TEXT)
-	var margin := _typography_box.get_parent()
-	margin.visible = not texts.is_empty()
-	margin.get_parent().get_child(margin.get_index() + 1).visible = not texts.is_empty()
+	_set_section_visible(_typography_box, not texts.is_empty())
 	_resize_row.visible = not texts.is_empty() and texts.size() == nodes.size()
 	if texts.is_empty():
 		return
@@ -458,6 +470,33 @@ func _refresh_typography(nodes: Array) -> void:
 			_segments[key][option].active = same and option == value
 
 
+## Shows or hides a section made by _section() along with its separator.
+func _set_section_visible(box: VBoxContainer, show: bool) -> void:
+	var margin := box.get_parent()
+	margin.visible = show
+	margin.get_parent().get_child(margin.get_index() + 1).visible = show
+
+
+## Document position that X and Y are measured from: the top-left corner of
+## the frame that holds the whole selection, or the page origin.
+func _coordinate_origin() -> Vector2:
+	var frame: DesignNode = null
+	for i in state.selection.size():
+		var f := state.document.get_parent_frame(state.selection[i])
+		if i == 0:
+			frame = f
+		elif f != frame:
+			return Vector2.ZERO
+	return frame.position if frame else Vector2.ZERO
+
+
+func _on_clip_toggled(on: bool) -> void:
+	if _updating:
+		return
+	var ids := state.get_selected_nodes().filter(func(n): return n.is_frame()).map(func(n): return n.id)
+	state.set_props(ids, {"clip_content": on}, "Clip content")
+
+
 func _set_field(key: String, nodes: Array, getter: Callable) -> void:
 	var f: NumberField = _fields[key]
 	var v: float = getter.call(nodes[0])
@@ -475,7 +514,7 @@ static func _hex(c: Color) -> String:
 # --- Editing ----------------------------------------------------------------
 
 func _on_scrub_started() -> void:
-	_scrub_before = state.snapshot(state.get_editable_ids())
+	_scrub_before = state.snapshot_subtrees(state.get_editable_ids())
 
 
 func _on_field_scrubbed(value: float, key: String) -> void:
@@ -498,21 +537,23 @@ func _on_field_committed(value: float, key: String) -> void:
 			state.document.set_node_props(id, after[id])
 		state.commit_props(label, before, after, true)
 	else:
-		var before := state.snapshot(state.get_editable_ids())
+		var before := state.snapshot_subtrees(state.get_editable_ids())
 		state.commit_props(label, before, _compute(key, value, before))
 	_queue_refresh()
 
 
-## The full after-state for `key` set to `value`, starting from `before`.
+## The full after-state for `key` set to `value`, starting from `before`
+## (the selected layers and their descendants).
 func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
-	var after := {}
-	var bounds := AppState.snapshot_bounds(before)
+	var roots := before.keys().filter(func(id): return state.is_selected(id))
+	var bounds := AppState.snapshot_bounds(before, roots)
 	var target := bounds
+	var origin := _coordinate_origin()
 	match key:
 		"x":
-			target.position.x = value
+			target.position.x = value + origin.x
 		"y":
-			target.position.y = value
+			target.position.y = value + origin.y
 		"width":
 			target.size.x = maxf(value, 0.0)
 			if _keep_ratio and bounds.size.x > 0.0:
@@ -521,11 +562,15 @@ func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 			target.size.y = maxf(value, 0.0)
 			if _keep_ratio and bounds.size.y > 0.0:
 				target.size.x = bounds.size.x * target.size.y / bounds.size.y
+	if key in ["x", "y", "width", "height"]:
+		return AppState.resize_subtrees(before, roots, bounds, target)
+	var after := {}
 	for id in before:
 		var d: Dictionary = before[id].duplicate()
+		if not roots.has(id):
+			after[id] = d
+			continue
 		match key:
-			"x", "y", "width", "height":
-				d.merge(AppState.map_props(before[id], bounds, target), true)
 			"opacity":
 				d["opacity"] = value / 100.0
 			"corner_radius", "stroke_width":
