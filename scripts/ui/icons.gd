@@ -20,6 +20,12 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			ci.draw_line(p.call(2.8, 8.2), p.call(5.0, 11.0), color, w, true)
 			var palm := PackedVector2Array([p.call(5, 11), p.call(5.8, 13.6), p.call(7.5, 14.8), p.call(10.5, 14.8), p.call(12.5, 12.5), p.call(12.5, 10)])
 			ci.draw_polyline(palm, color, w, true)
+		"scale":
+			# A small box growing into a bigger one, with an arrow across.
+			_stroke_rect(ci, Rect2(p.call(2.5, 8.5), Vector2(5, 5) * s), color, w)
+			ci.draw_polyline(PackedVector2Array([p.call(2.5, 6), p.call(2.5, 2.5), p.call(13.5, 2.5), p.call(13.5, 13.5), p.call(10, 13.5)]), color, w, true)
+			ci.draw_line(p.call(7, 9), p.call(11, 5), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(8, 5), p.call(11, 5), p.call(11, 8)]), color, w, true)
 		"rect":
 			_stroke_rect(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), color, w)
 		"ellipse":
