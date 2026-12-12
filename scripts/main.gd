@@ -30,6 +30,9 @@ var _home: HomeView
 var _stack: Control
 var _quick_actions: QuickActions
 var _file_dialog: FileDialog
+var _image_dialog: FileDialog
+## Called with the chosen image entries when the image dialog closes.
+var _image_dialog_target := Callable()
 var _confirm: ConfirmationDialog
 var _error: AcceptDialog
 var _pending_after_confirm := Callable()
@@ -40,6 +43,7 @@ func _ready() -> void:
 	get_tree().set_auto_accept_quit(false)
 	_build_ui()
 	_build_dialogs()
+	get_window().files_dropped.connect(_on_files_dropped)
 	new_tab()
 
 
@@ -88,6 +92,7 @@ func new_tab() -> EditorWorkspace:
 	ws.command_sink = run_command
 	ws.shortcut_handler = handle_shortcut
 	ws.visible = false
+	ws.ready.connect(func(): ws.properties.image_chooser = choose_images)
 	_stack.add_child(ws)
 	workspaces.append(ws)
 	ws.title_changed.connect(_refresh_tabs)
@@ -183,6 +188,10 @@ func run_command(command: String) -> void:
 		"previous_tab":
 			if not workspaces.is_empty():
 				_select((current_index - 1 + workspaces.size()) % workspaces.size())
+		"tool_image":
+			if active():
+				var ws := active()
+				choose_images(func(entries): ws.state.begin_place_images(entries))
 		"quick_actions":
 			_quick_actions.open_centered_in(Rect2(get_screen_position(), size))
 		"quit":
@@ -245,6 +254,16 @@ func _build_dialogs() -> void:
 	_file_dialog.file_selected.connect(_on_file_selected)
 	add_child(_file_dialog)
 
+	_image_dialog = FileDialog.new()
+	_image_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_image_dialog.use_native_dialog = true
+	_image_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
+	_image_dialog.title = "Place image"
+	var patterns := ", ".join(ImagePaint.EXTENSIONS.map(func(e): return "*." + e))
+	_image_dialog.filters = PackedStringArray(["%s ; Images" % patterns])
+	_image_dialog.files_selected.connect(_on_images_selected)
+	add_child(_image_dialog)
+
 	_confirm = ConfirmationDialog.new()
 	_confirm.title = "Unsaved changes"
 	_confirm.ok_button_text = "Discard"
@@ -264,6 +283,54 @@ func _confirm_discard(then: Callable, message: String) -> void:
 	_pending_after_confirm = then
 	_confirm.dialog_text = message
 	_confirm.popup_centered()
+
+
+## Opens the image picker; `then` gets the imported entries (see
+## AppState.import_image_file) if at least one file could be read.
+func choose_images(then: Callable) -> void:
+	_image_dialog_target = then
+	_image_dialog.popup_centered_ratio(0.6)
+
+
+func _on_images_selected(paths: PackedStringArray) -> void:
+	var then := _image_dialog_target
+	_image_dialog_target = Callable()
+	if active() == null:
+		return
+	var entries := _import_images(active(), paths)
+	if not entries.is_empty() and then.is_valid():
+		then.call(entries)
+
+
+func _import_images(ws: EditorWorkspace, paths: PackedStringArray) -> Array:
+	var entries := []
+	var failed := []
+	for path in paths:
+		var entry := ws.state.import_image_file(path)
+		if entry.is_empty():
+			failed.append(path.get_file())
+		else:
+			entries.append(entry)
+	if not failed.is_empty():
+		_show_error("Could not read %s as an image." % ", ".join(failed))
+	return entries
+
+
+## Images dropped on the window are placed where they were dropped; a
+## dropped design file is opened.
+func _on_files_dropped(paths: PackedStringArray) -> void:
+	var image_paths := PackedStringArray()
+	for path in paths:
+		if path.get_extension().to_lower() == DesignDocument.FILE_EXTENSION:
+			open_path(path)
+		else:
+			image_paths.append(path)
+	if image_paths.is_empty():
+		return
+	var ws := active() if active() else new_tab()
+	var entries := _import_images(ws, image_paths)
+	if not entries.is_empty():
+		ws.state.place_images(entries, ws.canvas.get_drop_point(), "Place image")
 
 
 func _show_open_dialog() -> void:

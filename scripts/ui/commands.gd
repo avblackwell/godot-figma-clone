@@ -68,6 +68,7 @@ static func table() -> Dictionary:
 			"tool_rect": ["Rectangle", KEY_R],
 			"tool_ellipse": ["Ellipse", KEY_O],
 			"tool_line": ["Line", KEY_L],
+			"tool_image": ["Place image…", c | s | KEY_K],
 			"tool_arrow": ["Arrow", s | KEY_L],
 			"tool_polygon": ["Polygon", 0],
 			"tool_star": ["Star", 0],
@@ -166,7 +167,9 @@ static func for_event(k: InputEventKey) -> String:
 				return "select_all"
 			KEY_F:
 				return "find"
-			KEY_K, KEY_SLASH:
+			KEY_K:
+				return "tool_image" if shift else "quick_actions"
+			KEY_SLASH:
 				return "quick_actions"
 			KEY_EQUAL, KEY_PLUS, KEY_KP_ADD:
 				return "zoom_in"

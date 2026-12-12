@@ -18,7 +18,7 @@ signal file_state_changed
 ## Point editing of a vector layer started, ended, or its selected points changed.
 signal path_edit_changed
 
-enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL, ARROW, POLYGON, STAR }
+enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL, ARROW, POLYGON, STAR, IMAGE }
 
 ## Shape tools in the order the toolbar's shape menu lists them.
 const SHAPE_TOOLS := [Tool.RECT, Tool.LINE, Tool.ARROW, Tool.ELLIPSE, Tool.POLYGON, Tool.STAR]
@@ -32,6 +32,9 @@ var tool: int = Tool.MOVE
 ## The shape tool the toolbar's shape button shows (last one used).
 var last_shape_tool: int = Tool.RECT
 var file_path := ""
+## Images waiting to be placed with the image tool, in order. Each entry is
+## {"hash": String, "name": String}.
+var pending_images: Array = []
 var _saved_version := 0
 var _clipboard := ""
 ## The vector layer whose points are being edited, or "".
@@ -267,6 +270,8 @@ func _on_version_changed() -> void:
 # --- Tools ------------------------------------------------------------------
 
 func set_tool(t: int) -> void:
+	if t != Tool.IMAGE:
+		pending_images = []
 	if t in SHAPE_TOOLS:
 		last_shape_tool = t
 	if tool == t:
@@ -1218,7 +1223,8 @@ func copy_selected() -> bool:
 	for node in nodes:
 		for id in [node.id] + document.get_descendant_ids(node.id, child_map):
 			data.append(document.get_node_by_id(id).to_dict())
-	_clipboard = JSON.stringify({"format": CLIPBOARD_FORMAT, "nodes": data})
+	var image_data := document.encode_images(DesignDocument.used_image_hashes(data.map(func(d): return DesignNode.from_dict(d)).filter(func(n): return n != null)))
+	_clipboard = JSON.stringify({"format": CLIPBOARD_FORMAT, "nodes": data, "images": image_data})
 	if DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD):
 		DisplayServer.clipboard_set(_clipboard)
 	return true
@@ -1241,6 +1247,8 @@ func paste() -> void:
 		parsed = JSON.parse_string(_clipboard) if _clipboard != "" else null
 	if not (parsed is Dictionary) or not (parsed.get("nodes") is Array):
 		return
+	if parsed.get("images") is Dictionary:
+		document.add_encoded_images(parsed["images"])
 	var items: Array = parsed["nodes"].filter(func(item): return item is Dictionary and DesignNode.from_dict(item) != null)
 	if items.is_empty():
 		return
@@ -1266,3 +1274,96 @@ func paste() -> void:
 	_normalize_order()
 	commit_structure("Paste", before)
 	set_selection(roots)
+
+
+# --- Images -----------------------------------------------------------------
+
+## Reads an image file into the document's image store. Returns the entry
+## used by the image tool, or an empty dictionary if the file is not an image.
+func import_image_file(path: String) -> Dictionary:
+	var bytes := FileAccess.get_file_as_bytes(path)
+	if bytes.is_empty():
+		return {}
+	var key := document.add_image(bytes)
+	if key == "":
+		return {}
+	return {"hash": key, "name": path.get_file().get_basename()}
+
+
+## Arms the image tool with images to place one click at a time.
+func begin_place_images(entries: Array) -> void:
+	if entries.is_empty():
+		return
+	set_tool(Tool.IMAGE)
+	pending_images = entries.duplicate()
+	tool_changed.emit(tool)
+
+
+## A rectangle filled with the image at its natural size, centred on `center`.
+func make_image_node(entry: Dictionary, center: Vector2) -> DesignNode:
+	var node := DesignNode.create(DesignNode.TYPE_RECT)
+	var key: String = entry["hash"]
+	var label := str(entry.get("name", ""))
+	node.name = label if label != "" else document.next_name(DesignNode.TYPE_RECT, "Image")
+	node.size = document.get_image_size(key).max(Vector2.ONE)
+	node.position = (center - node.size * 0.5).round()
+	node.fill = Color(DesignNode.DEFAULT_FILL, 1.0)
+	node.fill_image = key
+	return node
+
+
+## Places images side by side at their natural size, centred as a row on
+## `center`, as one undo step. Used for drag and drop and paste.
+func place_images(entries: Array, center: Vector2, action := "Place image") -> void:
+	var gap := 20.0
+	var total := -gap
+	for entry in entries:
+		total += document.get_image_size(entry["hash"]).x + gap
+	var x := center.x - total * 0.5
+	var new_nodes := []
+	for entry in entries:
+		var w := document.get_image_size(entry["hash"]).x
+		new_nodes.append(make_image_node(entry, Vector2(x + w * 0.5, center.y)))
+		x += w + gap
+	add_new_nodes(new_nodes, action)
+
+
+## Gives layers an image fill (keeping each layer's fill opacity).
+func set_image_fill(ids: Array, key: String, action := "Set image fill") -> void:
+	var before := snapshot(ids)
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		if not DesignNode.from_dict(d).accepts_image_fill():
+			continue
+		var c := DesignNode.parse_color(d["fill"], DesignNode.DEFAULT_FILL)
+		if c.a <= 0.0 and str(d["fill_image"]) == "":
+			c = Color(DesignNode.DEFAULT_FILL, 1.0)
+		d["fill"] = c.to_html(true)
+		d["fill_image"] = key
+		d["image_crop"] = [0.0, 0.0, 1.0, 1.0]
+		after[id] = d
+	var kept := {}
+	for id in after:
+		kept[id] = before[id]
+	commit_props(action, kept, after)
+
+
+## Pastes an image from the system clipboard, if it holds one. Returns true
+## when an image was pasted.
+func paste_clipboard_image(center: Vector2) -> bool:
+	if not DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD) or not DisplayServer.clipboard_has_image():
+		return false
+	var key := document.add_image_data(DisplayServer.clipboard_get_image())
+	if key == "":
+		return false
+	place_images([{"hash": key, "name": ""}], center, "Paste")
+	return true
+
+
+## True when the system clipboard holds layers copied from this editor.
+func clipboard_has_layers() -> bool:
+	if not DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD):
+		return _clipboard != ""
+	var text := DisplayServer.clipboard_get()
+	return text.contains(CLIPBOARD_FORMAT)

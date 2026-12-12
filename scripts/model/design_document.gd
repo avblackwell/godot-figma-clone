@@ -4,6 +4,7 @@ extends RefCounted
 ## own background. One page is active at a time; `nodes`, `background` and
 ## the layer methods below all work on the active page, so code that edits
 ## layers does not need to know about pages.
+## Images that image fills refer to are stored once for the whole document.
 ##
 ## Layers form a tree through DesignNode.parent_id. The list order decides the
 ## stacking order among siblings, so a layer's children need not sit right
@@ -58,6 +59,12 @@ var _by_id: Dictionary:
 		return current_page.by_id
 	set(value):
 		current_page.by_id = value
+## Image store: hash -> original file bytes, shared by all pages. Images are
+## only ever added while a document is open (adding is idempotent and needs
+## no undo); saving writes just the images that layers still use.
+var images := {}
+var _textures := {}
+var _image_sizes := {}
 
 
 func _init() -> void:
@@ -359,6 +366,7 @@ func clear() -> void:
 	pages = [current_page]
 	pages_changed.emit()
 	current_page_changed.emit()
+	_clear_images()
 	reset.emit()
 	changed.emit()
 
@@ -478,6 +486,7 @@ func to_dict() -> Dictionary:
 		"version": FORMAT_VERSION,
 		"current_page": current_page.id,
 		"pages": page_dicts,
+		"images": encode_images(used_image_hashes(get_all_nodes())),
 	}
 
 
@@ -501,6 +510,7 @@ func load_dict(data: Variant) -> Error:
 		return ERR_INVALID_DATA
 	if version < 2 and not (data.get("nodes", []) is Array):
 		return ERR_INVALID_DATA
+	var raw_images: Variant = data.get("images", {})
 	var new_pages: Array[DesignPage] = []
 	var taken_nodes := {}
 	var taken_pages := {}
@@ -517,6 +527,9 @@ func load_dict(data: Variant) -> Error:
 	if new_pages.is_empty():
 		new_pages.append(DesignPage.create(PAGE_LABEL + " 1"))
 	pages = new_pages
+	_clear_images()
+	if raw_images is Dictionary:
+		add_encoded_images(raw_images)
 	for page in pages:
 		current_page = page
 		_repair_tree()
@@ -555,6 +568,112 @@ func _repair_tree() -> void:
 	for node in by_depth:
 		if node.is_group():
 			_refit_group(node)
+
+
+# --- Images -----------------------------------------------------------------
+
+## Adds an image file's bytes to the store. Returns its hash, or "" when the
+## bytes are not a readable image.
+func add_image(bytes: PackedByteArray) -> String:
+	var key := ImagePaint.hash_bytes(bytes)
+	if images.has(key):
+		return key
+	var img := ImagePaint.decode(bytes)
+	if img == null:
+		return ""
+	images[key] = bytes
+	_image_sizes[key] = img.get_size()
+	return key
+
+
+## Adds an in-memory image (for example from the clipboard) as a PNG.
+func add_image_data(img: Image) -> String:
+	if img == null or img.is_empty():
+		return ""
+	return add_image(img.save_png_to_buffer())
+
+
+func has_image(key: String) -> bool:
+	return images.has(key)
+
+
+## Pixel size of a stored image, or (0, 0) if it is not in the store.
+func get_image_size(key: String) -> Vector2:
+	if not _image_sizes.has(key):
+		return Vector2.ZERO
+	return Vector2(_image_sizes[key])
+
+
+## A texture for drawing the image. `repeat` gives one that tiles.
+func get_image_texture(key: String, repeat := false) -> Texture2D:
+	if not images.has(key):
+		return null
+	if not _textures.has(key):
+		var img := ImagePaint.decode(images[key])
+		if img == null:
+			return null
+		if img.is_compressed():
+			img.decompress()
+		img.generate_mipmaps()
+		var tex := ImageTexture.create_from_image(img)
+		var pair := []
+		for r in [false, true]:
+			var ct := CanvasTexture.new()
+			ct.diffuse_texture = tex
+			ct.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
+			ct.texture_repeat = CanvasItem.TEXTURE_REPEAT_ENABLED if r else CanvasItem.TEXTURE_REPEAT_DISABLED
+			pair.append(ct)
+		pair.append(tex)
+		_textures[key] = pair
+	return _textures[key][1 if repeat else 0]
+
+
+## The plain texture (for thumbnails in the UI).
+func get_image_thumbnail(key: String) -> Texture2D:
+	if get_image_texture(key) == null:
+		return null
+	return _textures[key][2]
+
+
+## Layers on every page.
+func get_all_nodes() -> Array:
+	var out := []
+	for page in pages:
+		out.append_array(page.nodes)
+	return out
+
+
+static func used_image_hashes(list: Array) -> Array:
+	var out := []
+	for node in list:
+		if node.fill_image != "" and not out.has(node.fill_image):
+			out.append(node.fill_image)
+	return out
+
+
+## hash -> base64 of the file bytes, for the given hashes that are stored.
+func encode_images(keys: Array) -> Dictionary:
+	var out := {}
+	for key in keys:
+		if images.has(key):
+			out[key] = Marshalls.raw_to_base64(images[key])
+	return out
+
+
+## Adds images in the shape encode_images() produces. Entries that do not
+## decode are skipped.
+func add_encoded_images(data: Dictionary) -> void:
+	for key in data:
+		if images.has(str(key)):
+			continue
+		var bytes := Marshalls.base64_to_raw(str(data[key]))
+		add_image(bytes)
+
+
+func _clear_images() -> void:
+	images.clear()
+	_textures.clear()
+	_image_sizes.clear()
 
 
 func save_to_file(path: String) -> Error:

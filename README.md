@@ -29,6 +29,7 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 - **Pages:** a Pages section above the layers. Add a page with +, click to switch, double-click to rename, drag to reorder, right-click to duplicate or delete, and Page Up / Page Down to step through pages. Each page has its own layers, background, selection and view position. Collapse the section to just the open page's name, or drag its bottom edge to resize it. Layers copy and paste between pages, and undo returns to the page an edit was made on.
 - **Layers panel:** frontmost first, with children indented under their frame or group and arrows to expand or collapse them (selecting a nested layer on the canvas reveals it). Rename by double-click, drag to reorder, drop onto the middle of a frame or group row to move layers into it, hover to show and toggle visibility and lock.
 - **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection (X and Y measured from the parent frame; for one rotated layer, X/Y is its turned top-left corner and W/H its own size), rotation, opacity, corner radius, point count and star ratio, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
+- **Images:** place images from the file picker (Ctrl + Shift + K, or the shape tool menu), by dragging files onto the window, or by pasting an image. With the place tool, click to drop each image at its natural size, drag to size it (proportions kept), or click a shape to fill it with the image. An image is a fill on a layer: the fill swatch opens a Solid / Image editor with Fill, Fit, Crop and Tile modes, tile scale, 90° rotation and Replace image. Double-click an image layer (or use Adjust crop) to move and scale the image inside it; Esc or Enter finishes. Images are stored once per document, inside the `.gdesign` file, and travel with copy and paste.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
 - **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt. Files saved before pages existed open as a single page.
 
@@ -41,6 +42,7 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Move / Hand tool | V / H |
 | Frame | F or A |
 | Rectangle / Ellipse / Line / Arrow | R / O / L / Shift + L |
+| Place image | Ctrl + Shift + K |
 | Pen / Pencil | P / Shift + P |
 | Edit points / stop editing | Enter / Enter or Esc |
 | Text tool / edit selected text | T / Enter |
@@ -74,7 +76,8 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 
 ```
 scripts/model/      DesignNode (a layer), DesignPage (one page's layer tree), DesignDocument
-                    (pages, file format), TextLayout (line wrapping, carets), FontLibrary (fonts),
+                    (pages, image store, file format), ImagePaint (image fill geometry),
+                    TextLayout (line wrapping, carets), FontLibrary (fonts),
                     PathGeometry (bezier math)
 scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state;
                     TextEditSession: editing a text layer on the canvas
@@ -98,4 +101,4 @@ The same commands run in GitHub Actions on every pull request.
 
 ## Not built yet
 
-Auto layout and constraints, boolean operations, mixed styles inside one text layer, text decoration and case, images, components, export, and real-time collaboration.
+Auto layout and constraints, boolean operations, mixed styles inside one text layer, text decoration and case, image adjustments (exposure, contrast and so on), components, export, and real-time collaboration.
