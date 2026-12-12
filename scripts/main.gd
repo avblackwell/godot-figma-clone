@@ -220,7 +220,7 @@ func handle_shortcut(event: InputEvent) -> bool:
 	var command := Commands.for_event(k)
 	if command == "":
 		return false
-	if k.echo and not command in ["undo", "redo", "zoom_in", "zoom_out"]:
+	if k.echo and not command in ["undo", "redo", "zoom_in", "zoom_out", "text_bigger", "text_smaller"]:
 		return true
 	run_command(command)
 	return true
