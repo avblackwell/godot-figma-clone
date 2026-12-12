@@ -11,6 +11,9 @@ const HOVER := Color("#f0f0f0")
 const FIELD := Color("#f5f5f5")
 const ACCENT := Color("#2b8cf2")
 const ACCENT_SOFT := Color("#e2f0fe")
+## Components and instances: their icons, names and canvas outlines.
+const COMPONENT := Color("#8a4fe8")
+const COMPONENT_SOFT := Color("#efe6fd")
 const MENU := Color("#1f1f1f")
 const MENU_TEXT := Color("#ffffff")
 

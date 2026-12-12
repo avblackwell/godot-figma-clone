@@ -35,6 +35,22 @@ extends RefCounted
 ## its children. A frame has its own geometry, fill, stroke and rotation, and
 ## can clip its children.
 ##
+## A frame can use auto layout (`layout_mode` horizontal or vertical): its
+## children are then placed in a row or column (see AutoLayout), and each
+## layer's `layout_sizing_h` / `layout_sizing_v` says whether it keeps a fixed
+## size, hugs its contents or fills its auto layout parent. Positions that
+## auto layout sets are stored like any other, so files and undo snapshots
+## need nothing special. Children of ordinary frames carry constraints
+## (`constraint_h`, `constraint_v`) that say how they follow the frame when it
+## is resized.
+##
+## Components and instances are frames with a `component_role`. A main
+## component is an ordinary frame that instances copy. An instance points at
+## its main component through `component_id`, and each layer inside an
+## instance points at the layer it copies through `source_id`. DesignDocument
+## keeps instances in step with their main component; the property keys an
+## instance layer changed itself are listed in `overrides` and survive syncs.
+##
 ## Paint lives in two stacks, `fills` and `strokes` (see Paint), painted
 ## bottom to top: solid colours, gradients and images (fills only; the image
 ## bytes live in the document's image store under the paint's hash).
@@ -95,6 +111,39 @@ const DEFAULT_TEXT_COLOR := Color.BLACK
 const TEXT_LAYOUT_KEYS := ["text", "font_family", "font_weight", "font_italic", "font_size",
 	"line_height", "line_height_unit", "letter_spacing", "text_align", "text_resize", "width", "height", "type",
 	"styles", "text_case", "list_type", "paragraph_spacing", "paragraph_indent"]
+
+# Auto layout (frames) and how a layer sizes itself inside one.
+const LAYOUT_NONE := "none"
+const LAYOUT_HORIZONTAL := "horizontal"
+const LAYOUT_VERTICAL := "vertical"
+const LAYOUT_MODES := [LAYOUT_NONE, LAYOUT_HORIZONTAL, LAYOUT_VERTICAL]
+const SIZING_FIXED := "fixed"
+const SIZING_HUG := "hug"
+const SIZING_FILL := "fill"
+const SIZINGS := [SIZING_FIXED, SIZING_HUG, SIZING_FILL]
+## Where children sit inside an auto layout frame, on each page axis.
+const LAYOUT_START := "start"
+const LAYOUT_CENTER := "center"
+const LAYOUT_END := "end"
+const LAYOUT_ALIGNS := [LAYOUT_START, LAYOUT_CENTER, LAYOUT_END]
+# Constraints for children of ordinary frames.
+const CONSTRAINT_MIN := "min"
+const CONSTRAINT_MAX := "max"
+const CONSTRAINT_STRETCH := "stretch"
+const CONSTRAINT_CENTER := "center"
+const CONSTRAINT_SCALE := "scale"
+const CONSTRAINTS := [CONSTRAINT_MIN, CONSTRAINT_MAX, CONSTRAINT_STRETCH, CONSTRAINT_CENTER, CONSTRAINT_SCALE]
+## Properties that can change how an auto layout frame places its children.
+const LAYOUT_KEYS := ["layout_mode", "layout_wrap", "layout_gap", "layout_gap_auto", "layout_counter_gap",
+	"padding_left", "padding_top", "padding_right", "padding_bottom", "layout_align_x", "layout_align_y",
+	"layout_sizing_h", "layout_sizing_v", "layout_absolute"]
+const ROLE_COMPONENT := "component"
+const ROLE_INSTANCE := "instance"
+## Keys an instance layer never overrides: where it sits and how it is built
+## always come from the main component (an instance's own box and transform
+## are handled separately, see is_overridable()).
+const NON_OVERRIDABLE_KEYS := ["id", "type", "x", "y", "width", "height", "rotation", "flip_x", "flip_y",
+	"parent_id", "component_role", "component_id", "source_id", "overrides", "points", "closed", "auto_name"]
 
 const DEFAULT_FILL := Color("#d9d9d9")
 const DEFAULT_FRAME_FILL := Color("#ffffff")
@@ -185,6 +234,46 @@ var flip_y := false
 var parent_id := ""
 ## Frames only: hide the parts of children outside the frame.
 var clip_content := true
+## Frames only: auto layout direction (LAYOUT_MODES) and its settings.
+var layout_mode := LAYOUT_NONE
+## Children that run out of room start a new row (or column).
+var layout_wrap := false
+## Space between children; with layout_gap_auto the space is shared out so
+## the children reach both ends (space between).
+var layout_gap := 0.0
+var layout_gap_auto := false
+## Space between rows (or columns) of wrapped children.
+var layout_counter_gap := 0.0
+var padding_left := 0.0
+var padding_top := 0.0
+var padding_right := 0.0
+var padding_bottom := 0.0
+## Where children sit along the page's x and y axes (LAYOUT_ALIGNS).
+var layout_align_x := LAYOUT_START
+var layout_align_y := LAYOUT_START
+## How this layer is sized on each axis (SIZINGS). Hug applies to auto layout
+## frames, fill to children of auto layout frames; text sizing follows
+## `text_resize` instead (see get_sizing()).
+var layout_sizing_h := SIZING_FIXED
+var layout_sizing_v := SIZING_FIXED
+## Children of auto layout frames: true keeps the layer out of the flow, where
+## its constraints apply as in an ordinary frame.
+var layout_absolute := false
+## How the layer follows its frame when the frame is resized (CONSTRAINTS):
+## min is left / top, max is right / bottom, stretch is left and right / top
+## and bottom.
+var constraint_h := CONSTRAINT_MIN
+var constraint_v := CONSTRAINT_MIN
+## Frames only: "" for a plain frame, ROLE_COMPONENT or ROLE_INSTANCE.
+var component_role := ""
+## Instances only: id of the main component.
+var component_id := ""
+## Layers inside an instance: id of the layer in the main component that this
+## layer copies.
+var source_id := ""
+## Instances and the layers inside them: property keys changed on this layer
+## (kept when the instance syncs with its main component).
+var overrides: Array = []
 ## Export settings shown in the design panel's Export section. Each entry is a
 ## dictionary as made by DesignExporter.make_setting().
 var export_settings: Array = []
@@ -314,6 +403,10 @@ func is_arrow() -> bool:
 
 ## Icon name for this layer in the layers panel.
 func get_icon() -> String:
+	if is_component():
+		return "component"
+	if is_instance():
+		return "instance"
 	if has_image_fill():
 		return "image"
 	return "arrow" if is_arrow() else type
@@ -379,6 +472,57 @@ func is_frame() -> bool:
 
 func is_group() -> bool:
 	return type == TYPE_GROUP
+
+
+## True for frames that place their children with auto layout.
+func has_auto_layout() -> bool:
+	return type == TYPE_FRAME and layout_mode != LAYOUT_NONE
+
+
+func is_horizontal_layout() -> bool:
+	return layout_mode == LAYOUT_HORIZONTAL
+
+
+## How the layer is sized on one axis (horizontal=true for width). Text
+## sizing follows its resize mode: auto width hugs both ways, auto height
+## hugs its height. Hug only means something for auto layout frames and
+## text; anything else that says hug is fixed.
+func get_sizing(horizontal: bool) -> String:
+	var stored := layout_sizing_h if horizontal else layout_sizing_v
+	if type == TYPE_TEXT:
+		if text_resize == RESIZE_AUTO_WIDTH or (not horizontal and text_resize == RESIZE_AUTO_HEIGHT):
+			return SIZING_HUG
+		return SIZING_FILL if stored == SIZING_FILL else SIZING_FIXED
+	if stored == SIZING_HUG and not has_auto_layout():
+		return SIZING_FIXED
+	return stored
+## A main component.
+func is_component() -> bool:
+	return type == TYPE_FRAME and component_role == ROLE_COMPONENT
+
+
+## An instance of a component.
+func is_instance() -> bool:
+	return type == TYPE_FRAME and component_role == ROLE_INSTANCE
+
+
+## True when `key` may differ from the main component on this layer. An
+## instance's own position and transform are always its own (not overrides);
+## its size is an override.
+## The to_dict() key a property is stored under: the single-paint
+## shorthands live in the "fills" and "strokes" stacks.
+static func stored_key(key: String) -> String:
+	if key == "fill" or key == "fill_image" or key.begins_with("image_"):
+		return "fills"
+	if key == "stroke":
+		return "strokes"
+	return key
+
+
+func is_overridable(key: String) -> bool:
+	if is_instance() and source_id == "" and (key == "width" or key == "height"):
+		return true
+	return not NON_OVERRIDABLE_KEYS.has(key)
 
 
 func has_fill() -> bool:
@@ -830,6 +974,26 @@ func to_dict() -> Dictionary:
 		"clip_content": clip_content,
 		"exports": export_settings.duplicate(true),
 		"effects": DesignEffect.copy_list(effects),
+		"layout_mode": layout_mode,
+		"layout_wrap": layout_wrap,
+		"layout_gap": layout_gap,
+		"layout_gap_auto": layout_gap_auto,
+		"layout_counter_gap": layout_counter_gap,
+		"padding_left": padding_left,
+		"padding_top": padding_top,
+		"padding_right": padding_right,
+		"padding_bottom": padding_bottom,
+		"layout_align_x": layout_align_x,
+		"layout_align_y": layout_align_y,
+		"layout_sizing_h": layout_sizing_h,
+		"layout_sizing_v": layout_sizing_v,
+		"layout_absolute": layout_absolute,
+		"constraint_h": constraint_h,
+		"constraint_v": constraint_v,
+		"component_role": component_role,
+		"component_id": component_id,
+		"source_id": source_id,
+		"overrides": overrides.duplicate(),
 	}
 	if type == TYPE_VECTOR:
 		d["points"] = _path_to_array()
@@ -959,6 +1123,52 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		clip_content = bool(data["clip_content"])
 	if data.has("effects"):
 		effects = DesignEffect.normalize_list(data["effects"])
+	if data.has("layout_mode"):
+		layout_mode = _pick(data["layout_mode"], LAYOUT_MODES, layout_mode)
+	if data.has("layout_wrap"):
+		layout_wrap = bool(data["layout_wrap"])
+	if data.has("layout_gap"):
+		layout_gap = float(data["layout_gap"])
+	if data.has("layout_gap_auto"):
+		layout_gap_auto = bool(data["layout_gap_auto"])
+	if data.has("layout_counter_gap"):
+		layout_counter_gap = float(data["layout_counter_gap"])
+	for key in ["padding_left", "padding_top", "padding_right", "padding_bottom"]:
+		if data.has(key):
+			set(key, maxf(0.0, float(data[key])))
+	if data.has("layout_align_x"):
+		layout_align_x = _pick(data["layout_align_x"], LAYOUT_ALIGNS, layout_align_x)
+	if data.has("layout_align_y"):
+		layout_align_y = _pick(data["layout_align_y"], LAYOUT_ALIGNS, layout_align_y)
+	if data.has("layout_sizing_h"):
+		layout_sizing_h = _pick(data["layout_sizing_h"], SIZINGS, layout_sizing_h)
+	if data.has("layout_sizing_v"):
+		layout_sizing_v = _pick(data["layout_sizing_v"], SIZINGS, layout_sizing_v)
+	if data.has("layout_absolute"):
+		layout_absolute = bool(data["layout_absolute"])
+	if data.has("constraint_h"):
+		constraint_h = _pick(data["constraint_h"], CONSTRAINTS, constraint_h)
+	if data.has("constraint_v"):
+		constraint_v = _pick(data["constraint_v"], CONSTRAINTS, constraint_v)
+	if type != TYPE_FRAME:
+		layout_mode = LAYOUT_NONE
+	if data.has("component_role"):
+		component_role = _pick(data["component_role"], ["", ROLE_COMPONENT, ROLE_INSTANCE], "")
+	if data.has("component_id"):
+		component_id = str(data["component_id"]) if data["component_id"] != null else ""
+	if data.has("source_id"):
+		source_id = str(data["source_id"]) if data["source_id"] != null else ""
+	if data.has("overrides"):
+		overrides = []
+		if data["overrides"] is Array:
+			for k in data["overrides"]:
+				if not overrides.has(str(k)):
+					overrides.append(str(k))
+	if type != TYPE_FRAME:
+		component_role = ""
+		component_id = ""
+	elif component_role != ROLE_INSTANCE:
+		component_id = ""
 	if not has_own_rotation():
 		rotation = 0.0
 		flip_x = false

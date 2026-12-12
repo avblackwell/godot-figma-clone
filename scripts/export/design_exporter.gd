@@ -9,6 +9,7 @@ extends RefCounted
 ## SVG once, in node_to_svg(), and say how far it reaches in render_bounds().
 ## A closed shape that provides DesignNode.get_outline() is already covered by
 ## the generic path fallback.
+## Layer effects are written by EffectSvg with plain blur filters and masks.
 ##
 ## An export setting is a dictionary: {"scale": "2x", "suffix": "@2x",
 ## "format": "PNG"}. Scale is "<n>x" (multiplier), "<n>w" (fixed width in
@@ -154,9 +155,17 @@ static func page_target(document: DesignDocument, settings: Array = []) -> Dicti
 	}
 
 
-## The area a layer paints, including strokes and (for groups and frames that
-## do not clip) its children, in document coordinates.
+## The area a layer paints, including strokes, effects and (for groups and
+## frames that do not clip) its children, in document coordinates.
 static func render_bounds(node: DesignNode, child_map := {}) -> Rect2:
+	var own := _paint_bounds(node, child_map)
+	if DesignEffect.active(node.effects).is_empty():
+		return own
+	var turn := node.get_transform() if node.has_own_rotation() else Transform2D.IDENTITY
+	return DesignEffect.visual_bounds(node.effects, own, turn)
+
+
+static func _paint_bounds(node: DesignNode, child_map := {}) -> Rect2:
 	var half := node.stroke_width * 0.5 if node.has_visible_stroke() else 0.0
 	# Inside strokes stay within the shape and outside ones reach a full
 	# stroke weight beyond it (lines and open paths are always centred).
@@ -291,7 +300,8 @@ static func _svg_document(target: Dictionary, view: Rect2, out_size: Vector2, ba
 	var shifted := not view.position.is_zero_approx()
 	if shifted:
 		lines.append('<g transform="translate(%s %s)">' % [_num(-view.position.x), _num(-view.position.y)])
-	var ctx := {"clip": 0, "document": target.get("document"), "images": {}, "scale": out_size.x / maxf(view.size.x, 0.001)}
+	var ctx := {"clip": 0, "document": target.get("document"), "images": {}, "scale": out_size.x / maxf(view.size.x, 0.001),
+		"roots": target["roots"], "child_map": target["child_map"], "background": background}
 	for node in target["roots"]:
 		_emit_tree(node, target["child_map"], lines, ctx)
 	if shifted:
@@ -303,17 +313,35 @@ static func _svg_document(target: Dictionary, view: Rect2, out_size: Vector2, ba
 ## Writes a layer and its children. Groups become <g>, frames draw their fill,
 ## then their (optionally clipped) children, then their stroke on top.
 static func _emit_tree(node: DesignNode, child_map: Dictionary, out: PackedStringArray, ctx: Dictionary) -> void:
-	if not node.visible:
+	if not node.visible or ctx.get("stopped", false):
 		return
+	# A background blur repaints what lies under its layer: stop there.
+	if ctx.get("stop_id", "") == node.id:
+		ctx["stopped"] = true
+		return
+	# The layer's blend mode covers its effects too.
 	var blend := PaintSvg.blend_style(node.blend_mode)
+	if blend != "":
+		out.append("<g%s>" % blend)
+	var effects := DesignEffect.active(node.effects)
+	if not effects.is_empty():
+		EffectSvg.write(node, effects, out, ctx, func(lines: PackedStringArray, c: Dictionary): _emit_tree_content(node, child_map, lines, c))
+	else:
+		_emit_tree_content(node, child_map, out, ctx)
+	if blend != "":
+		out.append("</g>")
+
+
+## Writes a layer and its children, without effects.
+static func _emit_tree_content(node: DesignNode, child_map: Dictionary, out: PackedStringArray, ctx: Dictionary) -> void:
 	if not node.is_container():
 		var el := node_to_svg(node, ctx)
 		if el != "":
-			out.append('<g%s>\n%s\n</g>' % [blend, el] if blend != "" else el)
+			out.append(el)
 		return
-	var wrap := node.opacity < 0.9995 or blend != ""
+	var wrap := node.opacity < 0.9995
 	if wrap:
-		out.append('<g%s%s>' % [_opacity_attr("opacity", node.opacity), blend])
+		out.append('<g%s>' % _opacity_attr("opacity", node.opacity))
 	if node.is_frame():
 		var fill := _shape_svg(node, ctx, true, false, false)
 		if fill != "":
@@ -328,7 +356,7 @@ static func _emit_tree(node: DesignNode, child_map: Dictionary, out: PackedStrin
 		_emit_tree(child, child_map, out, ctx)
 	if clipped:
 		out.append("</g>")
-	if node.is_frame():
+	if node.is_frame() and not ctx.get("stopped", false):
 		var stroke := _shape_svg(node, ctx, false, true, false)
 		if stroke != "":
 			out.append(stroke)

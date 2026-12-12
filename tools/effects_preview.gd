@@ -67,6 +67,16 @@ func _run() -> void:
 	nodes[0].rotation = 15.0
 	state.add_new_nodes(nodes, "Sample")
 	state.set_selection([])
+	if args.has("export"):
+		# Writes the page as PNG and SVG next to `out` instead of a screenshot.
+		var target := DesignExporter.page_target(state.document)
+		var files := DesignExporter.build_files([target.merged({"settings": [DesignExporter.make_setting("1x"), DesignExporter.make_setting("1x", "", DesignExporter.FORMAT_SVG)]}, true)])
+		for f in files:
+			var file := FileAccess.open(out.get_basename() + "." + DesignExporter.extension(f["format"]), FileAccess.WRITE)
+			file.store_buffer(f["data"])
+		print("saved ", out)
+		quit()
+		return
 	var canvas: CanvasView = main.active().canvas
 	if args.size() > 1 and args[1].is_valid_float():
 		canvas.set_zoom_centered(float(args[1]))

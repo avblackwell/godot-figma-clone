@@ -82,6 +82,10 @@ var _roots := []
 var _structure_before := {}
 ## Frame that dragged layers would move into (outlined while dragging).
 var _drop_target_id := ""
+## While dragging over an auto layout frame: the frame and where in its flow
+## the dragged layers would go.
+var _flow_target_id := ""
+var _flow_index := -1
 ## A press on a top-level frame's background: selects the frame if released
 ## without dragging, otherwise draws a marquee inside it.
 var _click_select_id := ""
@@ -511,12 +515,21 @@ func _begin_move(mb: InputEventMouseButton) -> void:
 	_roots = state.get_editable_ids()
 	_before = state.snapshot_subtrees(_roots)
 	_structure_before = state.capture()
+	_float_roots()
+
+
+## Dragged children of auto layout frames keep their place in the flow while
+## they follow the pointer.
+func _float_roots() -> void:
+	state.document.layout_floating = {}
+	for id in _roots:
+		state.document.layout_floating[id] = true
 
 
 ## Top-level frames with children act like artboards: clicking their empty
 ## background does not grab them.
 func _is_see_through_frame(node: DesignNode) -> bool:
-	return node.is_frame() and node.parent_id == "" and not state.document.get_children(node.id).is_empty()
+	return node.is_frame() and not node.is_instance() and node.parent_id == "" and not state.document.get_children(node.id).is_empty()
 
 
 func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
@@ -556,7 +569,7 @@ func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 		Drag.MOVE:
 			_drag_move(world, mm.shift_pressed, snap)
 		Drag.RESIZE:
-			_drag_resize(world, mm.shift_pressed, mm.alt_pressed, snap)
+			_drag_resize(world, mm.shift_pressed, mm.alt_pressed, snap, snap)
 		Drag.ROTATE:
 			_drag_rotate(world, mm.shift_pressed)
 		Drag.MARQUEE:
@@ -585,10 +598,13 @@ func _finish_drag() -> void:
 	_drag_active = false
 	match kind:
 		Drag.MOVE:
+			state.document.layout_floating = {}
 			if was_active:
 				_reparent_dragged()
+				state.document.relayout_all()
 				state.commit_structure("Duplicate" if _duplicating else "Move", _structure_before)
-				state.set_selection(_roots)
+				if not _roots.is_empty():
+					state.set_selection(_roots)
 		Drag.RESIZE:
 			if was_active:
 				state.commit_props("Resize", _before, state.snapshot(_before.keys()), true)
@@ -611,6 +627,9 @@ func _finish_drag() -> void:
 	_roots = []
 	_structure_before = {}
 	_drop_target_id = ""
+	_flow_target_id = ""
+	_flow_index = -1
+	state.document.layout_floating = {}
 	_click_select_id = ""
 	_handle = -1
 	_duplicating = false
@@ -694,6 +713,7 @@ func _start_duplicate_drag() -> void:
 	_roots = state.insert_copies(_roots, Vector2.ZERO)
 	_before = state.snapshot_subtrees(_roots)
 	state.set_selection(_roots)
+	_float_roots()
 
 
 func _drag_move(world: Vector2, constrain: bool, snap := true) -> void:
@@ -721,6 +741,34 @@ func _drag_move(world: Vector2, constrain: bool, snap := true) -> void:
 		_guides = _snapper.guides_for_rect(bounds)
 		for axis in 2:
 			_spacing.append_array(_snapper.spacing_hints(bounds, axis))
+	_update_flow_drop(target, world)
+
+
+## Over an auto layout frame, works out where in its flow the dragged layers
+## go. Over their own frame they take that place right away, so the other
+## children make room as the pointer moves.
+func _update_flow_drop(target: DesignNode, world: Vector2) -> void:
+	_flow_target_id = ""
+	_flow_index = -1
+	if target == null or not target.has_auto_layout():
+		return
+	var dragged := {}
+	for id in _roots:
+		dragged[id] = true
+	_flow_target_id = target.id
+	_flow_index = state.flow_index_at(target, world, dragged)
+	var own := _roots.all(func(id):
+		var node := state.document.get_node_by_id(id)
+		return node != null and node.parent_id == target.id and state.document.is_in_flow(node))
+	if not own:
+		return
+	var flow := state.document.get_flow_children(target).map(func(n): return n.id)
+	var others := flow.filter(func(id): return not dragged.has(id))
+	var current := flow.find(_roots[0])
+	var count_before := flow.slice(0, maxi(current, 0)).filter(func(id): return not dragged.has(id)).size()
+	if count_before != _flow_index:
+		state.move_into_flow_live(_roots, target.id, _flow_index)
+	_flow_target_id = target.id if not others.is_empty() else ""
 
 
 ## The frame the dragged layers would land in, or null for the page. Layers
@@ -742,6 +790,9 @@ func _reparent_dragged() -> void:
 		return parent == null or not parent.is_group())
 	if moving.is_empty():
 		return
+	if target and target.has_auto_layout():
+		state.move_into_flow_live(moving, target_id, state.flow_index_at(target, screen_to_world(_last_screen), {}))
+		return
 	for id in moving:
 		state.document.set_node_props(id, {"parent_id": target_id})
 	# Adopted layers go to the front of their new container.
@@ -756,7 +807,9 @@ func _reparent_dragged() -> void:
 
 # --- Resize -----------------------------------------------------------------
 
-func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool, snap := true) -> void:
+## Ctrl/Cmd (snap and use_constraints false) resizes without snapping and,
+## for frames, without applying their children's constraints.
+func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool, snap := true, use_constraints := true) -> void:
 	var is_line := _handle == HANDLE_LINE_START or _handle == HANDLE_LINE_END
 	var p: Vector2
 	var framed := _start_xf != Transform2D.IDENTITY
@@ -845,9 +898,9 @@ func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool, snap := 
 		var id: String = _roots[0]
 		var center := _start_xf * new_bounds.get_center()
 		var corner := center - new_bounds.size * 0.5
-		state.apply_live(AppState.transform_subtrees(_before, {id: {"x": corner.x, "y": corner.y, "width": new_bounds.size.x, "height": new_bounds.size.y}}))
+		state.apply_live(AppState.transform_subtrees(_before, {id: {"x": corner.x, "y": corner.y, "width": new_bounds.size.x, "height": new_bounds.size.y}}, use_constraints))
 	else:
-		state.apply_live(AppState.resize_subtrees(_before, _roots, ob, new_bounds))
+		state.apply_live(AppState.resize_subtrees(_before, _roots, ob, new_bounds, use_constraints))
 	_guides = []
 	_spacing = []
 	if snap and _snapper and (not framed or _is_axis_aligned(_start_xf)):
@@ -1241,11 +1294,24 @@ func _adopt_enclosed(frame: DesignNode) -> void:
 
 # --- Frame labels -----------------------------------------------------------
 
+## Components, instances and the layers inside them are outlined in the
+## component colour.
+func _outline_color(node: DesignNode) -> Color:
+	if node.is_component() or node.is_instance() or state.document.is_inside_instance(node.id):
+		return UiTheme.COMPONENT
+	return ACCENT
+
+
+## Width of the icon in front of a component's or instance's name label.
+func _label_icon_width(frame: DesignNode) -> float:
+	return FRAME_LABEL_SIZE + 3.0 if frame.is_component() or frame.is_instance() else 0.0
+
+
 ## Name labels above top-level frames, in screen space.
 func _frame_label_rect(frame: DesignNode) -> Rect2:
 	var font := get_theme_default_font()
 	var r := _bounds_to_screen(frame.get_bounds())
-	var text_w := font.get_string_size(frame.name, HORIZONTAL_ALIGNMENT_LEFT, -1, FRAME_LABEL_SIZE).x
+	var text_w := font.get_string_size(frame.name, HORIZONTAL_ALIGNMENT_LEFT, -1, FRAME_LABEL_SIZE).x + _label_icon_width(frame)
 	var h := font.get_height(FRAME_LABEL_SIZE)
 	var w := minf(text_w, maxf(r.size.x, 24.0))
 	return Rect2(Vector2(r.position.x, r.position.y - FRAME_LABEL_GAP - h), Vector2(w, h))
@@ -1572,7 +1638,11 @@ func _draw_frame_labels(roots: Array) -> void:
 		var r := _frame_label_rect(node)
 		var selected := state.is_selected(node.id)
 		var color := ACCENT if selected or node.id == _hover_id else UiTheme.TEXT_SECONDARY
-		draw_string(font, r.position + Vector2(0, font.get_ascent(FRAME_LABEL_SIZE)), node.name, HORIZONTAL_ALIGNMENT_LEFT, r.size.x, FRAME_LABEL_SIZE, color, TextServer.JUSTIFICATION_NONE)
+		var icon_w := _label_icon_width(node)
+		if icon_w > 0.0:
+			color = UiTheme.COMPONENT
+			Icons.draw(self, node.get_icon(), Rect2(r.position + Vector2(0, (r.size.y - FRAME_LABEL_SIZE) * 0.5), Vector2(FRAME_LABEL_SIZE, FRAME_LABEL_SIZE)), color)
+		draw_string(font, r.position + Vector2(icon_w, font.get_ascent(FRAME_LABEL_SIZE)), node.name, HORIZONTAL_ALIGNMENT_LEFT, maxf(r.size.x - icon_w, 1.0), FRAME_LABEL_SIZE, color, TextServer.JUSTIFICATION_NONE)
 
 
 ## Text is drawn in screen space at a font size close to its size on screen
@@ -1751,15 +1821,17 @@ func _draw_overlay() -> void:
 	elif _hover_id != "" and _drag == Drag.NONE and not state.is_selected(_hover_id):
 		var hovered := state.document.get_node_by_id(_hover_id)
 		if hovered and hovered.visible:
-			_draw_outline(hovered, ACCENT, 2.0)
+			_draw_outline(hovered, _outline_color(hovered), 2.0)
 	var moving := (_drag == Drag.MOVE or _drag == Drag.ROTATE) and _drag_active
 	if _drag == Drag.MOVE and _drag_active and _drop_target_id != "":
 		var target := state.document.get_node_by_id(_drop_target_id)
 		if target:
 			_draw_outline(target, ACCENT, 1.0)
+	if _drag == Drag.MOVE and _drag_active and _flow_target_id != "":
+		_draw_flow_indicator()
 	for node in state.get_selected_nodes():
 		if node.visible:
-			_draw_outline(node, ACCENT, 1.0)
+			_draw_outline(node, _outline_color(node), 1.0)
 	var ids := state.get_editable_ids()
 	if not ids.is_empty() and _crop_id == "":
 		var bounds := state.get_selection_bounds()
@@ -1791,6 +1863,38 @@ func _draw_overlay() -> void:
 		_draw_crop_overlay()
 	if state.tool == AppState.Tool.IMAGE and not state.pending_images.is_empty() and _drag == Drag.NONE:
 		_draw_place_preview()
+
+
+## A bar across the auto layout frame where dragged layers will land.
+func _draw_flow_indicator() -> void:
+	var frame := state.document.get_node_by_id(_flow_target_id)
+	if frame == null:
+		return
+	var dragged := {}
+	for id in _roots:
+		dragged[id] = true
+	var others := state.document.get_flow_children(frame).filter(func(n): return not dragged.has(n.id))
+	var a := 0 if frame.is_horizontal_layout() else 1
+	var c := 1 - a
+	var at: float
+	var span: Rect2
+	if others.is_empty():
+		span = frame.get_rect()
+		at = span.position[a] + (frame.padding_left if a == 0 else frame.padding_top)
+	elif _flow_index < others.size():
+		span = others[_flow_index].get_bounds()
+		var prev_end: float = others[_flow_index - 1].get_bounds().end[a] if _flow_index > 0 else span.position[a] - frame.layout_gap
+		at = (prev_end + span.position[a]) * 0.5 if prev_end <= span.position[a] else span.position[a]
+	else:
+		span = others[others.size() - 1].get_bounds()
+		at = span.end[a] + frame.layout_gap * 0.5
+	var p0 := Vector2.ZERO
+	var p1 := Vector2.ZERO
+	p0[a] = at
+	p1[a] = at
+	p0[c] = span.position[c]
+	p1[c] = span.end[c]
+	draw_line(world_to_screen(p0), world_to_screen(p1), ACCENT, 2.0)
 
 
 # --- Smart guides -----------------------------------------------------------
@@ -2042,6 +2146,19 @@ func _layer_rect_to_screen(node: DesignNode, r: Rect2) -> PackedVector2Array:
 ## A screen point in the layer's unrotated box space.
 func _screen_to_layer(node: DesignNode, screen: Vector2) -> Vector2:
 	return node.get_transform().affine_inverse() * screen_to_world(screen)
+
+
+# --- Dropping components from the Assets panel --------------------------------
+
+func _can_drop_data(_at_position: Vector2, data: Variant) -> bool:
+	return data is Dictionary and data.get("type") == "design_component"
+
+
+func _drop_data(at_position: Vector2, data: Variant) -> void:
+	var world := screen_to_world(at_position).round()
+	var frame := state.frame_at(world)
+	state.create_instance(str(data.get("id", "")), world, frame.id if frame else "")
+	grab_focus()
 
 
 ## Screen position for dropping or pasting: the pointer if it is over the
