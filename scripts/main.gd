@@ -18,6 +18,9 @@ var canvas: CanvasView:
 var layers: LayersPanel:
 	get:
 		return active().layers
+var pages: PagesPanel:
+	get:
+		return active().pages
 var properties: PropertiesPanel:
 	get:
 		return active().properties
@@ -221,7 +224,7 @@ func handle_shortcut(event: InputEvent) -> bool:
 	var command := Commands.for_event(k)
 	if command == "":
 		return false
-	if k.echo and not command in ["undo", "redo", "zoom_in", "zoom_out"]:
+	if k.echo and not command in ["undo", "redo", "zoom_in", "zoom_out", "text_bigger", "text_smaller"]:
 		return true
 	run_command(command)
 	return true

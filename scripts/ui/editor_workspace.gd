@@ -12,6 +12,7 @@ const RAIL_WIDTH := 48.0
 var state: AppState
 var canvas: CanvasView
 var layers: LayersPanel
+var pages: PagesPanel
 var properties: PropertiesPanel
 ## Runs a command by name (set by the window, which also handles app-level
 ## commands such as opening files and switching tabs).
@@ -42,6 +43,7 @@ var _shape_button: ToolbarButton
 var _pen_button: ToolbarButton
 ## The drawing tool the toolbar's pen button shows (last one used).
 var _last_pen_tool: int = AppState.Tool.PEN
+var _text_button: ToolbarButton
 var _frame_button: ToolbarButton
 var _view_menu: PopupMenu
 var _context_menu: PopupMenu
@@ -78,7 +80,7 @@ func get_title() -> String:
 
 ## True for a fresh, untouched, untitled document (reused when opening a file).
 func is_pristine() -> bool:
-	return state.file_path == "" and not state.is_dirty() and state.document.get_node_count() == 0
+	return state.file_path == "" and not state.is_dirty() and state.document.get_page_count() == 1 and state.document.get_node_count() == 0
 
 
 # --- Commands ---------------------------------------------------------------
@@ -99,6 +101,8 @@ func run_command(command: String) -> void:
 			"deselect":
 				state.exit_path_edit()
 				return
+	if canvas.is_editing_text() and _run_text_edit_command(command):
+		return
 	match command:
 		"undo":
 			state.undo_redo.undo()
@@ -131,7 +135,11 @@ func run_command(command: String) -> void:
 		"ungroup":
 			state.ungroup_selected()
 		"select_children":
-			state.select_children()
+			var picked := state.get_selected_nodes()
+			if picked.size() == 1 and picked[0].type == DesignNode.TYPE_TEXT:
+				canvas.begin_text_edit(picked[0].id, true)
+			else:
+				state.select_children()
 		"select_parent":
 			state.select_parent()
 		"tool_frame":
@@ -178,6 +186,12 @@ func run_command(command: String) -> void:
 			state.toggle_visible_selected()
 		"toggle_lock":
 			state.toggle_locked_selected()
+		"flip_horizontal":
+			state.flip_selected(true)
+		"flip_vertical":
+			state.flip_selected(false)
+		"rotate_90":
+			state.rotate_selected(-90.0, "Rotate 90° right")
 		"align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom":
 			state.align_selection(command.trim_prefix("align_"))
 		"tool_move":
@@ -194,6 +208,52 @@ func run_command(command: String) -> void:
 			state.set_tool(AppState.Tool.PEN)
 		"tool_pencil":
 			state.set_tool(AppState.Tool.PENCIL)
+		"tool_text":
+			state.set_tool(AppState.Tool.TEXT)
+		"edit_text":
+			var nodes := state.get_selected_nodes()
+			if nodes.size() == 1 and nodes[0].type == DesignNode.TYPE_TEXT:
+				canvas.begin_text_edit(nodes[0].id, true)
+		"text_bold":
+			properties.toggle_bold()
+		"text_italic":
+			properties.toggle_italic()
+		"text_bigger":
+			properties.step_font_size(1)
+		"text_smaller":
+			properties.step_font_size(-1)
+
+		"add_page":
+			pages.add_page()
+		"previous_page":
+			state.switch_page_by_offset(-1)
+		"next_page":
+			state.switch_page_by_offset(1)
+
+
+## Menu commands that act on the text being edited instead of on layers.
+func _run_text_edit_command(command: String) -> bool:
+	var session := canvas.text_session
+	match command:
+		"undo":
+			session.undo()
+		"redo":
+			session.redo()
+		"copy":
+			session.copy()
+		"cut":
+			session.cut()
+		"paste":
+			session.paste()
+		"select_all":
+			session.select_all()
+		"delete":
+			session.delete_forward()
+		"deselect":
+			canvas.end_text_edit()
+		_:
+			return false
+	return true
 
 
 func nudge(delta: Vector2) -> void:
@@ -232,7 +292,7 @@ func _build() -> void:
 	_rail_sep = VSeparator.new()
 	body.add_child(_rail_sep)
 
-	# Left panel: file header + layers.
+	# Left panel: file header, pages, layers.
 	var left := PanelContainer.new()
 	left.custom_minimum_size = Vector2(UiTheme.PANEL_WIDTH, 0)
 	body.add_child(left)
@@ -241,6 +301,9 @@ func _build() -> void:
 	left_box.add_theme_constant_override("separation", 0)
 	left.add_child(left_box)
 	left_box.add_child(_build_file_header())
+	left_box.add_child(HSeparator.new())
+	pages = PagesPanel.new()
+	left_box.add_child(pages)
 	left_box.add_child(HSeparator.new())
 	layers = LayersPanel.new()
 	layers.size_flags_vertical = SIZE_EXPAND_FILL
@@ -298,6 +361,7 @@ func _build() -> void:
 	canvas.shortcut_handler = func(e): return shortcut_handler.call(e) if shortcut_handler.is_valid() else false
 	canvas.context_menu_requested.connect(_show_context_menu)
 	layers.setup(state)
+	pages.setup(state)
 	properties.setup(state)
 
 	_context_menu = Commands.make_menu([], _send)
@@ -319,8 +383,9 @@ func _main_menu() -> PopupMenu:
 	for entry in [
 		["File", ["new", "open", "-", "save", "save_as", "-", "close_tab", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find"]],
-		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_minimize", "toggle_ui"]],
-		["Object", ["frame_selection", "group", "ungroup", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]],
+		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_minimize", "toggle_ui"]],
+		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_bigger", "text_smaller"]],
+		["Object", ["frame_selection", "group", "ungroup", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
 	]:
 		menu.add_submenu_node_item(entry[0], Commands.make_menu(entry[1], _send))
 	menu.add_separator()
@@ -471,6 +536,9 @@ func _build_toolbar() -> PanelContainer:
 	var pen_menu := Commands.make_menu(["tool_pen", "tool_pencil"], _send)
 	pen_more.add_child(pen_menu)
 	pen_more.pressed.connect(func(): _popup_above(pen_menu, _pen_button))
+	_text_button = ToolbarButton.new("text", "Text (T)")
+	_text_button.pressed.connect(func(): state.set_tool(AppState.Tool.TEXT))
+	row.add_child(_text_button)
 
 	var sep := VSeparator.new()
 	sep.custom_minimum_size = Vector2(9, 0)
@@ -523,7 +591,7 @@ func _show_context_menu(screen_position: Vector2) -> void:
 		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "frame_selection", "group"]
 		if state.get_selected_nodes().any(func(n): return n.is_container()):
 			items.append("ungroup")
-		items += ["-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]
+		items += ["-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "-", "toggle_visible", "toggle_lock"]
 	Commands.fill_menu(_context_menu, items)
 	_context_menu.reset_size()
 	_context_menu.popup(Rect2i(Vector2i(screen_position), Vector2i.ZERO))
@@ -598,6 +666,7 @@ func _update_tool_buttons() -> void:
 	_pen_button.active = t == AppState.Tool.PEN or t == AppState.Tool.PENCIL
 	_shape_button.active = t in [AppState.Tool.RECT, AppState.Tool.ELLIPSE, AppState.Tool.LINE]
 	_frame_button.active = t == AppState.Tool.FRAME
+	_text_button.active = t == AppState.Tool.TEXT
 
 
 func _update_zoom_label() -> void:

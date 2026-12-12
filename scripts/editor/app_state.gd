@@ -4,6 +4,9 @@ extends Node
 ## tool, undo history, clipboard and file path.
 ##
 ## Every user edit goes through this class so it lands in the undo history.
+## Edits to layers are recorded against the page they were made on: undoing
+## one while another page is open switches back to that page first. New undo
+## steps that touch layers should wrap their callables with on_page().
 ## Live interactions (dragging, scrubbing, colour picking) change the document
 ## directly while the pointer moves and then call commit_props() or
 ## commit_live_insert() once with the before/after state.
@@ -15,7 +18,7 @@ signal file_state_changed
 ## Point editing of a vector layer started, ended, or its selected points changed.
 signal path_edit_changed
 
-enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, PEN, PENCIL }
+enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL }
 
 const CLIPBOARD_FORMAT := "godot-design-clipboard"
 
@@ -32,6 +35,8 @@ var _clipboard := ""
 var editing_path_id := ""
 ## Indices of the selected vertices while editing points.
 var point_selection: Array = []
+## Page id -> the selection that page had when it was last left.
+var _page_selection := {}
 
 
 func _init() -> void:
@@ -66,31 +71,71 @@ static func is_shape_tool(t: int) -> bool:
 
 ## Maps a layer's geometry from one bounding box to another. Used for resizing
 ## a selection on the canvas and for editing X/Y/W/H in the properties panel.
+## A rotated layer keeps its angle where it can: its centre is mapped, and its
+## sides are stretched by how much the mapping stretches their directions.
 static func map_props(data: Dictionary, from: Rect2, to: Rect2) -> Dictionary:
+	var out := _map_box(data, from, to)
+	if str(data.get("type", "")) == DesignNode.TYPE_TEXT:
+		# Text keeps its font size when its box is resized. Changing the height
+		# fixes the box; changing only the width makes auto width text wrap.
+		var mode := str(data.get("text_resize", DesignNode.RESIZE_AUTO_WIDTH))
+		if not is_equal_approx(float(out["height"]), float(data["height"])):
+			mode = DesignNode.RESIZE_FIXED
+		elif not is_equal_approx(float(out["width"]), float(data["width"])) and mode == DesignNode.RESIZE_AUTO_WIDTH:
+			mode = DesignNode.RESIZE_AUTO_HEIGHT
+		out["text_resize"] = mode
+	if data.has("points"):
+		# Vector paths scale with their own box, from the snapshot, so
+		# squashing a path flat mid-drag and pulling it back loses nothing.
+		var w := float(data["width"])
+		var h := float(data["height"])
+		var f := Vector2(float(out["width"]) / w if w > 0.0 else 1.0, float(out["height"]) / h if h > 0.0 else 1.0)
+		var scaled := []
+		for v in data["points"]:
+			scaled.append([v[0] * f.x, v[1] * f.y, v[2] * f.x, v[3] * f.y, v[4] * f.x, v[5] * f.y])
+		out["points"] = scaled
+	return out
+
+
+static func _map_box(data: Dictionary, from: Rect2, to: Rect2) -> Dictionary:
 	var factor := Vector2(
 		to.size.x / from.size.x if from.size.x > 0.0 else 1.0,
 		to.size.y / from.size.y if from.size.y > 0.0 else 1.0)
 	var pos := Vector2(float(data["x"]), float(data["y"]))
 	var extent := Vector2(float(data["width"]), float(data["height"]))
-	var new_pos := to.position + (pos - from.position) * factor
-	var new_extent := extent * factor
-	var out := {"x": new_pos.x, "y": new_pos.y, "width": new_extent.x, "height": new_extent.y}
-	if data.has("points"):
-		# Vector paths scale from the snapshot, so squashing a path flat
-		# during a drag and pulling it back out loses nothing.
-		var scaled := []
-		for v in data["points"]:
-			scaled.append([v[0] * factor.x, v[1] * factor.y, v[2] * factor.x, v[3] * factor.y, v[4] * factor.x, v[5] * factor.y])
-		out["points"] = scaled
-	return out
+	var degrees := 0.0 if str(data.get("type", "")) == DesignNode.TYPE_LINE else float(data.get("rotation", 0.0))
+	if _is_multiple(degrees, 180.0):
+		var new_pos := to.position + (pos - from.position) * factor
+		var new_extent := extent * factor
+		return {"x": new_pos.x, "y": new_pos.y, "width": new_extent.x, "height": new_extent.y}
+	if _is_multiple(degrees, 90.0):
+		# A quarter turn: the box's width runs along the page's y axis.
+		var center := pos + extent * 0.5
+		var new_center := to.position + (center - from.position) * factor
+		var turned := extent * Vector2(factor.y, factor.x)
+		var corner := new_center - turned * 0.5
+		return {"x": corner.x, "y": corner.y, "width": turned.x, "height": turned.y}
+	var angle := -deg_to_rad(degrees)
+	var u := Vector2(cos(angle), sin(angle)) * factor
+	var v := Vector2(-sin(angle), cos(angle)) * factor
+	var c := pos + extent * 0.5
+	var nc := to.position + (c - from.position) * factor
+	var ns := Vector2(extent.x * u.length(), extent.y * v.length())
+	var np := nc - ns * 0.5
+	return {"x": np.x, "y": np.y, "width": ns.x, "height": ns.y, "rotation": DesignNode.normalize_degrees(-rad_to_deg(u.angle()))}
+
+
+static func _is_multiple(value: float, step: float) -> bool:
+	var r := fposmod(value, step)
+	return r < 1e-6 or step - r < 1e-6
 
 
 static func rect_of(data: Dictionary) -> Rect2:
 	return Rect2(float(data["x"]), float(data["y"]), float(data["width"]), float(data["height"]))
 
 
-## Union of the bounds described by a snapshot from snapshot(), or of the
-## entries listed in `only` when given.
+## Union of the drawn bounds described by a snapshot from snapshot(), or of
+## the entries listed in `only` when given.
 static func snapshot_bounds(snap: Dictionary, only: Array = []) -> Rect2:
 	var has_any := false
 	var bounds := Rect2()
@@ -99,9 +144,39 @@ static func snapshot_bounds(snap: Dictionary, only: Array = []) -> Rect2:
 			continue
 		var d: Dictionary = snap[id]
 		var r := Rect2(float(d["x"]), float(d["y"]), float(d["width"]), float(d["height"])).abs()
+		var node := DesignNode.from_dict(d)
+		if node:
+			r = node.get_bounds()
 		bounds = r if not has_any else bounds.merge(r)
 		has_any = true
 	return bounds
+
+
+## Returns `snap` with every layer mirrored across `pivot`.
+static func flip_snapshot(snap: Dictionary, pivot: Vector2, horizontal: bool) -> Dictionary:
+	var out := {}
+	for id in snap:
+		var node := DesignNode.from_dict(snap[id])
+		node.flip_about(pivot, horizontal)
+		var d: Dictionary = snap[id].duplicate()
+		d.merge(node.to_dict(), true)
+		d["id"] = id
+		out[id] = d
+	return out
+
+
+## Returns `snap` with every layer turned about `pivot` by `degrees`
+## (positive is counter-clockwise).
+static func rotate_snapshot(snap: Dictionary, pivot: Vector2, degrees: float) -> Dictionary:
+	var out := {}
+	for id in snap:
+		var node := DesignNode.from_dict(snap[id])
+		node.rotate_about(pivot, degrees)
+		var d: Dictionary = snap[id].duplicate()
+		d.merge(node.to_dict(), true)
+		d["id"] = id
+		out[id] = d
+	return out
 
 
 # --- File state -------------------------------------------------------------
@@ -117,6 +192,7 @@ func get_document_title() -> String:
 
 
 func new_document() -> void:
+	_page_selection.clear()
 	document.clear()
 	_reset_history("")
 
@@ -125,6 +201,7 @@ func open_file(path: String) -> Error:
 	var err := document.load_from_file(path)
 	if err != OK:
 		return err
+	_page_selection.clear()
 	_reset_history(path)
 	return OK
 
@@ -398,10 +475,13 @@ func nudge_points(delta: Vector2) -> void:
 	if node == null or point_selection.is_empty():
 		return
 	var pts := node.get_path_world_points()
+	var linear := node.get_transform()
+	linear.origin = Vector2.ZERO
+	var local_delta := linear.affine_inverse() * delta
 	for i in point_selection:
-		pts[i] += delta
+		pts[i] += local_delta
 	var before := snapshot([node.id])
-	var after := {node.id: DesignNode.path_props(pts, node.path_in, node.path_out, node.path_closed)}
+	var after := {node.id: node.path_props_keep(pts, node.path_in, node.path_out, node.path_closed)}
 	commit_props("Nudge points", before, after, false, true)
 
 
@@ -426,7 +506,7 @@ func delete_points() -> void:
 		delete_nodes([id], "Delete points")
 		return
 	var before := snapshot([node.id])
-	var after := {node.id: DesignNode.path_props(pts, ins, outs, node.path_closed and pts.size() > 2)}
+	var after := {node.id: node.path_props_keep(pts, ins, outs, node.path_closed and pts.size() > 2)}
 	point_selection = []
 	commit_props("Delete points", before, after)
 	path_edit_changed.emit()
@@ -510,8 +590,8 @@ func commit_props(action: String, before: Dictionary, after: Dictionary, already
 	if before.is_empty() or before == after:
 		return
 	undo_redo.create_action(action, UndoRedo.MERGE_ENDS if merge else UndoRedo.MERGE_DISABLE)
-	undo_redo.add_do_method(_apply_snapshot.bind(after))
-	undo_redo.add_undo_method(_apply_snapshot.bind(before))
+	undo_redo.add_do_method(on_page(_apply_snapshot.bind(after)))
+	undo_redo.add_undo_method(on_page(_apply_snapshot.bind(before)))
 	undo_redo.commit_action(not already_applied)
 
 
@@ -561,8 +641,8 @@ func _commit_insert(action: String, entries: Array, execute: bool) -> void:
 		return
 	var ids := entries.map(func(e): return e["data"]["id"])
 	undo_redo.create_action(action)
-	undo_redo.add_do_method(_insert_entries.bind(entries))
-	undo_redo.add_undo_method(_remove_ids.bind(ids))
+	undo_redo.add_do_method(on_page(_insert_entries.bind(entries)))
+	undo_redo.add_undo_method(on_page(_remove_ids.bind(ids)))
 	undo_redo.commit_action(execute)
 
 
@@ -655,6 +735,30 @@ func nudge_selected(delta: Vector2) -> void:
 	commit_props("Nudge", before, move_subtrees(before, roots, delta), false, true)
 
 
+## Turns the editable selection about the centre of its bounds. Containers
+## carry their descendants (every layer is in page coordinates, so turning a
+## whole subtree about one pivot keeps it together).
+func rotate_selected(degrees: float, action := "Rotate") -> void:
+	var roots := get_editable_ids()
+	var before := snapshot_subtrees(roots)
+	if before.is_empty():
+		return
+	var pivot := snapshot_bounds(before, roots).get_center()
+	apply_live(rotate_snapshot(before, pivot, degrees))
+	commit_props(action, before, snapshot(before.keys()), true)
+
+
+## Mirrors the editable selection across the centre of its bounds.
+func flip_selected(horizontal: bool) -> void:
+	var roots := get_editable_ids()
+	var before := snapshot_subtrees(roots)
+	if before.is_empty():
+		return
+	var pivot := snapshot_bounds(before, roots).get_center()
+	apply_live(flip_snapshot(before, pivot, horizontal))
+	commit_props("Flip horizontal" if horizontal else "Flip vertical", before, snapshot(before.keys()), true)
+
+
 func toggle_visible_selected() -> void:
 	var nodes := get_selected_nodes()
 	if nodes.is_empty():
@@ -675,9 +779,126 @@ func set_background(color: Color, before: Color, already_applied := false) -> vo
 	if color == before:
 		return
 	undo_redo.create_action("Change background")
-	undo_redo.add_do_method(document.set_background.bind(color))
-	undo_redo.add_undo_method(document.set_background.bind(before))
+	undo_redo.add_do_method(on_page(document.set_background.bind(color)))
+	undo_redo.add_undo_method(on_page(document.set_background.bind(before)))
 	undo_redo.commit_action(not already_applied)
+
+
+# --- Pages ------------------------------------------------------------------
+
+## Wraps an undo/redo callable so it runs on the page that is active now,
+## switching back to that page first if needed.
+func on_page(callable: Callable) -> Callable:
+	return _run_on_page.bind(document.current_page.id, callable)
+
+
+func _run_on_page(page_id: String, callable: Callable) -> void:
+	switch_page(page_id)
+	callable.call()
+
+
+## Opens another page, remembering this page's selection and restoring the
+## other page's. Not an undo step.
+func switch_page(id: String) -> void:
+	if document.get_page(id) == null or document.current_page.id == id:
+		return
+	_page_selection[document.current_page.id] = selection.duplicate()
+	document.set_current_page(id)
+	set_selection(_page_selection.get(id, []))
+
+
+func switch_page_by_offset(offset: int) -> void:
+	var index := document.page_index_of(document.current_page.id) + offset
+	if index >= 0 and index < document.get_page_count():
+		switch_page(document.pages[index].id)
+
+
+## Adds an empty page after the last one and opens it. Returns its id.
+func add_page() -> String:
+	var page := DesignPage.create(document.next_page_name())
+	_commit_add_page(page, document.get_page_count(), "Add page")
+	return page.id
+
+
+## Copies a page and all its layers (with new ids) right after it, and opens
+## the copy. Returns the copy's id.
+func duplicate_page(id: String) -> String:
+	var source := document.get_page(id)
+	if source == null:
+		return ""
+	var copy := source.duplicate_page(source.name + " copy")
+	_commit_add_page(copy, document.page_index_of(id) + 1, "Duplicate page")
+	return copy.id
+
+
+func _commit_add_page(page: DesignPage, index: int, action: String) -> void:
+	var previous := document.current_page.id
+	undo_redo.create_action(action)
+	undo_redo.add_do_method(_insert_page.bind(page, index))
+	undo_redo.add_undo_method(_remove_page.bind(page.id, previous))
+	undo_redo.commit_action()
+
+
+## Deletes a page and its layers. The only page cannot be deleted.
+func delete_page(id: String) -> void:
+	var page := document.get_page(id)
+	if page == null or document.get_page_count() <= 1:
+		return
+	var index := document.page_index_of(id)
+	var previous := document.current_page.id
+	# Opening the neighbour first keeps "where am I" obvious after a delete.
+	var show := previous
+	if previous == id:
+		show = document.pages[index + 1 if index + 1 < document.get_page_count() else index - 1].id
+	undo_redo.create_action("Delete page")
+	undo_redo.add_do_method(_remove_page.bind(id, show))
+	undo_redo.add_undo_method(_insert_page.bind(page, index, previous))
+	undo_redo.commit_action()
+
+
+func rename_page(id: String, new_name: String) -> void:
+	var page := document.get_page(id)
+	new_name = new_name.strip_edges()
+	if page == null or new_name == "" or page.name == new_name:
+		return
+	undo_redo.create_action("Rename page")
+	undo_redo.add_do_method(document.set_page_name.bind(id, new_name))
+	undo_redo.add_undo_method(document.set_page_name.bind(id, page.name))
+	undo_redo.commit_action()
+
+
+func set_page_order(new_order: Array) -> void:
+	var old_order := document.get_page_order()
+	if old_order == new_order:
+		return
+	undo_redo.create_action("Reorder pages")
+	undo_redo.add_do_method(document.set_page_order.bind(new_order))
+	undo_redo.add_undo_method(document.set_page_order.bind(old_order))
+	undo_redo.commit_action()
+
+
+## Moves page `id` to `index` in the list (counted before the move).
+func move_page(id: String, index: int) -> void:
+	var order := document.get_page_order()
+	var from := order.find(id)
+	if from < 0:
+		return
+	order.remove_at(from)
+	if index > from:
+		index -= 1
+	order.insert(clampi(index, 0, order.size()), id)
+	set_page_order(order)
+
+
+func _insert_page(page: DesignPage, index: int, show := "") -> void:
+	document.add_page(page, index)
+	switch_page(show if show != "" else page.id)
+
+
+func _remove_page(id: String, show: String) -> void:
+	switch_page(show)
+	_page_selection.erase(id)
+	document.remove_page(id)
 
 
 # --- Structure --------------------------------------------------------------
@@ -700,8 +921,8 @@ func commit_structure(action: String, before: Dictionary) -> void:
 	if do_ops.is_empty():
 		return
 	undo_redo.create_action(action)
-	undo_redo.add_do_method(_run_ops.bind(do_ops))
-	undo_redo.add_undo_method(_run_ops.bind(_diff_ops(after, before)))
+	undo_redo.add_do_method(on_page(_run_ops.bind(do_ops)))
+	undo_redo.add_undo_method(on_page(_run_ops.bind(_diff_ops(after, before))))
 	undo_redo.commit_action(false)
 
 
@@ -897,8 +1118,8 @@ func set_order(new_order: Array, action := "Reorder layers") -> void:
 	if old_order == new_order:
 		return
 	undo_redo.create_action(action)
-	undo_redo.add_do_method(document.set_order.bind(new_order))
-	undo_redo.add_undo_method(document.set_order.bind(old_order))
+	undo_redo.add_do_method(on_page(document.set_order.bind(new_order)))
+	undo_redo.add_undo_method(on_page(document.set_order.bind(old_order)))
 	undo_redo.commit_action()
 
 

@@ -62,6 +62,8 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			_stroke_rect(ci, Rect2(p.call(6.5, 6.5), Vector2(7, 7) * s), color, w)
 		"chevron_down":
 			ci.draw_polyline(PackedVector2Array([p.call(5, 6.5), p.call(8, 9.5), p.call(11, 6.5)]), color, w, true)
+		"chevron_right":
+			ci.draw_polyline(PackedVector2Array([p.call(6.5, 5), p.call(9.5, 8), p.call(6.5, 11)]), color, w, true)
 		"plus":
 			ci.draw_line(p.call(8, 3.5), p.call(8, 12.5), color, w, true)
 			ci.draw_line(p.call(3.5, 8), p.call(12.5, 8), color, w, true)
@@ -103,11 +105,80 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			ci.draw_line(p.call(3.5, 13), p.call(3.5, 8), color, w, true)
 			ci.draw_arc(p.call(8.5, 8), 5.0 * s, PI, PI * 1.5, 12, color, w, true)
 			ci.draw_line(p.call(8.5, 3), p.call(13, 3), color, w, true)
+		"text":
+			ci.draw_line(p.call(3.5, 3.5), p.call(12.5, 3.5), color, w, true)
+			ci.draw_line(p.call(8, 3.5), p.call(8, 13), color, w, true)
+			ci.draw_line(p.call(6.2, 13), p.call(9.8, 13), color, w, true)
+		"align_left", "align_center", "align_right", "align_justify":
+			var widths := [10.0, 6.5, 10.0, 6.5] if icon != "align_justify" else [10.0, 10.0, 10.0, 6.5]
+			for i in 4:
+				var lw: float = widths[i]
+				var x0 := 3.0
+				if icon == "align_center":
+					x0 = 8.0 - lw * 0.5
+				elif icon == "align_right":
+					x0 = 13.0 - lw
+				var y := 4.0 + i * 2.7
+				ci.draw_line(p.call(x0, y), p.call(x0 + lw, y), color, w, true)
+		"align_top", "align_middle", "align_bottom":
+			var y_edge: float = {"align_top": 3.0, "align_middle": 8.0, "align_bottom": 13.0}[icon]
+			if icon != "align_middle":
+				ci.draw_line(p.call(3, y_edge), p.call(13, y_edge), color, w, true)
+			var dir := 1.0 if icon == "align_top" else -1.0
+			if icon == "align_middle":
+				ci.draw_line(p.call(8, 2.5), p.call(8, 5.8), color, w, true)
+				ci.draw_line(p.call(8, 13.5), p.call(8, 10.2), color, w, true)
+				ci.draw_line(p.call(4, 8), p.call(12, 8), color, w, true)
+			else:
+				ci.draw_line(p.call(8, y_edge + 2.0 * dir), p.call(8, y_edge + 10.0 * dir), color, w, true)
+				ci.draw_polyline(PackedVector2Array([p.call(5.5, y_edge + 4.5 * dir), p.call(8, y_edge + 2.0 * dir), p.call(10.5, y_edge + 4.5 * dir)]), color, w, true)
+		"auto_width":
+			ci.draw_line(p.call(2, 8), p.call(14, 8), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(4.5, 5.5), p.call(2, 8), p.call(4.5, 10.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(11.5, 5.5), p.call(14, 8), p.call(11.5, 10.5)]), color, w, true)
+		"auto_height":
+			ci.draw_line(p.call(8, 2), p.call(8, 14), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(5.5, 4.5), p.call(8, 2), p.call(10.5, 4.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(5.5, 11.5), p.call(8, 14), p.call(10.5, 11.5)]), color, w, true)
+		"fixed_size":
+			_stroke_rect(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), color, w)
+			ci.draw_line(p.call(5.5, 6.5), p.call(10.5, 6.5), color, w, true)
+			ci.draw_line(p.call(5.5, 9.5), p.call(9, 9.5), color, w, true)
+		"line_height":
+			ci.draw_line(p.call(2.5, 2.5), p.call(13.5, 2.5), color, w, true)
+			ci.draw_line(p.call(2.5, 13.5), p.call(13.5, 13.5), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(5, 11.5), p.call(8, 4.5), p.call(11, 11.5)]), color, w, true)
+			ci.draw_line(p.call(6.2, 9), p.call(9.8, 9), color, w, true)
+		"letter_spacing":
+			ci.draw_line(p.call(2.5, 3), p.call(2.5, 13), color, w, true)
+			ci.draw_line(p.call(13.5, 3), p.call(13.5, 13), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(5, 12), p.call(8, 4.5), p.call(11, 12)]), color, w, true)
+			ci.draw_line(p.call(6.2, 9.5), p.call(9.8, 9.5), color, w, true)
 		"stroke_width":
 			ci.draw_line(p.call(3, 4), p.call(13, 4), color, 0.8 * s, true)
 			ci.draw_line(p.call(3, 8), p.call(13, 8), color, 1.6 * s, true)
 			ci.draw_line(p.call(3, 12.5), p.call(13, 12.5), color, 2.6 * s, true)
 
+		"rotation":
+			# An angle: two rays from a corner with an arc between them.
+			ci.draw_polyline(PackedVector2Array([p.call(13, 3.5), p.call(3, 12.5), p.call(13.5, 12.5)]), color, w, true)
+			ci.draw_arc(p.call(3, 12.5), 6.0 * s, -PI * 0.23, 0.0, 10, color, w, true)
+		"rotate_90":
+			# Three quarters of a circle turning clockwise, ending in an arrow head.
+			ci.draw_arc(p.call(8, 8.5), 4.5 * s, -PI * 0.5, PI, 24, color, w, true)
+			ci.draw_colored_polygon(PackedVector2Array([p.call(3.5, 5.0), p.call(5.7, 9.0), p.call(1.3, 9.0)]), color)
+		"flip_horizontal", "flip_vertical":
+			# Two mirrored triangles either side of a dashed axis.
+			var tri_a := [Vector2(7, 3.5), Vector2(7, 12.5), Vector2(2.5, 12.5)]
+			var tri_b := [Vector2(9, 3.5), Vector2(9, 12.5), Vector2(13.5, 12.5)]
+			var axis := [Vector2(8, 1.5), Vector2(8, 14.5)]
+			var map := func(v: Vector2) -> Vector2:
+				return p.call(v.x, v.y) if icon == "flip_horizontal" else p.call(v.y, v.x)
+			var a := PackedVector2Array(tri_a.map(map))
+			a.append(a[0])
+			ci.draw_polyline(a, color, w, true)
+			ci.draw_colored_polygon(PackedVector2Array(tri_b.map(map)), color)
+			ci.draw_dashed_line(map.call(axis[0]), map.call(axis[1]), color, 0.9 * s, 1.6 * s)
 		"align_left", "align_hcenter", "align_right":
 			var x: float = {"align_left": 3.0, "align_hcenter": 8.0, "align_right": 13.0}[icon]
 			ci.draw_line(p.call(x, 2.5), p.call(x, 13.5), color, w, true)

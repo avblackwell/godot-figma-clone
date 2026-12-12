@@ -39,6 +39,10 @@ var _mode := Mode.NONE
 var _moved := false
 var _press_screen := Vector2.ZERO
 var _press_world := Vector2.ZERO
+# The frame pointer positions are converted into: the unrotated frame of the
+# layer being drawn or edited, as it was when the session or drag started.
+var _ref_xf := Transform2D.IDENTITY
+var _ref_rect := Rect2()
 var _hover_screen := Vector2(-1, -1)
 
 # Pen session: the vector layer being drawn, in document coordinates.
@@ -111,7 +115,14 @@ func _on_selection_changed() -> void:
 ## Left press on the canvas. Returns true if this class takes the press; the
 ## canvas then forwards motion and release until the button is let go.
 func press(mb: InputEventMouseButton) -> bool:
-	var world := canvas.screen_to_world(mb.position)
+	var editing := state.get_editing_node()
+	if editing and not is_drawing():
+		_ref_xf = editing.get_transform()
+		_ref_rect = editing.get_rect()
+	elif not is_drawing():
+		_ref_xf = Transform2D.IDENTITY
+		_ref_rect = Rect2()
+	var world := _ref_xf.affine_inverse() * canvas.screen_to_world(mb.position)
 	_press_screen = mb.position
 	_press_world = world
 	_moved = false
@@ -128,7 +139,9 @@ func press(mb: InputEventMouseButton) -> bool:
 				return true
 			if mb.double_click:
 				var hit := state.document.node_at(world, CanvasView.HIT_TOLERANCE / canvas.zoom)
-				if hit and hit.is_vector():
+				# Double-clicking a selected vector edits its points; inside a
+				# group, the canvas first goes a level in.
+				if hit and hit.is_vector() and state.is_selected(hit.id):
 					state.enter_path_edit(hit.id)
 					return true
 	return false
@@ -138,7 +151,7 @@ func drag(mm: InputEventMouseMotion) -> void:
 	if not _moved and mm.position.distance_to(_press_screen) < DRAG_THRESHOLD:
 		return
 	_moved = true
-	var world := canvas.screen_to_world(mm.position)
+	var world := _ref_xf.affine_inverse() * canvas.screen_to_world(mm.position)
 	match _mode:
 		Mode.PEN_HANDLE:
 			_pen_drag(world, mm.shift_pressed, mm.alt_pressed)
@@ -204,10 +217,12 @@ func _pen_press(mb: InputEventMouseButton, world: Vector2) -> void:
 	if not is_drawing():
 		if state.is_editing_path() and _pen_edit_press(world):
 			return
-		_start_pen(p)
+		_ref_xf = Transform2D.IDENTITY
+		_ref_rect = Rect2()
+		_start_pen(canvas.screen_to_world(mb.position).round())
 		return
 	# Close the path by clicking its first point.
-	if _pts.size() >= 2 and canvas.world_to_screen(_pts[0]).distance_to(mb.position) <= CLOSE_GRAB:
+	if _pts.size() >= 2 and _ref_scr(_pts[0]).distance_to(mb.position) <= CLOSE_GRAB:
 		_closed = true
 		_closing = true
 		_begin_pen_handle(0)
@@ -273,14 +288,14 @@ func _pen_edit_press(world: Vector2) -> bool:
 		return false
 	var pts := node.get_path_world_points()
 	if not node.path_closed and pts.size() >= 2:
-		var screen := canvas.world_to_screen(world)
-		if canvas.world_to_screen(pts[pts.size() - 1]).distance_to(screen) <= POINT_GRAB:
+		var screen := _node_scr(node, world)
+		if _node_scr(node, pts[pts.size() - 1]).distance_to(screen) <= POINT_GRAB:
 			_continue_pen(node, false)
 			return true
-		if canvas.world_to_screen(pts[0]).distance_to(screen) <= POINT_GRAB:
+		if _node_scr(node, pts[0]).distance_to(screen) <= POINT_GRAB:
 			_continue_pen(node, true)
 			return true
-	if _point_at(canvas.world_to_screen(world)) >= 0:
+	if _point_at(_node_scr(node, world)) >= 0:
 		return true
 	var hit := _segment_at(world)
 	if hit.size() > 0:
@@ -323,7 +338,11 @@ func _pen_drag(world: Vector2, shift: bool, alt: bool) -> void:
 func _apply_pen() -> void:
 	if _pen_id == "":
 		return
-	state.document.set_node_props(_pen_id, DesignNode.path_props(_pts, _ins, _outs, _closed))
+	var node := state.document.get_node_by_id(_pen_id)
+	if node == null:
+		return
+	var props := DesignNode.path_props(_pts, _ins, _outs, _closed) if _pen_new else node.path_props_keep(_pts, _ins, _outs, _closed, _ref_rect)
+	state.document.set_node_props(_pen_id, props)
 
 
 ## Removes the last point while drawing (Backspace or Ctrl+Z).
@@ -503,7 +522,7 @@ func _load_base(node: DesignNode) -> void:
 func _commit_edit_geometry(pts: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array) -> void:
 	var node := state.get_editing_node()
 	if node:
-		state.document.set_node_props(node.id, DesignNode.path_props(pts, ins, outs, node.path_closed))
+		state.document.set_node_props(node.id, node.path_props_keep(pts, ins, outs, node.path_closed, _ref_rect))
 
 
 func _drag_points(world: Vector2, constrain: bool) -> void:
@@ -562,7 +581,7 @@ func _drag_marquee(pos: Vector2) -> void:
 	var sel := _marquee_base.duplicate()
 	var pts := node.get_path_world_points()
 	for i in pts.size():
-		if _marquee_rect.has_point(canvas.world_to_screen(pts[i])) and not sel.has(i):
+		if _marquee_rect.has_point(_node_scr(node, pts[i])) and not sel.has(i):
 			sel.append(i)
 	state.set_point_selection(sel)
 
@@ -585,7 +604,7 @@ func toggle_point_smooth(index: int) -> void:
 		if ins[index] == Vector2.ZERO and outs[index] == Vector2.ZERO:
 			return # An end point of an open path has no neighbour to curve towards.
 	var before := state.snapshot([node.id])
-	state.commit_props("Change point type", before, {node.id: DesignNode.path_props(pts, ins, outs, node.path_closed)})
+	state.commit_props("Change point type", before, {node.id: node.path_props_keep(pts, ins, outs, node.path_closed)})
 	state.set_point_selection([index])
 
 
@@ -617,7 +636,7 @@ func insert_point(seg_index: int, t: float) -> void:
 		ins.insert(new_index, left[2] - mid)
 		outs.insert(new_index, right[1] - mid)
 	var before := state.snapshot([node.id])
-	state.commit_props("Add point", before, {node.id: DesignNode.path_props(pts, ins, outs, node.path_closed)})
+	state.commit_props("Add point", before, {node.id: node.path_props_keep(pts, ins, outs, node.path_closed)})
 	state.set_point_selection([new_index])
 
 
@@ -629,7 +648,7 @@ func _point_at(screen: Vector2) -> int:
 	var best := -1
 	var best_d := POINT_GRAB
 	for i in pts.size():
-		var d := canvas.world_to_screen(pts[i]).distance_to(screen)
+		var d := _node_scr(node, pts[i]).distance_to(screen)
 		if d <= best_d:
 			best_d = d
 			best = i
@@ -667,7 +686,7 @@ func _handle_at(screen: Vector2) -> Array:
 	var pts := node.get_path_world_points()
 	for h in _visible_handles(node):
 		var v: Vector2 = node.path_in[h[0]] if h[1] else node.path_out[h[0]]
-		if canvas.world_to_screen(pts[h[0]] + v).distance_to(screen) <= POINT_GRAB:
+		if _node_scr(node, pts[h[0]] + v).distance_to(screen) <= POINT_GRAB:
 			return h
 	return []
 
@@ -763,7 +782,7 @@ func draw_overlay() -> void:
 func _draw_pen_overlay() -> void:
 	var screen_pts := PackedVector2Array()
 	for p in PathGeometry.flatten(_pts, _ins, _outs, _closed):
-		screen_pts.append(canvas.world_to_screen(p))
+		screen_pts.append(_ref_scr(p))
 	if _closed and screen_pts.size() > 1:
 		screen_pts.append(screen_pts[0])
 	if screen_pts.size() > 1:
@@ -771,23 +790,23 @@ func _draw_pen_overlay() -> void:
 	# Preview of the next segment.
 	if _mode == Mode.NONE and _hover_screen.x >= 0.0 and not _closed and not _pts.is_empty():
 		var last := _pts.size() - 1
-		var target := canvas.screen_to_world(_hover_screen).round()
-		var snap_close := _pts.size() >= 2 and canvas.world_to_screen(_pts[0]).distance_to(_hover_screen) <= CLOSE_GRAB
+		var target := (_ref_xf.affine_inverse() * canvas.screen_to_world(_hover_screen)).round()
+		var snap_close := _pts.size() >= 2 and _ref_scr(_pts[0]).distance_to(_hover_screen) <= CLOSE_GRAB
 		if snap_close:
 			target = _pts[0]
 		var seg := [_pts[last], _pts[last] + _outs[last], target + (_ins[0] if snap_close else Vector2.ZERO), target]
 		var preview := PackedVector2Array()
 		for s in PathGeometry.FLATTEN_STEPS + 1:
-			preview.append(canvas.world_to_screen(PathGeometry.cubic_point(seg, float(s) / PathGeometry.FLATTEN_STEPS)))
+			preview.append(_ref_scr(PathGeometry.cubic_point(seg, float(s) / PathGeometry.FLATTEN_STEPS)))
 		canvas.draw_polyline(preview, Color(ACCENT, 0.7), 1.0, true)
 		if snap_close:
-			canvas.draw_arc(canvas.world_to_screen(_pts[0]), POINT_RADIUS + 3.0, 0.0, TAU, 24, ACCENT, 1.5, true)
+			canvas.draw_arc(_ref_scr(_pts[0]), POINT_RADIUS + 3.0, 0.0, TAU, 24, ACCENT, 1.5, true)
 	# Handles of the point being dragged, or the last point.
 	var show := _drag_index if _drag_index >= 0 else _pts.size() - 1
 	if show >= 0 and show < _pts.size():
 		_draw_handles_of(_pts[show], _ins[show], _outs[show])
 	for i in _pts.size():
-		_draw_point(canvas.world_to_screen(_pts[i]), i == show)
+		_draw_point(_ref_scr(_pts[i]), i == show)
 
 
 func _draw_edit_overlay() -> void:
@@ -796,7 +815,7 @@ func _draw_edit_overlay() -> void:
 		return
 	var screen_pts := PackedVector2Array()
 	for p in node.get_path_polyline():
-		screen_pts.append(canvas.world_to_screen(p))
+		screen_pts.append(_node_scr(node, p))
 	if node.path_closed and screen_pts.size() > 1:
 		screen_pts.append(screen_pts[0])
 	if screen_pts.size() > 1:
@@ -804,21 +823,29 @@ func _draw_edit_overlay() -> void:
 	var pts := node.get_path_world_points()
 	for h in _visible_handles(node):
 		var v: Vector2 = node.path_in[h[0]] if h[1] else node.path_out[h[0]]
-		var a := canvas.world_to_screen(pts[h[0]])
-		var b := canvas.world_to_screen(pts[h[0]] + v)
+		var a := _node_scr(node, pts[h[0]])
+		var b := _node_scr(node, pts[h[0]] + v)
 		canvas.draw_line(a, b, ACCENT, 1.0, true)
 		_draw_handle_knob(b)
 	for i in pts.size():
-		_draw_point(canvas.world_to_screen(pts[i]), state.point_selection.has(i))
+		_draw_point(_node_scr(node, pts[i]), state.point_selection.has(i))
 
 
 func _draw_handles_of(p: Vector2, h_in: Vector2, h_out: Vector2) -> void:
-	var a := canvas.world_to_screen(p)
+	var a := _ref_scr(p)
 	for h in [h_in, h_out]:
 		if h != Vector2.ZERO:
-			var b := canvas.world_to_screen(p + h)
+			var b := _ref_scr(p + h)
 			canvas.draw_line(a, b, ACCENT, 1.0, true)
 			_draw_handle_knob(b)
+
+
+func _ref_scr(p: Vector2) -> Vector2:
+	return canvas.world_to_screen(_ref_xf * p)
+
+
+func _node_scr(node: DesignNode, p: Vector2) -> Vector2:
+	return canvas.world_to_screen(node.get_transform() * p)
 
 
 func _draw_point(p: Vector2, selected: bool) -> void:

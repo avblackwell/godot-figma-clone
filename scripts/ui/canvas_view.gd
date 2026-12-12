@@ -2,9 +2,15 @@ class_name CanvasView
 extends Control
 ## The infinite canvas. Draws the document and handles navigation (scroll to
 ## pan, Ctrl/Cmd+scroll or pinch to zoom, Space/middle-drag or Hand tool to
-## pan) and the editing tools (select, move, resize, marquee, draw shapes and
-## frames). Frames clip their children by intersecting outlines with the
-## frame's outline, so clipping needs no extra render passes.
+## pan) and the editing tools (select, move, resize, rotate, marquee, draw
+## shapes and frames, create and edit text). Frames clip their children by
+## intersecting outlines with the frame's outline, so clipping needs no extra
+## render passes.
+##
+## The selection frame is the box the handles sit on: for one rotated or
+## flipped layer it is that layer's own box, turned with it; otherwise it is
+## the selection's axis-aligned bounds. Dragging just outside a corner of the
+## frame rotates the selection about the frame's centre.
 
 signal view_changed
 signal context_menu_requested(screen_position: Vector2)
@@ -21,10 +27,16 @@ const ACCENT := UiTheme.ACCENT
 const GRID_COLOR := Color(0, 0, 0, 0.07)
 const HANDLE_LINE_START := 100
 const HANDLE_LINE_END := 101
+## How far beyond a corner (screen pixels) the rotate zone reaches.
+const ROTATE_REACH := 16.0
+const ROTATE_SNAP := 15.0
 const FRAME_LABEL_SIZE := 11
 const FRAME_LABEL_GAP := 4.0
 
-enum Drag { NONE, PAN, MOVE, RESIZE, MARQUEE, CREATE, PATH }
+enum Drag { NONE, PAN, MOVE, RESIZE, ROTATE, MARQUEE, CREATE, CREATE_TEXT, TEXT_SELECT, PATH }
+
+const CARET_BLINK := 0.53
+const TEXT_SELECTION := Color(0.17, 0.55, 0.95, 0.28)
 
 var state: AppState
 var zoom := 1.0
@@ -65,6 +77,13 @@ var _click_select_id := ""
 var _marquee_parent := ""
 var _handle := -1
 var _start_bounds := Rect2()
+## Maps _start_bounds (the frame's own box) into the document.
+var _start_xf := Transform2D.IDENTITY
+var _rotate_pivot := Vector2.ZERO
+var _rotate_start_angle := 0.0
+var _rotate_start_degrees := 0.0
+var _rotate_degrees := 0.0
+var _rotate_cursor_step := -1
 var _creating_id := ""
 var _duplicating := false
 var _marquee_base := []
@@ -72,19 +91,36 @@ var _marquee_rect := Rect2()
 var _hover_id := ""
 var _space_held := false
 var _centered := false
+## The text layer being edited on the canvas, if any.
+var text_session: TextEditSession
+var _caret_on := true
+var _blink: Timer
+var _text_rect := Rect2()
+var _last_double_click := -10000
 
 
 func setup(p_state: AppState) -> void:
 	state = p_state
 	state.document.changed.connect(queue_redraw)
+	state.document.current_page_changed.connect(_restore_page_view)
 	state.selection_changed.connect(queue_redraw)
-	state.tool_changed.connect(func(_t): _update_cursor(); queue_redraw())
+	state.tool_changed.connect(func(_t): end_text_edit(); _update_cursor(); queue_redraw())
+	state.selection_changed.connect(_on_selection_changed)
+	state.document.node_removed.connect(func(id):
+		if text_session and text_session.node_id == id:
+			_drop_session())
+	state.document.reset.connect(_drop_session)
+	state.document.current_page_changing.connect(end_text_edit)
 	path_tools = PathTools.new(self, state)
 
 
 func _ready() -> void:
 	focus_mode = FOCUS_ALL
 	clip_contents = true
+	_blink = Timer.new()
+	_blink.wait_time = CARET_BLINK
+	_blink.timeout.connect(func(): _caret_on = not _caret_on; queue_redraw())
+	add_child(_blink)
 
 
 func _notification(what: int) -> void:
@@ -176,7 +212,26 @@ func zoom_to_rect(bounds: Rect2) -> void:
 	_view_updated()
 
 
+## Each page keeps its own view: return to where you were on that page, or
+## fit its contents on the first visit.
+func _restore_page_view() -> void:
+	var page := state.document.current_page
+	_hover_id = ""
+	if page.has_view:
+		zoom = page.view_zoom
+		pan = page.view_pan
+		_view_updated()
+	elif size.x > 0.0 and not state.document.nodes.is_empty():
+		zoom_to_fit()
+	else:
+		reset_view()
+
+
 func _view_updated() -> void:
+	var page := state.document.current_page
+	page.has_view = true
+	page.view_zoom = zoom
+	page.view_pan = pan
 	queue_redraw()
 	view_changed.emit()
 
@@ -202,9 +257,11 @@ func _gui_input(event: InputEvent) -> void:
 		zoom_at(m.position, zoom * m.factor)
 		accept_event()
 	elif event is InputEventKey:
-		if _drag != Drag.NONE and _drag != Drag.PATH:
+		if text_session and _text_key(event):
+			accept_event()
+		elif _drag != Drag.NONE and _drag != Drag.PATH:
 			return
-		if shortcut_handler.is_valid() and shortcut_handler.call(event):
+		elif shortcut_handler.is_valid() and shortcut_handler.call(event):
 			accept_event()
 
 
@@ -225,6 +282,8 @@ func _on_mouse_button(mb: InputEventMouseButton) -> void:
 					return
 				if _space_held or state.tool == AppState.Tool.HAND:
 					_begin(Drag.PAN, mb.position)
+				elif text_session and _text_press(mb):
+					return
 				elif path_tools.press(mb):
 					_begin(Drag.PATH, mb.position)
 				else:
@@ -238,6 +297,7 @@ func _on_mouse_button(mb: InputEventMouseButton) -> void:
 		MOUSE_BUTTON_RIGHT:
 			if mb.pressed and _drag == Drag.NONE:
 				grab_focus()
+				end_text_edit()
 				var hit := _pick(mb.position, mb.is_command_or_control_pressed())
 				if hit and not state.is_selected(hit.id):
 					state.set_selection([hit.id])
@@ -290,13 +350,39 @@ func _on_left_press(mb: InputEventMouseButton) -> void:
 	if AppState.is_shape_tool(state.tool):
 		_begin_create(mb.position)
 		return
+	if state.tool == AppState.Tool.TEXT:
+		var target := state.document.node_at(screen_to_world(mb.position), HIT_TOLERANCE / zoom)
+		if target and target.type == DesignNode.TYPE_TEXT:
+			# The text tool edits existing text where it is clicked.
+			state.set_tool(AppState.Tool.MOVE)
+			begin_text_edit(target.id)
+			text_session.set_caret(_text_index_at(target, mb.position))
+			_begin(Drag.TEXT_SELECT, mb.position)
+		else:
+			_begin(Drag.CREATE_TEXT, mb.position)
+			_text_rect = Rect2(screen_to_world(mb.position).round(), Vector2.ZERO)
+		return
+	if mb.double_click:
+		# Double-clicking a selected text layer (or one on its own, outside any
+		# group) edits it; inside a group the first double-click selects it.
+		var dbl := state.document.node_at(screen_to_world(mb.position), HIT_TOLERANCE / zoom)
+		if dbl and dbl.type == DesignNode.TYPE_TEXT and not mb.shift_pressed and (state.is_selected(dbl.id) or _pick(mb.position) == dbl):
+			begin_text_edit(dbl.id)
+			text_session.set_caret(_text_index_at(dbl, mb.position))
+			_begin(Drag.TEXT_SELECT, mb.position)
+			return
 	var handle := _handle_at(mb.position)
 	if handle != -1:
 		_begin(Drag.RESIZE, mb.position)
 		_handle = handle
 		_roots = state.get_editable_ids()
 		_before = state.snapshot_subtrees(_roots)
-		_start_bounds = state.get_selection_bounds()
+		var frame := _selection_frame()
+		_start_bounds = frame["rect"]
+		_start_xf = frame["xf"]
+		return
+	if _rotate_corner_at(mb.position) != -1:
+		_begin_rotate(mb.position)
 		return
 	if mb.double_click and not mb.shift_pressed:
 		# Double-click goes one level into the selected frame or group.
@@ -372,10 +458,18 @@ func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 			_drag_move(world, mm.shift_pressed)
 		Drag.RESIZE:
 			_drag_resize(world, mm.shift_pressed, mm.alt_pressed)
+		Drag.ROTATE:
+			_drag_rotate(world, mm.shift_pressed)
 		Drag.MARQUEE:
 			_drag_marquee(pos)
 		Drag.CREATE:
 			_drag_create(world, mm.shift_pressed, mm.alt_pressed)
+		Drag.CREATE_TEXT:
+			var p := world.round()
+			_text_rect = Rect2(_press_world.round(), p - _press_world.round()).abs()
+		Drag.TEXT_SELECT:
+			if text_session and text_session.get_node():
+				text_session.set_caret(_text_index_at(text_session.get_node(), pos), true)
 	_last_screen = pos
 	queue_redraw()
 
@@ -394,8 +488,13 @@ func _finish_drag() -> void:
 		Drag.RESIZE:
 			if was_active:
 				state.commit_props("Resize", _before, state.snapshot(_before.keys()), true)
+		Drag.ROTATE:
+			if was_active:
+				state.commit_props("Rotate", _before, state.snapshot(_before.keys()), true)
 		Drag.CREATE:
 			_finish_create(was_active)
+		Drag.CREATE_TEXT:
+			_finish_create_text(was_active)
 		Drag.MARQUEE:
 			if not was_active and _click_select_id != "":
 				state.set_selection([_click_select_id])
@@ -471,6 +570,12 @@ func _reparent_dragged() -> void:
 
 func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool) -> void:
 	var p := world.round()
+	var framed := _start_xf != Transform2D.IDENTITY
+	if framed:
+		# Work in the layer's own box; rounding only makes sense on the page.
+		p = _start_xf.affine_inverse() * world
+		if _is_axis_aligned(_start_xf):
+			p = p.round()
 	if _handle == HANDLE_LINE_START or _handle == HANDLE_LINE_END:
 		var id: String = _before.keys()[0]
 		var d: Dictionary = _before[id]
@@ -540,7 +645,45 @@ func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool) -> void:
 		else:
 			b = t + h
 	var new_bounds := Rect2(l, t, r - l, b - t).abs()
+	if framed:
+		# One rotated layer: its new box, placed back through its own turn.
+		var id: String = _roots[0]
+		var center := _start_xf * new_bounds.get_center()
+		var corner := center - new_bounds.size * 0.5
+		state.apply_live(AppState.transform_subtrees(_before, {id: {"x": corner.x, "y": corner.y, "width": new_bounds.size.x, "height": new_bounds.size.y}}))
+		return
 	state.apply_live(AppState.resize_subtrees(_before, _roots, ob, new_bounds))
+
+
+static func _is_axis_aligned(xf: Transform2D) -> bool:
+	return is_zero_approx(xf.x.x * xf.x.y)
+
+
+# --- Rotate -----------------------------------------------------------------
+
+func _begin_rotate(screen: Vector2) -> void:
+	_begin(Drag.ROTATE, screen)
+	_roots = state.get_editable_ids()
+	_before = state.snapshot_subtrees(_roots)
+	var line := _single_line_selected()
+	var frame := _selection_frame()
+	_rotate_pivot = line.get_center() if line else frame["xf"] * frame["rect"].get_center()
+	_rotate_start_angle = (_press_world - _rotate_pivot).angle()
+	_rotate_degrees = 0.0
+	_rotate_start_degrees = 0.0
+	if _roots.size() == 1:
+		_rotate_start_degrees = state.document.get_node_by_id(_roots[0]).get_rotation_degrees()
+
+
+## Shift snaps the angle to 15° steps: a single layer's own angle, or the
+## amount a multi-layer selection has turned.
+func _drag_rotate(world: Vector2, snap: bool) -> void:
+	var turned := -rad_to_deg(angle_difference(_rotate_start_angle, (world - _rotate_pivot).angle()))
+	if snap:
+		var target := snappedf(_rotate_start_degrees + turned, ROTATE_SNAP)
+		turned = target - _rotate_start_degrees
+	_rotate_degrees = turned
+	state.apply_live(AppState.rotate_snapshot(_before, _rotate_pivot, turned))
 
 
 static func _sign1(v: float) -> float:
@@ -553,6 +696,26 @@ static func _snap_angle(anchor: Vector2, p: Vector2) -> Vector2:
 		return p
 	var a := snappedf(rel.angle(), PI / 4.0)
 	return (anchor + Vector2.from_angle(a) * rel.length()).round()
+
+
+## The box the handles sit on: {"rect": box, "xf": box to document}.
+func _selection_frame() -> Dictionary:
+	var ids := state.get_editable_ids()
+	if ids.size() == 1:
+		var node := state.document.get_node_by_id(ids[0])
+		if node.is_transformed():
+			return {"rect": node.get_rect(), "xf": node.get_transform()}
+	return {"rect": state.get_selection_bounds(), "xf": Transform2D.IDENTITY}
+
+
+## Handle positions of the selection frame on screen (see _handle_points).
+func _frame_screen_points() -> PackedVector2Array:
+	var frame := _selection_frame()
+	var pts := _handle_points(frame["rect"])
+	var xf: Transform2D = frame["xf"]
+	for i in pts.size():
+		pts[i] = world_to_screen(xf * pts[i])
+	return pts
 
 
 ## Handle positions around `r`, clockwise from top-left:
@@ -578,7 +741,7 @@ func _single_line_selected() -> DesignNode:
 
 
 func _handle_at(screen: Vector2) -> int:
-	if state == null or state.tool != AppState.Tool.MOVE or state.is_editing_path():
+	if state == null or state.tool != AppState.Tool.MOVE or text_session or state.is_editing_path():
 		return -1
 	var ids := state.get_editable_ids()
 	if ids.is_empty():
@@ -590,24 +753,56 @@ func _handle_at(screen: Vector2) -> int:
 		if world_to_screen(line.position).distance_to(screen) <= HANDLE_GRAB:
 			return HANDLE_LINE_START
 		return -1
-	var r := _bounds_to_screen(state.get_selection_bounds())
-	var pts := _handle_points(r)
+	var pts := _frame_screen_points()
 	for i in [0, 2, 4, 6]:
-		if absf(pts[i].x - screen.x) <= HANDLE_GRAB and absf(pts[i].y - screen.y) <= HANDLE_GRAB:
+		if pts[i].distance_to(screen) <= HANDLE_GRAB * 1.2:
 			return i
 	# Edges resize anywhere along their length.
 	var g := HANDLE_GRAB * 0.75
-	if screen.x > r.position.x and screen.x < r.end.x:
-		if absf(screen.y - r.position.y) <= g:
-			return 1
-		if absf(screen.y - r.end.y) <= g:
-			return 5
-	if screen.y > r.position.y and screen.y < r.end.y:
-		if absf(screen.x - r.end.x) <= g:
-			return 3
-		if absf(screen.x - r.position.x) <= g:
-			return 7
+	for i in [1, 3, 5, 7]:
+		var a := pts[i - 1]
+		var b := pts[(i + 1) % 8]
+		var along := (screen - a).dot(b - a) / maxf((b - a).length_squared(), 0.0001)
+		if along > 0.0 and along < 1.0 and Geometry2D.get_closest_point_to_segment(screen, a, b).distance_to(screen) <= g:
+			return i
 	return -1
+
+
+## The corner (0-3 clockwise from the frame's top-left, or 4/5 for a line's
+## start/end) whose rotate zone is under `screen`, or -1.
+func _rotate_corner_at(screen: Vector2) -> int:
+	if state == null or state.tool != AppState.Tool.MOVE or state.get_editable_ids().is_empty():
+		return -1
+	var line := _single_line_selected()
+	if line:
+		if line.hit_test(screen_to_world(screen), HIT_TOLERANCE / zoom):
+			return -1
+		var ends := [world_to_screen(line.position), world_to_screen(line.get_end())]
+		for i in 2:
+			var d: float = ends[i].distance_to(screen)
+			if d > HANDLE_GRAB and d <= HANDLE_GRAB + ROTATE_REACH:
+				return 4 + i
+		return -1
+	var pts := _frame_screen_points()
+	var corners := PackedVector2Array([pts[0], pts[2], pts[4], pts[6]])
+	if Geometry2D.is_point_in_polygon(screen, corners):
+		return -1
+	for i in 4:
+		if corners[i].distance_to(screen) <= HANDLE_GRAB + ROTATE_REACH:
+			return i
+	return -1
+
+
+## Screen direction from the frame's centre out through a rotate zone.
+func _rotate_zone_angle(corner: int) -> float:
+	var line := _single_line_selected()
+	if line:
+		var c := world_to_screen(line.get_center())
+		var end := world_to_screen(line.position if corner == 4 else line.get_end())
+		return (end - c).angle()
+	var pts := _frame_screen_points()
+	var c := (pts[0] + pts[4]) * 0.5
+	return (pts[corner * 2] - c).angle()
 
 
 # --- Marquee ----------------------------------------------------------------
@@ -692,6 +887,129 @@ func _finish_create(was_dragged: bool) -> void:
 	state.set_tool(AppState.Tool.MOVE)
 
 
+# --- Text -------------------------------------------------------------------
+
+func is_editing_text() -> bool:
+	return text_session != null
+
+
+## Starts editing a text layer on the canvas.
+func begin_text_edit(id: String, select_all := false, new_layer := false) -> void:
+	var node := state.document.get_node_by_id(id)
+	if node == null or node.type != DesignNode.TYPE_TEXT or node.locked:
+		return
+	end_text_edit()
+	state.set_selection([id])
+	text_session = TextEditSession.new(state, id, new_layer)
+	text_session.changed.connect(_on_text_session_changed)
+	if select_all:
+		text_session.select_all()
+	else:
+		text_session.set_caret(node.text.length())
+	grab_focus()
+	_on_text_session_changed()
+
+
+## Leaves text editing and records the edit. Safe to call at any time.
+func end_text_edit() -> void:
+	if text_session == null:
+		return
+	var session := text_session
+	text_session = null
+	_blink.stop()
+	session.finish()
+	if state.document.has_node_id(session.node_id):
+		state.set_selection([session.node_id])
+	_update_cursor()
+	queue_redraw()
+
+
+## The edited layer went away (undo, new document): drop the session.
+func _drop_session() -> void:
+	if text_session:
+		text_session = null
+		_blink.stop()
+		queue_redraw()
+
+
+func _on_selection_changed() -> void:
+	if text_session and state.selection != [text_session.node_id]:
+		end_text_edit()
+	queue_redraw()
+
+
+func _on_text_session_changed() -> void:
+	_caret_on = true
+	if is_inside_tree():
+		_blink.start()
+	queue_redraw()
+
+
+func _text_key(k: InputEventKey) -> bool:
+	if text_session.handle_key(k):
+		return true
+	if k.pressed and (k.keycode == KEY_ESCAPE or k.keycode == KEY_ENTER or k.keycode == KEY_KP_ENTER):
+		end_text_edit()
+		return true
+	return false
+
+
+func _text_index_at(node: DesignNode, screen: Vector2) -> int:
+	var local := node.get_transform().affine_inverse() * screen_to_world(screen) - node.position
+	return node.get_text_layout().index_at(local)
+
+
+func _over_edited_text(screen: Vector2) -> bool:
+	var node := text_session.get_node()
+	return node != null and node.hit_test(screen_to_world(screen), HIT_TOLERANCE / zoom)
+
+
+## A press while editing: inside the text it moves the caret or selects
+## (double-click selects a word, triple-click everything); outside it ends
+## editing and is handled like any other press.
+func _text_press(mb: InputEventMouseButton) -> bool:
+	var node := text_session.get_node()
+	if node and _over_edited_text(mb.position):
+		var index := _text_index_at(node, mb.position)
+		var now := Time.get_ticks_msec()
+		if mb.double_click:
+			text_session.select_word_at(index)
+			_last_double_click = now
+		elif now - _last_double_click < 450:
+			text_session.select_all()
+			_last_double_click = -10000
+		else:
+			text_session.set_caret(index, mb.shift_pressed)
+			_begin(Drag.TEXT_SELECT, mb.position)
+		return true
+	end_text_edit()
+	return false
+
+
+func _finish_create_text(was_dragged: bool) -> void:
+	var node := DesignNode.create(DesignNode.TYPE_TEXT)
+	if was_dragged and _text_rect.size.x >= 1.0 and _text_rect.size.y >= 1.0:
+		# Dragging draws a fixed-size text box.
+		node.apply_dict({"x": _text_rect.position.x, "y": _text_rect.position.y,
+			"text_resize": DesignNode.RESIZE_FIXED, "width": _text_rect.size.x, "height": _text_rect.size.y})
+	else:
+		# A click starts auto width text with the first line centred on the pointer.
+		node.apply_dict({"text": ""})
+		var p := _text_rect.position - Vector2(0, roundf(node.size.y * 0.5))
+		node.apply_dict({"x": p.x, "y": p.y})
+	_text_rect = Rect2()
+	# Text made inside a frame goes into it, in front.
+	var parent := state.frame_at(node.position)
+	var index := -1
+	if parent:
+		node.parent_id = parent.id
+		for id in [parent.id] + state.document.get_descendant_ids(parent.id):
+			index = maxi(index, state.document.index_of(id) + 1)
+	state.document.add_node(node, index)
+	state.set_tool(AppState.Tool.MOVE)
+	begin_text_edit(node.id, false, true)
+
+
 ## A frame drawn around layers takes in the ones it fully encloses.
 func _adopt_enclosed(frame: DesignNode) -> void:
 	var bounds := frame.get_bounds()
@@ -733,7 +1051,7 @@ func _frame_label_at(screen: Vector2) -> DesignNode:
 
 func _update_hover(pos: Vector2) -> void:
 	var id := ""
-	if state.tool == AppState.Tool.MOVE and not _space_held and not state.is_editing_path():
+	if state.tool == AppState.Tool.MOVE and not _space_held and text_session == null and not state.is_editing_path():
 		var node := _pick(pos)
 		if node and not (_is_see_through_frame(node) and _frame_label_at(pos) == null):
 			id = node.id
@@ -751,20 +1069,47 @@ func _update_cursor(pos := Vector2(-1, -1)) -> void:
 		shape = CURSOR_DRAG
 	elif state and (AppState.is_shape_tool(state.tool) or path_tools.wants_crosshair()):
 		shape = CURSOR_CROSS
+	elif state and state.tool == AppState.Tool.TEXT:
+		shape = CURSOR_IBEAM
+	elif text_session and (_drag == Drag.TEXT_SELECT or _over_edited_text(pos)):
+		shape = CURSOR_IBEAM
 	else:
 		var h := _handle if _drag == Drag.RESIZE else (_handle_at(pos) if _drag == Drag.NONE else -1)
-		match h:
-			0, 4:
-				shape = CURSOR_FDIAGSIZE
-			2, 6:
-				shape = CURSOR_BDIAGSIZE
-			1, 5:
-				shape = CURSOR_VSIZE
-			3, 7:
-				shape = CURSOR_HSIZE
-			HANDLE_LINE_START, HANDLE_LINE_END:
-				shape = CURSOR_CROSS
+		if h == HANDLE_LINE_START or h == HANDLE_LINE_END:
+			shape = CURSOR_CROSS
+		elif h >= 0:
+			shape = _resize_cursor(h)
+		elif _drag == Drag.ROTATE or (_drag == Drag.NONE and _rotate_corner_at(pos) != -1):
+			var angle := (pos - world_to_screen(_rotate_pivot)).angle() if _drag == Drag.ROTATE else _rotate_zone_angle(_rotate_corner_at(pos))
+			shape = _use_rotate_cursor(angle)
 	mouse_default_cursor_shape = shape
+
+
+## Resize cursor matching the on-screen direction of handle `h`.
+func _resize_cursor(h: int) -> CursorShape:
+	var pts := _frame_screen_points()
+	var dir := pts[h] - (pts[0] + pts[4]) * 0.5
+	var deg := fposmod(rad_to_deg(dir.angle()), 180.0)
+	if deg < 22.5 or deg >= 157.5:
+		return CURSOR_HSIZE
+	if deg < 67.5:
+		return CURSOR_FDIAGSIZE
+	if deg < 112.5:
+		return CURSOR_VSIZE
+	return CURSOR_BDIAGSIZE
+
+
+## Godot has no rotate cursor, so the canvas borrows the otherwise unused
+## "help" shape and gives it a drawn arrow facing the right way.
+func _use_rotate_cursor(angle: float) -> CursorShape:
+	if DisplayServer.get_name() == "headless":
+		return CURSOR_HELP
+	var step := int(roundf(fposmod(rad_to_deg(angle), 360.0) / 5.0)) % 72
+	if step != _rotate_cursor_step:
+		_rotate_cursor_step = step
+		var img := RotateCursor.get_image(angle)
+		Input.set_custom_mouse_cursor(img, Input.CURSOR_HELP, Vector2(img.get_width(), img.get_height()) * 0.5)
+	return CURSOR_HELP
 
 
 # --- Drawing ----------------------------------------------------------------
@@ -776,7 +1121,12 @@ func _draw() -> void:
 	var child_map := state.document.get_child_map()
 	if outline_mode:
 		for node in state.document.nodes:
-			if not node.is_group() and state.document.is_effectively_visible(node):
+			if node.is_group() or not state.document.is_effectively_visible(node):
+				continue
+			if node.type == DesignNode.TYPE_TEXT:
+				# Text stays readable in outline mode, in plain black.
+				_draw_text(node, 1.0, Color(0, 0, 0, 0.85))
+			else:
 				_draw_outline(node, Color(0, 0, 0, 0.85), 1.0)
 	else:
 		draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
@@ -815,6 +1165,8 @@ func _draw_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: Pac
 		return
 	if node.is_vector():
 		_draw_vector(node, a, clip)
+	if node.type == DesignNode.TYPE_TEXT:
+		_draw_text(node, a, Color(0, 0, 0, 0), clip)
 		return
 	if not node.is_frame():
 		_draw_fill(node, a, clip)
@@ -842,7 +1194,7 @@ func _draw_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: Pac
 func _draw_fill(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
 	if node.type == DesignNode.TYPE_LINE or node.fill.a <= 0.0:
 		return
-	var b := node.get_bounds()
+	var b := node.get_rect()
 	if b.size.x <= 0.0 or b.size.y <= 0.0:
 		return
 	var pts := node.get_outline()
@@ -894,7 +1246,8 @@ func _draw_frame_labels(roots: Array) -> void:
 
 
 func _draw_vector(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
-	var pts := node.get_path_polyline()
+	var xf := node.get_transform()
+	var pts := xf * node.get_path_polyline()
 	if pts.size() < 2:
 		return
 	if node.fill.a > 0.0 and pts.size() >= 3:
@@ -925,8 +1278,58 @@ func _draw_vector(node: DesignNode, alpha: float, clip: PackedVector2Array) -> v
 				draw_polyline(piece, color, node.stroke_width, true)
 		if clip.is_empty() and node.stroke_width * zoom > 2.0:
 			# Round joins at vertices and round caps at the ends.
-			for p in node.get_path_world_points():
+			for p in xf * node.get_path_world_points():
 				draw_circle(p, node.stroke_width * 0.5, color, true, -1.0, true)
+## Text is drawn in screen space at a font size close to its size on screen
+## (FontLibrary.render_size), with a small scale making up the rest, so it is
+## sharp at any zoom while glyphs land exactly where the layout puts them.
+## Inside a clipping frame, lines entirely outside the visible area are
+## skipped (lines that cross its edge are drawn whole for now).
+func _draw_text(node: DesignNode, alpha: float, override := Color(0, 0, 0, 0), clip := PackedVector2Array()) -> void:
+	var color := override if override.a > 0.0 else _fade(node.fill, alpha)
+	if color.a <= 0.0 or node.text == "":
+		return
+	var layout := node.get_text_layout()
+	var screen_size := node.font_size * zoom
+	if screen_size < 0.5:
+		return
+	var raster := FontLibrary.render_size(screen_size)
+	# Document units -> drawing units: one doc unit is `zoom` screen pixels,
+	# and drawing units are screen pixels divided by `correction`.
+	var correction := screen_size / raster
+	var k := zoom / correction
+	# Drawing units -> screen: scale into document units, place the box,
+	# apply the layer's rotation and flips, then the view.
+	var view := Transform2D(0.0, Vector2(zoom, zoom), 0.0, pan)
+	var local := Transform2D(0.0, Vector2.ONE * (correction / zoom), 0.0, node.position)
+	draw_set_transform_matrix(view * node.get_transform() * local)
+	var clip_rect := Rect2()
+	if not clip.is_empty() and not node.is_transformed():
+		clip_rect = Rect2(clip[0], Vector2.ZERO)
+		for pt in clip:
+			clip_rect = clip_rect.expand(pt)
+	for line in layout.lines:
+		var t: String = line["text"]
+		if t.strip_edges() == "":
+			continue
+		if clip_rect.has_area():
+			var line_rect := Rect2(node.position + Vector2(float(line["x"]), float(line["top"])), Vector2(float(line["width"]), layout.line_height))
+			if not clip_rect.intersects(line_rect):
+				continue
+		var origin := Vector2(float(line["x"]), float(line["baseline"])) * k
+		var carets: PackedFloat32Array = line["carets"]
+		var per_char: bool = layout.letter_spacing != 0.0 or line["justify"] or t.contains("\t")
+		if not per_char:
+			draw_string(layout.font, origin, t, HORIZONTAL_ALIGNMENT_LEFT, -1, raster, color)
+			continue
+		for i in t.length():
+			var c := t[i]
+			if c != " " and c != "\t":
+				draw_char(layout.font, origin + Vector2(carets[i] * k, 0.0), c, raster, color)
+	if outline_mode:
+		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	else:
+		draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
 
 
 static func _fade(c: Color, alpha: float) -> Color:
@@ -940,6 +1343,10 @@ static func _closed(pts: PackedVector2Array) -> PackedVector2Array:
 
 
 func _draw_overlay() -> void:
+	if _drag == Drag.CREATE_TEXT and _drag_active:
+		draw_rect(_bounds_to_screen(_text_rect), ACCENT, false, 1.0)
+	if text_session:
+		_draw_text_session()
 	if path_tools.is_active():
 		path_tools.draw_overlay()
 		return
@@ -947,8 +1354,8 @@ func _draw_overlay() -> void:
 		var hovered := state.document.get_node_by_id(_hover_id)
 		if hovered and hovered.visible:
 			_draw_outline(hovered, ACCENT, 2.0)
-	var moving := _drag == Drag.MOVE and _drag_active
-	if moving and _drop_target_id != "":
+	var moving := (_drag == Drag.MOVE or _drag == Drag.ROTATE) and _drag_active
+	if _drag == Drag.MOVE and _drag_active and _drop_target_id != "":
 		var target := state.document.get_node_by_id(_drop_target_id)
 		if target:
 			_draw_outline(target, ACCENT, 1.0)
@@ -964,19 +1371,48 @@ func _draw_overlay() -> void:
 				_draw_handle(world_to_screen(line.position))
 				_draw_handle(world_to_screen(line.get_end()))
 			var length := line.size.length()
-			_draw_size_label(bounds, NumberField.format_number(length, 1))
+			_draw_size_label(bounds, _rotation_text() if _drag == Drag.ROTATE else NumberField.format_number(length, 1))
 		else:
-			var r := _bounds_to_screen(bounds)
-			if ids.size() > 1:
-				draw_rect(r, ACCENT, false, 1.0)
+			var pts := _frame_screen_points()
+			if ids.size() > 1 or state.document.get_node_by_id(ids[0]).is_transformed():
+				draw_polyline(PackedVector2Array([pts[0], pts[2], pts[4], pts[6], pts[0]]), ACCENT, 1.0, true)
 			if not moving:
-				var pts := _handle_points(r)
 				for i in [0, 2, 4, 6]:
 					_draw_handle(pts[i])
-			_draw_size_label(bounds, "%s × %s" % [NumberField.format_number(bounds.size.x, 1), NumberField.format_number(bounds.size.y, 1)])
+			var frame_size: Vector2 = _selection_frame()["rect"].size
+			var text := "%s × %s" % [NumberField.format_number(frame_size.x, 1), NumberField.format_number(frame_size.y, 1)]
+			_draw_size_label(bounds, _rotation_text() if _drag == Drag.ROTATE else text)
 	if _drag == Drag.MARQUEE and _drag_active:
 		draw_rect(_marquee_rect, Color(ACCENT, 0.08))
 		draw_rect(_marquee_rect, ACCENT, false, 1.0)
+
+
+func _draw_text_session() -> void:
+	var node := text_session.get_node()
+	if node == null:
+		return
+	var layout := node.get_text_layout()
+	var xf := node.get_transform()
+	var to_screen := func(local: Vector2) -> Vector2: return world_to_screen(xf * (node.position + local))
+	var box := Rect2(Vector2.ZERO, Vector2(maxf(node.size.x, 2.0 / zoom), node.size.y))
+	var corners := PackedVector2Array([box.position, Vector2(box.end.x, 0), box.end, Vector2(0, box.end.y), box.position])
+	var outline := PackedVector2Array()
+	for c in corners:
+		outline.append(to_screen.call(c))
+	draw_polyline(outline, ACCENT, 1.0)
+	for rect in layout.selection_rects(text_session.caret, text_session.anchor):
+		var r: Rect2 = rect
+		draw_colored_polygon(PackedVector2Array([to_screen.call(r.position), to_screen.call(Vector2(r.end.x, r.position.y)),
+			to_screen.call(r.end), to_screen.call(Vector2(r.position.x, r.end.y))]), TEXT_SELECTION)
+	if _caret_on and not text_session.has_selection():
+		var c := layout.caret_rect(text_session.caret)
+		var caret_color := Color(node.fill, 1.0) if node.fill.a > 0.0 else UiTheme.TEXT
+		var top: Vector2 = to_screen.call(c.position)
+		var bottom: Vector2 = to_screen.call(c.position + Vector2(0, c.size.y))
+		if not node.is_transformed():
+			top.x = roundf(top.x) + 0.5
+			bottom.x = top.x
+		draw_line(top, bottom, caret_color, 1.0)
 
 
 func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
@@ -995,6 +1431,15 @@ func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
 	if not (node.is_vector() and not node.path_closed):
 		screen_pts.append(screen_pts[0])
 	draw_polyline(screen_pts, color, width, true)
+
+
+func _rotation_text() -> String:
+	var degrees := _rotate_degrees
+	if _roots.size() == 1:
+		var node := state.document.get_node_by_id(_roots[0])
+		if node:
+			degrees = node.get_rotation_degrees()
+	return NumberField.format_number(degrees, 1) + "°"
 
 
 func _draw_handle(p: Vector2) -> void:
