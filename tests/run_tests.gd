@@ -2056,6 +2056,41 @@ func _test_snapping_ui() -> void:
 	check(not snapper.targets.has(group_node.get_bounds()), "the group around a dragged layer is not a target")
 	check(snapper.targets.has(anchor.get_bounds()), "its sibling still is")
 
+	# The pen snaps to other layers and to its own points.
+	var pws: EditorWorkspace = main.new_tab()
+	await process_frame
+	await process_frame
+	var pc: CanvasView = pws.canvas
+	var ps: AppState = pws.state
+	ps.add_new_nodes([_rect(0, 0, 100, 100)], "Sample")
+	ps.clear_selection()
+	var po := pc.world_to_screen(Vector2.ZERO)
+	_key(main, KEY_P)
+	_tap(pc, po + Vector2(103, 200))
+	_hover(pc, po + Vector2(198, 102))
+	await process_frame
+	check_eq(pc.path_tools.hover_target(), Vector2(198, 100), "the pen preview snaps to the rectangle's bottom")
+	_tap(pc, po + Vector2(198, 102))
+	_tap(pc, po + Vector2(197, 297))
+	var pv: DesignNode = ps.document.nodes[1]
+	var placed := pv.get_path_world_points()
+	check_eq(placed[0], Vector2(100, 200), "first pen point snaps to the rectangle's right edge")
+	check_eq(placed[1], Vector2(198, 100), "second point snaps to the bottom edge")
+	check_eq(placed[2], Vector2(198, 297), "third point lines up with the second")
+	_key(main, KEY_ENTER)
+	check(ps.is_editing_path(), "editing the pen path")
+	# Dragging a point in point editing snaps it too, with guides.
+	var third := pc.world_to_screen(Vector2(198, 297))
+	_mouse(pc, third, true)
+	_move(pc, third + Vector2(-50, -50))
+	_move(pc, third + Vector2(-96, -3))
+	check(not pc.path_tools._guides.is_empty(), "guides while dragging a point")
+	_mouse(pc, third + Vector2(-96, -3), false)
+	check_eq(pv.get_path_world_points()[2], Vector2(100, 294), "the dragged point snaps to the right edge")
+	_key(main, KEY_ENTER)
+	main._select(0)
+	await process_frame
+
 	# Without pixel grid snapping, positions keep fractions.
 	check(_key(main, KEY_APOSTROPHE, true, true), "Ctrl+Shift+' handled")
 	check(not sc.snap_to_pixel_grid, "snap to pixel grid off")

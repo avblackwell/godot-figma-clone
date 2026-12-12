@@ -640,6 +640,19 @@ func _make_snapper(exclude: Array) -> Snapping:
 	return Snapping.new(targets, margin, 0.5 if snap_to_pixel_grid else 0.01)
 
 
+## A snapper for single points (the pen and point editing): the usual layer
+## targets except `exclude`, plus `points` (document coordinates), such as
+## the other points of the path being drawn. Null when snapping is off.
+func make_point_snapper(exclude: Array, points: PackedVector2Array) -> Snapping:
+	var base := _make_snapper(exclude)
+	if base == null:
+		return null
+	var targets := base.targets.duplicate()
+	for p in points:
+		targets.append(Rect2(p, Vector2.ZERO))
+	return Snapping.new(targets, base.threshold, base.epsilon)
+
+
 func _px(p: Vector2) -> Vector2:
 	return p.round() if snap_to_pixel_grid else p
 
@@ -1792,7 +1805,15 @@ static func _crisp(v: float) -> float:
 
 
 func _draw_guides() -> void:
-	for g in _guides:
+	draw_guide_lines(_guides)
+	for h in _spacing:
+		_draw_gap(h)
+
+
+## Draws alignment guides in the shape Snapping.guides_for_rect() returns.
+## The pen and point editing draw theirs through this too.
+func draw_guide_lines(guides: Array) -> void:
+	for g in guides:
 		var axis: int = g["axis"]
 		var a := Vector2.ZERO
 		var b := Vector2.ZERO
@@ -1809,8 +1830,6 @@ func _draw_guides() -> void:
 			var p := world_to_screen(m)
 			p[axis] = a[axis]
 			_draw_cross(p)
-	for h in _spacing:
-		_draw_gap(h)
 
 
 func _draw_cross(p: Vector2) -> void:
