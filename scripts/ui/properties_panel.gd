@@ -1,7 +1,7 @@
 class_name PropertiesPanel
 extends VBoxContainer
 ## The design panel: page settings when nothing is selected, otherwise the
-## selection's position, size, appearance, fill and stroke.
+## selection's position, size, appearance, typography, fill and stroke.
 ##
 ## X/Y/W/H describe the selection's bounding box, so they work the same for
 ## one layer or many. X and Y are measured from the parent frame's top-left
@@ -31,6 +31,15 @@ var _stroke_rows: VBoxContainer
 var _stroke_swatch: ColorPickerButton
 var _stroke_hex: LineEdit
 var _stroke_toggle: ToolbarButton
+var _resize_row: Control
+var _typography_box: VBoxContainer
+var _family_button: DropdownField
+var _style_button: DropdownField
+var _style_menu: PopupMenu
+var _font_picker: FontPicker
+var _line_height_field: LineHeightField
+## key -> {value: ToolbarButton} for segmented controls.
+var _segments := {}
 var _align_buttons: Array = []
 var _ratio_button: ToolbarButton
 var _keep_ratio := false
@@ -200,6 +209,12 @@ func _build_selection_section() -> void:
 		_ratio_button.active = _keep_ratio)
 	size_row.add_child(_ratio_button)
 	layout_box.add_child(size_row)
+	_resize_row = _segmented("text_resize", [
+		[DesignNode.RESIZE_AUTO_WIDTH, "auto_width", "Auto width"],
+		[DesignNode.RESIZE_AUTO_HEIGHT, "auto_height", "Auto height"],
+		[DesignNode.RESIZE_FIXED, "fixed_size", "Fixed size"],
+	], "Resize text")
+	layout_box.add_child(_resize_row)
 
 	_visibility_button = ToolbarButton.new("eye", "Show/Hide selection", Vector2(24, 24))
 	_visibility_button.pressed.connect(func(): state.toggle_visible_selected())
@@ -214,6 +229,8 @@ func _build_selection_section() -> void:
 	_clip_check.focus_mode = FOCUS_NONE
 	_clip_check.toggled.connect(_on_clip_toggled)
 	appearance_box.add_child(_clip_check)
+
+	_build_typography_section()
 
 	_fill_toggle = ToolbarButton.new("plus", "Add fill", Vector2(24, 24))
 	_fill_toggle.pressed.connect(_on_paint_toggle.bind("fill"))
@@ -238,6 +255,123 @@ func _build_selection_section() -> void:
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = SIZE_EXPAND_FILL
 	_stroke_rows.add_child(_pair(weight, spacer))
+
+
+func _build_typography_section() -> void:
+	_typography_box = _section(_selection_section, "Typography")
+	_family_button = DropdownField.new("Font family")
+	_family_button.pressed.connect(func(): _font_picker.open(_family_button, _family_button.text))
+	_typography_box.add_child(_family_button)
+	_font_picker = FontPicker.new()
+	_font_picker.family_chosen.connect(func(f): _set_text_props({"font_family": f}, "Change font"))
+	add_child(_font_picker)
+
+	_style_button = DropdownField.new("Font style")
+	_style_menu = PopupMenu.new()
+	for italic in [false, true]:
+		if italic:
+			_style_menu.add_separator()
+		for w in FontLibrary.WEIGHTS:
+			_style_menu.add_item(FontLibrary.style_name(w[0], italic))
+			_style_menu.set_item_metadata(_style_menu.item_count - 1, [w[0], italic])
+	_style_menu.index_pressed.connect(func(i):
+		var m: Array = _style_menu.get_item_metadata(i)
+		_set_text_props({"font_weight": m[0], "font_italic": m[1]}, "Change font style"))
+	_style_button.add_child(_style_menu)
+	_style_button.pressed.connect(func():
+		_style_menu.reset_size()
+		_style_menu.popup(Rect2i(Vector2i(_style_button.get_screen_position() + Vector2(0, _style_button.size.y + 4)), Vector2i.ZERO)))
+	var size_field := _number("font_size", "", "", 1.0)
+	size_field.tooltip_text = "Font size"
+	size_field.custom_minimum_size = Vector2(72, 28)
+	size_field.size_flags_horizontal = SIZE_SHRINK_END
+	var style_row := _pair(_style_button, size_field)
+	_typography_box.add_child(style_row)
+
+	_line_height_field = LineHeightField.new("", "line_height")
+	_line_height_field.tooltip_text = "Line height"
+	_line_height_field.scrub_step = 0.5
+	_register_field(_line_height_field, "line_height")
+	var spacing := _number("letter_spacing", "", "letter_spacing", -1000.0, "%", 0.1)
+	spacing.tooltip_text = "Letter spacing"
+	_typography_box.add_child(_pair(_line_height_field, spacing))
+
+	var align_row := HBoxContainer.new()
+	align_row.add_theme_constant_override("separation", 8)
+	align_row.add_child(_segmented("text_align", [
+		[DesignNode.ALIGN_LEFT, "align_left", "Align left"],
+		[DesignNode.ALIGN_CENTER, "align_center", "Align center"],
+		[DesignNode.ALIGN_RIGHT, "align_right", "Align right"],
+		[DesignNode.ALIGN_JUSTIFY, "align_justify", "Justify"],
+	], "Change text alignment"))
+	align_row.add_child(_segmented("text_align_vertical", [
+		[DesignNode.ALIGN_TOP, "align_top", "Align top"],
+		[DesignNode.ALIGN_CENTER, "align_middle", "Align middle"],
+		[DesignNode.ALIGN_BOTTOM, "align_bottom", "Align bottom"],
+	], "Change vertical alignment"))
+	_typography_box.add_child(align_row)
+
+
+## A row of icon buttons for one text property, one button per value.
+func _segmented(key: String, options: Array, action: String) -> Control:
+	var panel := PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", UiTheme.box(UiTheme.FIELD, 5, 2, 2))
+	panel.size_flags_horizontal = SIZE_EXPAND_FILL
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 0)
+	panel.add_child(row)
+	_segments[key] = {}
+	for option in options:
+		var b := ToolbarButton.new(option[1], option[2], Vector2(24, 24))
+		b.segment = true
+		b.icon_size = 14
+		b.size_flags_horizontal = SIZE_EXPAND_FILL
+		b.pressed.connect(_set_text_props.bind({key: option[0]}, action))
+		row.add_child(b)
+		_segments[key][option[0]] = b
+	return panel
+
+
+func _register_field(f: NumberField, key: String) -> void:
+	f.scrub_started.connect(_on_scrub_started)
+	f.value_scrubbed.connect(_on_field_scrubbed.bind(key))
+	f.value_committed.connect(_on_field_committed.bind(key))
+	_fields[key] = f
+
+
+func _text_ids() -> Array:
+	return state.get_selected_nodes().filter(func(n): return n.type == DesignNode.TYPE_TEXT and not n.locked).map(func(n): return n.id)
+
+
+## Sets properties on the selected text layers as one undo step.
+func _set_text_props(props: Dictionary, action: String) -> void:
+	var ids := _text_ids()
+	if not ids.is_empty():
+		state.set_props(ids, props, action)
+
+
+func toggle_bold() -> void:
+	var nodes := state.get_selected_nodes().filter(func(n): return n.type == DesignNode.TYPE_TEXT)
+	if not nodes.is_empty():
+		var bold := not nodes.all(func(n): return n.font_weight >= 700)
+		_set_text_props({"font_weight": 700 if bold else 400}, "Bold")
+
+
+func toggle_italic() -> void:
+	var nodes := state.get_selected_nodes().filter(func(n): return n.type == DesignNode.TYPE_TEXT)
+	if not nodes.is_empty():
+		_set_text_props({"font_italic": not nodes.all(func(n): return n.font_italic)}, "Italic")
+
+
+## Grows or shrinks each selected text layer's font size by `step`.
+func step_font_size(step: float) -> void:
+	var before := state.snapshot(_text_ids())
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		d["font_size"] = maxf(1.0, float(d["font_size"]) + step)
+		after[id] = d
+	state.commit_props("Change font size", before, after, false, true)
 
 
 # --- Refresh ----------------------------------------------------------------
@@ -294,12 +428,16 @@ func _refresh() -> void:
 	if frames_only:
 		_clip_check.set_pressed_no_signal(nodes.all(func(n): return n.clip_content))
 
+	_refresh_typography(nodes)
+
 	var has_fill := nodes.any(func(n): return n.fill.a > 0.0)
 	var lines_only := nodes.all(func(n): return n.type == DesignNode.TYPE_LINE)
 	# Groups have no paint of their own.
 	var groups_only := nodes.all(func(n): return n.is_group())
 	_set_section_visible(_fill_section, not lines_only and not groups_only)
-	_set_section_visible(_stroke_section, not groups_only)
+	# Text has no stroke yet.
+	var text_only := nodes.all(func(n): return n.type == DesignNode.TYPE_TEXT)
+	_set_section_visible(_stroke_section, not groups_only and not text_only)
 	_fill_row.visible = has_fill
 	_fill_toggle.icon_name = "minus" if has_fill else "plus"
 	_fill_toggle.tooltip_text = "Remove fill" if has_fill else "Add fill"
@@ -311,6 +449,7 @@ func _refresh() -> void:
 			_fill_hex.text = _hex(c)
 		_set_field("fill_opacity", nodes, func(n): return n.fill.a * 100.0)
 
+	# Text has no stroke yet.
 	var has_stroke := nodes.any(func(n): return n.stroke.a > 0.0)
 	_stroke_rows.visible = has_stroke
 	_stroke_toggle.icon_name = "minus" if has_stroke else "plus"
@@ -324,6 +463,30 @@ func _refresh() -> void:
 		_set_field("stroke_opacity", nodes, func(n): return n.stroke.a * 100.0)
 		_set_field("stroke_width", nodes, func(n): return n.stroke_width)
 	_updating = false
+
+
+func _refresh_typography(nodes: Array) -> void:
+	var texts := nodes.filter(func(n): return n.type == DesignNode.TYPE_TEXT)
+	_set_section_visible(_typography_box, not texts.is_empty())
+	_resize_row.visible = not texts.is_empty() and texts.size() == nodes.size()
+	if texts.is_empty():
+		return
+	var first: DesignNode = texts[0]
+	_family_button.text = first.font_family if texts.all(func(n): return n.font_family == first.font_family) else "Mixed"
+	var same_style := texts.all(func(n): return n.font_weight == first.font_weight and n.font_italic == first.font_italic)
+	_style_button.text = FontLibrary.style_name(first.font_weight, first.font_italic) if same_style else "Mixed"
+	_set_field("font_size", texts, func(n): return n.font_size)
+	_set_field("letter_spacing", texts, func(n): return n.letter_spacing)
+	_line_height_field.auto_px = first.get_text_layout().line_height
+	if texts.all(func(n): return n.line_height_unit == first.line_height_unit and is_equal_approx(n.line_height, first.line_height)):
+		_line_height_field.set_line_height(first.line_height, first.line_height_unit)
+	else:
+		_line_height_field.set_mixed()
+	for key in _segments:
+		var value: String = first.get(key)
+		var same := texts.all(func(n): return n.get(key) == value)
+		for option in _segments[key]:
+			_segments[key][option].active = same and option == value
 
 
 ## Shows or hides a section made by _section() along with its separator.
@@ -439,6 +602,13 @@ func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 				d["opacity"] = value / 100.0
 			"corner_radius", "stroke_width":
 				d[key] = value
+			"font_size", "letter_spacing":
+				if d.get("type") == DesignNode.TYPE_TEXT:
+					d[key] = value
+			"line_height":
+				if d.get("type") == DesignNode.TYPE_TEXT:
+					d["line_height"] = value
+					d["line_height_unit"] = _line_height_field.unit
 			"fill_opacity", "stroke_opacity":
 				var paint := "fill" if key == "fill_opacity" else "stroke"
 				var c := DesignNode.parse_color(d[paint], Color.BLACK)

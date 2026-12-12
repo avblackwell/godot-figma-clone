@@ -40,6 +40,7 @@ var _subtitle_label: Label
 var _zoom_button: Button
 var _move_button: ToolbarButton
 var _shape_button: ToolbarButton
+var _text_button: ToolbarButton
 var _frame_button: ToolbarButton
 var _view_menu: PopupMenu
 var _context_menu: PopupMenu
@@ -84,6 +85,8 @@ func is_pristine() -> bool:
 func run_command(command: String) -> void:
 	if canvas.is_dragging():
 		return
+	if canvas.is_editing_text() and _run_text_edit_command(command):
+		return
 	match command:
 		"undo":
 			state.undo_redo.undo()
@@ -116,7 +119,11 @@ func run_command(command: String) -> void:
 		"ungroup":
 			state.ungroup_selected()
 		"select_children":
-			state.select_children()
+			var picked := state.get_selected_nodes()
+			if picked.size() == 1 and picked[0].type == DesignNode.TYPE_TEXT:
+				canvas.begin_text_edit(picked[0].id, true)
+			else:
+				state.select_children()
 		"select_parent":
 			state.select_parent()
 		"tool_frame":
@@ -187,12 +194,52 @@ func run_command(command: String) -> void:
 			state.set_tool(AppState.Tool.ELLIPSE)
 		"tool_line":
 			state.set_tool(AppState.Tool.LINE)
+		"tool_text":
+			state.set_tool(AppState.Tool.TEXT)
+		"edit_text":
+			var nodes := state.get_selected_nodes()
+			if nodes.size() == 1 and nodes[0].type == DesignNode.TYPE_TEXT:
+				canvas.begin_text_edit(nodes[0].id, true)
+		"text_bold":
+			properties.toggle_bold()
+		"text_italic":
+			properties.toggle_italic()
+		"text_bigger":
+			properties.step_font_size(1)
+		"text_smaller":
+			properties.step_font_size(-1)
+
 		"add_page":
 			pages.add_page()
 		"previous_page":
 			state.switch_page_by_offset(-1)
 		"next_page":
 			state.switch_page_by_offset(1)
+
+
+## Menu commands that act on the text being edited instead of on layers.
+func _run_text_edit_command(command: String) -> bool:
+	var session := canvas.text_session
+	match command:
+		"undo":
+			session.undo()
+		"redo":
+			session.redo()
+		"copy":
+			session.copy()
+		"cut":
+			session.cut()
+		"paste":
+			session.paste()
+		"select_all":
+			session.select_all()
+		"delete":
+			session.delete_forward()
+		"deselect":
+			canvas.end_text_edit()
+		_:
+			return false
+	return true
 
 
 func nudge(delta: Vector2) -> void:
@@ -323,6 +370,7 @@ func _main_menu() -> PopupMenu:
 		["File", ["new", "open", "-", "save", "save_as", "-", "close_tab", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui"]],
+		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_bigger", "text_smaller"]],
 		["Object", ["frame_selection", "group", "ungroup", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
 	]:
 		menu.add_submenu_node_item(entry[0], Commands.make_menu(entry[1], _send))
@@ -465,6 +513,10 @@ func _build_toolbar() -> PanelContainer:
 	shape_more.add_child(shape_menu)
 	shape_more.pressed.connect(func(): _popup_above(shape_menu, _shape_button))
 
+	_text_button = ToolbarButton.new("text", "Text (T)")
+	_text_button.pressed.connect(func(): state.set_tool(AppState.Tool.TEXT))
+	row.add_child(_text_button)
+
 	var sep := VSeparator.new()
 	sep.custom_minimum_size = Vector2(9, 0)
 	row.add_child(sep)
@@ -584,6 +636,7 @@ func _update_tool_buttons() -> void:
 	_shape_button.tooltip_text = {AppState.Tool.RECT: "Rectangle (R)", AppState.Tool.ELLIPSE: "Ellipse (O)", AppState.Tool.LINE: "Line (L)"}[shape]
 	_shape_button.active = t in [AppState.Tool.RECT, AppState.Tool.ELLIPSE, AppState.Tool.LINE]
 	_frame_button.active = t == AppState.Tool.FRAME
+	_text_button.active = t == AppState.Tool.TEXT
 
 
 func _update_zoom_label() -> void:

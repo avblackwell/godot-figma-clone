@@ -23,6 +23,9 @@ signal pages_changed
 ## Another page became active. Followed by `reset` and `changed`, so views of
 ## the layer list rebuild themselves.
 signal current_page_changed
+## Emitted just before another page is opened (lets the canvas finish
+## editing text on the page being left).
+signal current_page_changing
 ## The layer list was replaced as a whole (new, open, or switching pages).
 signal reset
 ## Emitted after any of the above.
@@ -444,6 +447,7 @@ func set_current_page(id: String) -> void:
 	var page := get_page(id)
 	if page == null or page == current_page:
 		return
+	current_page_changing.emit()
 	current_page = page
 	current_page_changed.emit()
 	reset.emit()

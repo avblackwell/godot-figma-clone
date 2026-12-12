@@ -74,6 +74,12 @@ static func table() -> Dictionary:
 			"add_page": ["Add page", 0],
 			"previous_page": ["Previous page", KEY_PAGEUP],
 			"next_page": ["Next page", KEY_PAGEDOWN],
+			"tool_text": ["Text", KEY_T],
+			"edit_text": ["Edit text", KEY_ENTER],
+			"text_bold": ["Bold", c | KEY_B],
+			"text_italic": ["Italic", c | KEY_I],
+			"text_bigger": ["Increase font size", c | s | KEY_PERIOD],
+			"text_smaller": ["Decrease font size", c | s | KEY_COMMA],
 		}
 	return _table
 
@@ -175,6 +181,14 @@ static func for_event(k: InputEventKey) -> String:
 				return "toggle_visible" if shift else ""
 			KEY_L:
 				return "toggle_lock" if shift else ""
+			KEY_B:
+				return "text_bold"
+			KEY_I:
+				return "text_italic"
+			KEY_PERIOD, KEY_GREATER:
+				return "text_bigger" if shift else ""
+			KEY_COMMA, KEY_LESS:
+				return "text_smaller" if shift else ""
 			KEY_G:
 				return "frame_selection" if alt else ("ungroup" if shift else "group")
 			KEY_APOSTROPHE, KEY_QUOTEDBL:
@@ -206,9 +220,12 @@ static func for_event(k: InputEventKey) -> String:
 			return "tool_ellipse"
 		KEY_L:
 			return "tool_line"
+		KEY_T:
+			return "tool_text"
 		KEY_F, KEY_A:
 			return "tool_frame"
 		KEY_ENTER, KEY_KP_ENTER:
+			# On a text layer the workspace turns this into editing the text.
 			return "select_parent" if shift else "select_children"
 		KEY_DELETE, KEY_BACKSPACE:
 			return "delete"
