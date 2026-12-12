@@ -22,6 +22,13 @@ signal path_edit_changed
 ## Text editing on the canvas started or ended, or its caret, selection or
 ## typing style changed.
 signal text_edit_changed
+## Dev Mode was turned on or off (see dev_mode).
+signal dev_mode_changed
+
+## Dev Mode: the file is open for inspecting, not editing. Only the move and
+## hand tools work, and the window lets through only commands that leave the
+## document as it is (see Commands.allowed_in_dev_mode()).
+var dev_mode := false
 
 ## The text layer being edited on the canvas, if any (set by the canvas).
 var text_session: TextEditSession
@@ -307,6 +314,8 @@ func _on_version_changed() -> void:
 # --- Tools ------------------------------------------------------------------
 
 func set_tool(t: int) -> void:
+	if dev_mode and t != Tool.MOVE and t != Tool.HAND:
+		return
 	if t != Tool.IMAGE:
 		pending_images = []
 	if t in SHAPE_TOOLS:
@@ -317,6 +326,16 @@ func set_tool(t: int) -> void:
 		return
 	tool = t
 	tool_changed.emit(t)
+
+
+func set_dev_mode(on: bool) -> void:
+	if on == dev_mode:
+		return
+	if on:
+		exit_path_edit()
+		set_tool(Tool.MOVE)
+	dev_mode = on
+	dev_mode_changed.emit()
 
 
 # --- Selection --------------------------------------------------------------

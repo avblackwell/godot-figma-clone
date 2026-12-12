@@ -107,6 +107,10 @@ func _gui_input(event: InputEvent) -> void:
 	if has_children and _arrow_rect().grow(4).has_point(mb.position):
 		panel.toggle_expanded(node_id)
 		return
+	if panel.state.dev_mode:
+		# Dev Mode is read-only: rows only select.
+		panel.row_clicked(node_id, mb.shift_pressed or mb.is_command_or_control_pressed())
+		return
 	if _eye_rect().grow(4).has_point(mb.position):
 		panel.toggle_visible(node_id)
 		return
@@ -120,7 +124,7 @@ func _gui_input(event: InputEvent) -> void:
 
 
 func _get_drag_data(_at_position: Vector2) -> Variant:
-	if _rename_edit:
+	if _rename_edit or panel.state.dev_mode:
 		return null
 	var ids := panel.state.selection.duplicate() if panel.state.is_selected(node_id) else [node_id]
 	var preview := Label.new()
