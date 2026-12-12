@@ -15,10 +15,11 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 - **Shapes:** rectangles (with corner radius), ellipses and lines. Drag to draw, click to place a default size, Shift to constrain, Alt to draw from the centre. The tool returns to Move after drawing.
 - **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label.
 - **Move and resize:** drag to move (Shift locks the axis, Alt-drag duplicates), corner and edge handles to resize one or many layers (Shift keeps proportions, Alt resizes from the centre), line end points with 45° snapping, arrow-key nudges (Shift for 10 px).
+- **Pages:** a Pages section above the layers. Add a page with +, click to switch, double-click to rename, drag to reorder, right-click to duplicate or delete, and Page Up / Page Down to step through pages. Each page has its own layers, background, selection and view position. Collapse the section to just the open page's name, or drag its bottom edge to resize it. Layers copy and paste between pages, and undo returns to the page an edit was made on.
 - **Layers panel:** frontmost first, rename by double-click, drag to reorder, hover to show and toggle visibility and lock.
 - **Design panel:** X, Y, W and H for one layer or a whole selection, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
-- **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt.
+- **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt. Files saved before pages existed open as a single page.
 
 ## Keyboard shortcuts
 
@@ -37,6 +38,7 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Select all / none | Ctrl + A / Esc |
 | Bring forward / backward | Ctrl + ] / Ctrl + [ |
 | Bring to front / back | Ctrl + Alt + ] / Ctrl + Alt + [ |
+| Previous / next page | Page Up / Page Down |
 | Show/hide, lock/unlock | Ctrl + Shift + H / Ctrl + Shift + L |
 | Hide panels | Ctrl + \\ |
 | New / Open / Save / Save as | Ctrl + N / O / S / Shift + S |
@@ -44,15 +46,15 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 ## Project layout
 
 ```
-scripts/model/      DesignNode (a layer) and DesignDocument (ordered layers, file format)
+scripts/model/      DesignNode (a layer), DesignPage (a page's layers) and DesignDocument (pages, file format)
 scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state
-scripts/ui/         CanvasView, LayersPanel, PropertiesPanel, NumberField, theme and icons
+scripts/ui/         CanvasView, PagesPanel, LayersPanel, PropertiesPanel, NumberField, theme and icons
 scripts/main.gd     Window layout, menus, shortcuts, dialogs
 tests/run_tests.gd  Headless tests (model, undo, and a scripted UI session)
 tools/screenshot.gd Renders the screenshot above
 ```
 
-The model knows nothing about the UI. Every edit goes through `AppState` as one of four operations (insert layers, remove layers, set properties, reorder), each recorded in Godot's `UndoRedo`. Shapes expose polygon outlines, so boolean operations can later build on `Geometry2D`, and the small set of operations is the natural unit to sync for multiplayer.
+The model knows nothing about the UI. Every edit goes through `AppState` as one of four operations (insert layers, remove layers, set properties, reorder), each recorded in Godot's `UndoRedo`. The document's `nodes` and `background` always refer to the open page; layer edits are recorded through `AppState.on_page()` so undo and redo switch back to the page they belong to. Shapes expose polygon outlines, so boolean operations can later build on `Geometry2D`, and the small set of operations is the natural unit to sync for multiplayer.
 
 ## Tests
 

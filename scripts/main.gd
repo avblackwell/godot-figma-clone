@@ -8,6 +8,7 @@ const APP_NAME := "Godot Design Editor"
 var state: AppState
 var canvas: CanvasView
 var layers: LayersPanel
+var pages: PagesPanel
 var properties: PropertiesPanel
 
 var _commands := {}
@@ -91,6 +92,9 @@ func _define_commands() -> void:
 		"tool_rect": ["Rectangle", KEY_R],
 		"tool_ellipse": ["Ellipse", KEY_O],
 		"tool_line": ["Line", KEY_L],
+		"add_page": ["Add page", 0],
+		"prev_page": ["Previous page", KEY_PAGEUP],
+		"next_page": ["Next page", KEY_PAGEDOWN],
 	}
 
 
@@ -172,6 +176,12 @@ func run_command(command: String) -> void:
 			state.set_tool(AppState.Tool.ELLIPSE)
 		"tool_line":
 			state.set_tool(AppState.Tool.LINE)
+		"add_page":
+			pages.add_page()
+		"prev_page":
+			state.switch_page_by_offset(-1)
+		"next_page":
+			state.switch_page_by_offset(1)
 
 
 ## Keyboard shortcuts. Called for keys the canvas receives and for keys no
@@ -243,6 +253,10 @@ func handle_shortcut(event: InputEvent) -> bool:
 				command = "tool_line"
 			KEY_DELETE, KEY_BACKSPACE:
 				command = "delete"
+			KEY_PAGEUP:
+				command = "prev_page"
+			KEY_PAGEDOWN:
+				command = "next_page"
 			KEY_ESCAPE:
 				command = "deselect"
 			KEY_1:
@@ -282,7 +296,7 @@ func _build_ui() -> void:
 	body.add_theme_constant_override("separation", 0)
 	add_child(body)
 
-	# Left: file header + layers.
+	# Left: file header, pages, layers.
 	var left := PanelContainer.new()
 	left.custom_minimum_size = Vector2(UiTheme.PANEL_WIDTH, 0)
 	body.add_child(left)
@@ -291,6 +305,9 @@ func _build_ui() -> void:
 	left_box.add_theme_constant_override("separation", 0)
 	left.add_child(left_box)
 	left_box.add_child(_build_file_header())
+	left_box.add_child(HSeparator.new())
+	pages = PagesPanel.new()
+	left_box.add_child(pages)
 	left_box.add_child(HSeparator.new())
 	layers = LayersPanel.new()
 	layers.size_flags_vertical = SIZE_EXPAND_FILL
@@ -336,6 +353,7 @@ func _build_ui() -> void:
 	canvas.shortcut_handler = handle_shortcut
 	canvas.context_menu_requested.connect(_show_context_menu)
 	layers.setup(state)
+	pages.setup(state)
 	properties.setup(state)
 
 	_context_menu = PopupMenu.new()
@@ -358,7 +376,7 @@ func _build_file_header() -> Control:
 	for entry in [
 		["File", ["new", "open", "-", "save", "save_as", "-", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect"]],
-		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "toggle_ui"]],
+		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "prev_page", "next_page", "-", "toggle_ui"]],
 		["Object", ["bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]],
 	]:
 		var sub := _make_menu(entry[1])
