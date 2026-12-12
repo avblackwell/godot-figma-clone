@@ -165,6 +165,8 @@ func _refresh_tabs() -> void:
 # --- Commands and shortcuts -------------------------------------------------
 
 func run_command(command: String) -> void:
+	if active() and not command.begins_with("tool_") and not command.begins_with("zoom"):
+		active().canvas.finish_path_session()
 	match command:
 		"new":
 			new_tab()
@@ -221,6 +223,8 @@ func handle_shortcut(event: InputEvent) -> bool:
 		return true
 	if not k.pressed:
 		return false
+	if canvas.path_tools.key(k):
+		return true
 	if not k.is_command_or_control_pressed() and not k.alt_pressed:
 		var dirs := {KEY_LEFT: Vector2.LEFT, KEY_RIGHT: Vector2.RIGHT, KEY_UP: Vector2.UP, KEY_DOWN: Vector2.DOWN}
 		if dirs.has(k.keycode):

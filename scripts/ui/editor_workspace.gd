@@ -40,6 +40,9 @@ var _subtitle_label: Label
 var _zoom_button: Button
 var _move_button: ToolbarButton
 var _shape_button: ToolbarButton
+var _pen_button: ToolbarButton
+## The drawing tool the toolbar's pen button shows (last one used).
+var _last_pen_tool: int = AppState.Tool.PEN
 var _text_button: ToolbarButton
 var _frame_button: ToolbarButton
 var _view_menu: PopupMenu
@@ -85,6 +88,19 @@ func is_pristine() -> bool:
 func run_command(command: String) -> void:
 	if canvas.is_dragging():
 		return
+	if not command.begins_with("tool_") and not command.begins_with("zoom"):
+		canvas.finish_path_session()
+	if state.is_editing_path():
+		match command:
+			"delete":
+				state.delete_points()
+				return
+			"select_all":
+				canvas.path_tools.select_all_points()
+				return
+			"deselect":
+				state.exit_path_edit()
+				return
 	if canvas.is_editing_text() and _run_text_edit_command(command):
 		return
 	match command:
@@ -191,6 +207,10 @@ func run_command(command: String) -> void:
 			state.set_tool(AppState.Tool.ELLIPSE)
 		"tool_line":
 			state.set_tool(AppState.Tool.LINE)
+		"tool_pen":
+			state.set_tool(AppState.Tool.PEN)
+		"tool_pencil":
+			state.set_tool(AppState.Tool.PENCIL)
 		"tool_text":
 			state.set_tool(AppState.Tool.TEXT)
 		"edit_text":
@@ -511,6 +531,15 @@ func _build_toolbar() -> PanelContainer:
 	shape_more.add_child(shape_menu)
 	shape_more.pressed.connect(func(): _popup_above(shape_menu, _shape_button))
 
+	_pen_button = ToolbarButton.new("pen", "Pen (P)")
+	_pen_button.pressed.connect(func(): state.set_tool(_last_pen_tool))
+	row.add_child(_pen_button)
+	var pen_more := ToolbarButton.new("chevron_down", "Drawing tools", Vector2(16, 32))
+	pen_more.icon_size = 12
+	row.add_child(pen_more)
+	var pen_menu := Commands.make_menu(["tool_pen", "tool_pencil"], _send)
+	pen_more.add_child(pen_menu)
+	pen_more.pressed.connect(func(): _popup_above(pen_menu, _pen_button))
 	_text_button = ToolbarButton.new("text", "Text (T)")
 	_text_button.pressed.connect(func(): state.set_tool(AppState.Tool.TEXT))
 	row.add_child(_text_button)
@@ -632,6 +661,13 @@ func _update_tool_buttons() -> void:
 	var shape := state.last_shape_tool
 	_shape_button.icon_name = AppState.node_type_for_tool(shape)
 	_shape_button.tooltip_text = {AppState.Tool.RECT: "Rectangle (R)", AppState.Tool.ELLIPSE: "Ellipse (O)", AppState.Tool.LINE: "Line (L)"}[shape]
+	_shape_button.active = AppState.is_shape_tool(t)
+	if t == AppState.Tool.PEN or t == AppState.Tool.PENCIL:
+		_last_pen_tool = t
+	var pencil := _last_pen_tool == AppState.Tool.PENCIL
+	_pen_button.icon_name = "pencil" if pencil else "pen"
+	_pen_button.tooltip_text = "Pencil (Shift+P)" if pencil else "Pen (P)"
+	_pen_button.active = t == AppState.Tool.PEN or t == AppState.Tool.PENCIL
 	_shape_button.active = t in [AppState.Tool.RECT, AppState.Tool.ELLIPSE, AppState.Tool.LINE, AppState.Tool.IMAGE]
 	_frame_button.active = t == AppState.Tool.FRAME
 	_text_button.active = t == AppState.Tool.TEXT

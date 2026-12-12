@@ -69,6 +69,8 @@ static func table() -> Dictionary:
 			"tool_ellipse": ["Ellipse", KEY_O],
 			"tool_line": ["Line", KEY_L],
 			"tool_image": ["Place image…", c | s | KEY_K],
+			"tool_pen": ["Pen", KEY_P],
+			"tool_pencil": ["Pencil", s | KEY_P],
 			"tool_frame": ["Frame", KEY_F],
 			"add_page": ["Add page", 0],
 			"previous_page": ["Previous page", KEY_PAGEUP],
@@ -219,6 +221,8 @@ static func for_event(k: InputEventKey) -> String:
 			return "tool_ellipse"
 		KEY_L:
 			return "tool_line"
+		KEY_P:
+			return "tool_pencil" if shift else "tool_pen"
 		KEY_T:
 			return "tool_text"
 		KEY_F, KEY_A:
