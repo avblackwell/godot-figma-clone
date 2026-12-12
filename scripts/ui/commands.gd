@@ -112,6 +112,9 @@ static func table() -> Dictionary:
 			"text_number_list": ["Numbered list", c | s | KEY_7],
 			"text_bigger": ["Increase font size", c | s | KEY_PERIOD],
 			"text_smaller": ["Decrease font size", c | s | KEY_COMMA],
+			"present": ["Present", c | a | KEY_ENTER],
+			"show_design": ["Show design panel", a | KEY_8],
+			"show_prototype": ["Show prototype panel", a | KEY_9],
 		}
 	return _table
 
@@ -241,6 +244,8 @@ static func for_event(k: InputEventKey) -> String:
 				return "frame_selection" if alt else ("ungroup" if shift else "group")
 			KEY_APOSTROPHE, KEY_QUOTEDBL:
 				return "toggle_snap_pixel" if shift else ""
+			KEY_ENTER, KEY_KP_ENTER:
+				return "present" if alt else ""
 		return ""
 	if alt and shift:
 		match code:
@@ -254,6 +259,10 @@ static func for_event(k: InputEventKey) -> String:
 				return "boolean_exclude"
 	if alt:
 		match code:
+			KEY_8:
+				return "show_design"
+			KEY_9:
+				return "show_prototype"
 			KEY_A:
 				return "remove_auto_layout" if shift else "align_left"
 			KEY_H:

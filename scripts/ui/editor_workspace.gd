@@ -8,6 +8,8 @@ extends Control
 signal title_changed
 ## The Export section asked to export these targets (see DesignExporter).
 signal export_requested(targets: Array)
+## Present mode was asked for, starting at `frame_id` ("" for the default).
+signal present_requested(frame_id: String)
 
 const RAIL_WIDTH := 48.0
 
@@ -17,6 +19,9 @@ var layers: LayersPanel
 var pages: PagesPanel
 var assets: AssetsPanel
 var properties: PropertiesPanel
+var prototype: PrototypePanel
+## "design" or "prototype": the tab the right panel shows.
+var right_tab := "design"
 ## Runs a command by name (set by the window, which also handles app-level
 ## commands such as opening files and switching tabs).
 var command_sink: Callable
@@ -37,6 +42,10 @@ var _left_splitter: PanelSplitter
 var _right_panel: Control
 var _right_sep: Control
 var _right_splitter: PanelSplitter
+var _design_scroll: ScrollContainer
+var _prototype_scroll: ScrollContainer
+var _design_tab: Button
+var _prototype_tab: Button
 var _mini_bar: Control
 var _mini_title: Label
 var _toolbar: Control
@@ -289,6 +298,12 @@ func run_command(command: String) -> void:
 		"text_smaller":
 			properties.step_font_size(-1)
 
+		"present":
+			present_requested.emit("")
+		"show_design":
+			set_right_tab("design")
+		"show_prototype":
+			set_right_tab("prototype")
 		"add_page":
 			pages.add_page()
 		"previous_page":
@@ -429,9 +444,18 @@ func _build() -> void:
 	scroll.size_flags_vertical = SIZE_EXPAND_FILL
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	right_box.add_child(scroll)
+	_design_scroll = scroll
 	properties = PropertiesPanel.new()
 	properties.size_flags_horizontal = SIZE_EXPAND_FILL
 	scroll.add_child(properties)
+	_prototype_scroll = ScrollContainer.new()
+	_prototype_scroll.size_flags_vertical = SIZE_EXPAND_FILL
+	_prototype_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_prototype_scroll.visible = false
+	right_box.add_child(_prototype_scroll)
+	prototype = PrototypePanel.new()
+	prototype.size_flags_horizontal = SIZE_EXPAND_FILL
+	_prototype_scroll.add_child(prototype)
 
 	canvas.setup(state)
 	canvas.shortcut_handler = func(e): return shortcut_handler.call(e) if shortcut_handler.is_valid() else false
@@ -450,6 +474,8 @@ func _build() -> void:
 	properties.go_to_main_requested.connect(go_to_main_component)
 	properties.export_section.export_requested.connect(func(t): export_requested.emit(t))
 	properties.crop_requested.connect(canvas.begin_crop_edit)
+	prototype.setup(state)
+	prototype.present_requested.connect(func(id): present_requested.emit(id))
 
 	_context_menu = Commands.make_menu([], _send)
 	add_child(_context_menu)
@@ -470,7 +496,7 @@ func _main_menu() -> PopupMenu:
 	for entry in [
 		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "export", "-", "close_tab", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find", "-", "variables"]],
-		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui"]],
+		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui", "-", "show_design", "show_prototype", "present"]],
 		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_underline", "text_strikethrough", "-", "text_bullet_list", "text_number_list", "-", "text_bigger", "text_smaller"]],
 		["Object", ["frame_selection", "group", "ungroup", "wrap_in_section", "-", "use_as_mask", "release_mask", "-", "boolean_union", "boolean_subtract", "boolean_intersect", "boolean_exclude", "flatten", "-", "create_component", "create_multiple_components", "combine_as_variants", "add_variant", "go_to_main", "reset_overrides", "detach_instance", "-", "add_auto_layout", "remove_auto_layout", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
 	]:
@@ -541,18 +567,16 @@ func _build_right_header() -> Control:
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 4)
 	margin.add_child(row)
-	var tab := Label.new()
-	tab.text = "Design"
-	tab.theme_type_variation = "SectionLabel"
-	var tab_box := PanelContainer.new()
-	tab_box.add_theme_stylebox_override("panel", UiTheme.box(UiTheme.FIELD, 6, 10, 6))
-	tab_box.add_child(tab)
-	var tab_center := CenterContainer.new()
-	tab_center.add_child(tab_box)
-	row.add_child(tab_center)
+	_design_tab = _tab_button("Design", "design")
+	row.add_child(_design_tab)
+	_prototype_tab = _tab_button("Prototype", "prototype")
+	row.add_child(_prototype_tab)
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = SIZE_EXPAND_FILL
 	row.add_child(spacer)
+	var present := ToolbarButton.new("play", "Present (%s)" % Commands.shortcut_text("present"), Vector2(28, 32))
+	present.pressed.connect(func(): _send("present"))
+	row.add_child(present)
 	_zoom_button = Button.new()
 	_zoom_button.focus_mode = FOCUS_NONE
 	_zoom_button.custom_minimum_size = Vector2(60, 32)
@@ -568,6 +592,43 @@ func _build_right_header() -> Control:
 	_update_view_menu()
 	_zoom_button.pressed.connect(func(): _popup_below(_view_menu, _zoom_button, true))
 	return margin
+
+
+func _tab_button(text: String, tab: String) -> Button:
+	var b := Button.new()
+	b.text = text
+	b.flat = true
+	b.focus_mode = FOCUS_NONE
+	b.custom_minimum_size = Vector2(0, 32)
+	b.theme_type_variation = "SectionLabel"
+	b.pressed.connect(func(): set_right_tab(tab))
+	_style_tab(b, tab == right_tab)
+	return b
+
+
+func _style_tab(b: Button, active: bool) -> void:
+	var on := UiTheme.box(UiTheme.FIELD, 6, 8, 6)
+	var off := UiTheme.box(Color(0, 0, 0, 0), 6, 8, 6)
+	var hover := UiTheme.box(UiTheme.HOVER, 6, 8, 6)
+	b.add_theme_stylebox_override("normal", on if active else off)
+	b.add_theme_stylebox_override("hover", on if active else hover)
+	b.add_theme_stylebox_override("pressed", on)
+	b.add_theme_stylebox_override("hover_pressed", on)
+	b.add_theme_color_override("font_color", UiTheme.TEXT if active else UiTheme.TEXT_SECONDARY)
+	b.add_theme_color_override("font_hover_color", UiTheme.TEXT)
+
+
+## Shows the Design or Prototype tab of the right panel. The canvas shows
+## prototype connections while the Prototype tab is open.
+func set_right_tab(tab: String) -> void:
+	right_tab = "prototype" if tab == "prototype" else "design"
+	if _design_scroll == null:
+		return
+	_design_scroll.visible = right_tab == "design"
+	_prototype_scroll.visible = right_tab == "prototype"
+	_style_tab(_design_tab, right_tab == "design")
+	_style_tab(_prototype_tab, right_tab == "prototype")
+	canvas.prototype_mode = right_tab == "prototype"
 
 
 func _update_view_menu() -> void:

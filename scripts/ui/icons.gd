@@ -487,6 +487,33 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			for row in [[4.0, 10.0], [8.0, 5.0], [12.0, 9.0]]:
 				ci.draw_line(p.call(2.5, row[0]), p.call(13.5, row[0]), color, 0.9 * s, true)
 				ci.draw_circle(p.call(row[1], row[0]), 1.6 * s, color)
+		"play":
+			# A rounded play triangle.
+			var tri := PackedVector2Array([p.call(5, 3), p.call(13, 8), p.call(5, 13)])
+			ci.draw_colored_polygon(tri, color)
+			ci.draw_polyline(PackedVector2Array([tri[0], tri[1], tri[2], tri[0]]), color, w * 0.8, true)
+		"interaction":
+			# A pointer tapping, with a small burst.
+			ci.draw_line(p.call(8, 2.2), p.call(8, 4.2), color, w * 0.8, true)
+			ci.draw_line(p.call(3.6, 4.0), p.call(5.0, 5.4), color, w * 0.8, true)
+			ci.draw_line(p.call(12.4, 4.0), p.call(11.0, 5.4), color, w * 0.8, true)
+			var hand := PackedVector2Array([p.call(6.5, 7), p.call(6.5, 14), p.call(8.4, 12.3), p.call(9.7, 15), p.call(11.1, 14.3), p.call(9.9, 11.6), p.call(12.4, 11.4), p.call(6.5, 7)])
+			ci.draw_polyline(hand, color, w, true)
+		"dir_left", "dir_right", "dir_up", "dir_down":
+			var dir := {"dir_left": Vector2.LEFT, "dir_right": Vector2.RIGHT, "dir_up": Vector2.UP, "dir_down": Vector2.DOWN}[icon] as Vector2
+			var side := Vector2(-dir.y, dir.x)
+			var c := p.call(8, 8) as Vector2
+			ci.draw_line(c - dir * 5.0 * s, c + dir * 5.0 * s, color, w, true)
+			ci.draw_polyline(PackedVector2Array([c + dir * 1.0 * s + side * 4.0 * s, c + dir * 5.0 * s, c + dir * 1.0 * s - side * 4.0 * s]), color, w, true)
+		"restart":
+			ci.draw_arc(p.call(8, 8.5), 5.0 * s, -PI * 0.35, PI * 1.45, 28, color, w, true)
+			var tip := p.call(8, 8.5) as Vector2 + Vector2(cos(-PI * 0.35), sin(-PI * 0.35)) * 5.0 * s
+			ci.draw_colored_polygon(PackedVector2Array([tip + Vector2(-3.2, -1.6) * s, tip + Vector2(1.2, -3.6) * s, tip + Vector2(0.6, 1.6) * s]), color)
+		"prototype":
+			# Two screens joined by a connection.
+			_stroke_round(ci, Rect2(p.call(1.5, 3), Vector2(5, 7) * s), color, w, 1.2 * s)
+			_stroke_round(ci, Rect2(p.call(9.5, 6), Vector2(5, 7) * s), color, w, 1.2 * s)
+			ci.draw_polyline(PackedVector2Array([p.call(6.5, 6), p.call(8, 6), p.call(8, 9.5), p.call(9.5, 9.5)]), color, w * 0.8, true)
 		"styles":
 			# Four dots in a square: reusable styles.
 			for c in [Vector2(5, 5), Vector2(11, 5), Vector2(5, 11), Vector2(11, 11)]:

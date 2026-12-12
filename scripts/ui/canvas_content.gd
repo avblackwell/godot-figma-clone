@@ -114,7 +114,8 @@ static func blend_material(blend: String) -> ShaderMaterial:
 ## "clip": polygon to clip to or empty, "blend": blend mode to draw with}.
 ## With `effects`, a layer that has effects becomes one "effects" operation
 ## (which also carries "child_map") that EffectsRenderer draws whole.
-static func collect(document: DesignDocument, outline_mode := false, effects: EffectsRenderer = null) -> Array:
+## With `root_id`, only that top-level layer is collected (Present mode).
+static func collect(document: DesignDocument, outline_mode := false, effects: EffectsRenderer = null, root_id := "") -> Array:
 	var ops := []
 	if outline_mode:
 		for node in document.nodes:
@@ -122,6 +123,11 @@ static func collect(document: DesignDocument, outline_mode := false, effects: Ef
 				ops.append(_op(node, "outline", -1, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL))
 		return ops
 	var child_map := document.get_child_map()
+	if root_id != "":
+		var root := document.get_node_by_id(root_id)
+		if root:
+			collect_tree(root, child_map, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL, ops, effects)
+		return ops
 	collect_children(child_map.get("", []), child_map, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL, ops, effects)
 	return ops
 
@@ -270,7 +276,7 @@ static func plan(ops: Array) -> Array:
 ## Re-plans the surfaces and asks each one to redraw. Called from the
 ## canvas's own _draw().
 func update() -> void:
-	_plan = plan(collect(canvas.state.document, canvas.outline_mode, canvas.effects))
+	_plan = plan(collect(canvas.state.document, canvas.outline_mode, canvas.effects, canvas.present_root_id))
 	canvas.effects.begin_frame()
 	var signature := ""
 	for seg in _plan:
@@ -317,7 +323,7 @@ func _rebuild() -> void:
 func _draw_surface(surface: Control, index: int) -> void:
 	if index >= _plan.size():
 		return
-	if index == 0:
+	if index == 0 and canvas.present_root_id == "":
 		surface.draw_rect(Rect2(Vector2.ZERO, canvas.size), canvas.state.document.background)
 	var last := index == _plan.size() - 1
 	canvas.draw_ops(surface, _plan[index]["items"], last)

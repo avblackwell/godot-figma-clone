@@ -87,6 +87,10 @@ func _run() -> void:
 	print("• variants UI")
 	await load("res://tests/variant_tests.gd").new(self).run_ui()
 	await load("res://tests/paint_tests.gd").new(self).run()
+	_test("prototyping", func(): load("res://tests/prototype_tests.gd").new(self).run())
+	_current = "prototyping UI"
+	print("• prototyping UI")
+	await load("res://tests/prototype_tests.gd").new(self).run_ui()
 	await load("res://tests/library_tests.gd").new(self).run_ui()
 	_current = "masks, sections and slices UI"
 	print("• masks, sections and slices UI")

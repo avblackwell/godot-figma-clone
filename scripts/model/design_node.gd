@@ -344,6 +344,16 @@ var mask_type := MASK_ALPHA
 var export_settings: Array = []
 ## Shadows and blurs, top row first (see DesignEffect).
 var effects: Array = []
+## Prototype interactions, in panel order (see Prototype).
+var interactions: Array = []
+## Frames only: which way the frame scrolls in Present mode when its content
+## is bigger than it is (Prototype.OVERFLOWS).
+var overflow := Prototype.OVERFLOW_NONE
+## Children of frames: stays in place while the frame scrolls.
+var scroll_fixed := false
+## Top-level frames only: a flow starting point when not "".
+var flow_name := ""
+var flow_description := ""
 ## Styles this layer uses (see DesignLibrary), or "".
 var fill_style_id := ""
 var stroke_style_id := ""
@@ -1289,6 +1299,11 @@ func to_dict() -> Dictionary:
 		"component_id": component_id,
 		"source_id": source_id,
 		"overrides": overrides.duplicate(),
+		"interactions": interactions.duplicate(true),
+		"overflow": overflow,
+		"scroll_fixed": scroll_fixed,
+		"flow_name": flow_name,
+		"flow_description": flow_description,
 		"fill_style_id": fill_style_id,
 		"stroke_style_id": stroke_style_id,
 		"text_style_id": text_style_id,
@@ -1433,6 +1448,16 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		clip_content = bool(data["clip_content"])
 	if data.has("effects"):
 		effects = DesignEffect.normalize_list(data["effects"])
+	if data.has("interactions"):
+		interactions = Prototype.normalize_list(data["interactions"])
+	if data.has("overflow"):
+		overflow = _pick(data["overflow"], Prototype.OVERFLOWS, overflow)
+	if data.has("scroll_fixed"):
+		scroll_fixed = bool(data["scroll_fixed"])
+	if data.has("flow_name"):
+		flow_name = str(data["flow_name"]).strip_edges()
+	if data.has("flow_description"):
+		flow_description = str(data["flow_description"])
 	if data.has("layout_mode"):
 		layout_mode = _pick(data["layout_mode"], LAYOUT_MODES, layout_mode)
 	if data.has("layout_wrap"):
@@ -1462,6 +1487,8 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		constraint_v = _pick(data["constraint_v"], CONSTRAINTS, constraint_v)
 	if type != TYPE_FRAME:
 		layout_mode = LAYOUT_NONE
+		overflow = Prototype.OVERFLOW_NONE
+		flow_name = ""
 	if data.has("component_role"):
 		component_role = _pick(data["component_role"], ROLES, "")
 	if data.has("component_id"):

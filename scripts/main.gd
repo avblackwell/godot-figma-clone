@@ -40,6 +40,8 @@ var _image_dialog_target := Callable()
 var _confirm: ConfirmationDialog
 var _error: AcceptDialog
 var _pending_after_confirm := Callable()
+## Present mode, while it is open.
+var present_view: PresentView
 
 
 func _ready() -> void:
@@ -101,6 +103,7 @@ func new_tab() -> EditorWorkspace:
 	workspaces.append(ws)
 	ws.title_changed.connect(_refresh_tabs)
 	ws.export_requested.connect(start_export)
+	ws.present_requested.connect(func(id): present(ws, id))
 	_select(workspaces.size() - 1)
 	return ws
 
@@ -167,6 +170,30 @@ func _refresh_tabs() -> void:
 		get_window().title = "Home – " + APP_NAME
 
 
+# --- Present mode -----------------------------------------------------------
+
+## Plays the prototype of `ws`'s active page over the whole window.
+func present(ws: EditorWorkspace, frame_id := "") -> void:
+	close_present()
+	ws.canvas.finish_path_session()
+	ws.canvas.end_text_edit()
+	present_view = PresentView.new()
+	add_child(present_view)
+	present_view.setup(ws.state, frame_id)
+	present_view.closed.connect(close_present)
+
+
+func close_present() -> void:
+	if present_view == null:
+		return
+	var view := present_view
+	present_view = null
+	remove_child(view)
+	view.queue_free()
+	if active():
+		active().canvas.grab_focus()
+
+
 # --- Commands and shortcuts -------------------------------------------------
 
 func run_command(command: String) -> void:
@@ -220,6 +247,8 @@ func handle_shortcut(event: InputEvent) -> bool:
 	var k := event as InputEventKey
 	if k == null:
 		return false
+	if present_view:
+		return present_view.handle_key(k) if k.pressed else true
 	if active() == null:
 		var cmd := Commands.for_event(k) if k.pressed else ""
 		if cmd in ["new", "open", "next_tab", "previous_tab", "quit", "quick_actions"]:
