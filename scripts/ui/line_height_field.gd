@@ -29,7 +29,9 @@ func _on_scrub_start() -> void:
 
 
 func _refresh_text() -> void:
-	if mixed:
+	if bound_name != "":
+		text = bound_name
+	elif mixed:
 		text = "Mixed"
 	elif unit == DesignNode.LINE_HEIGHT_AUTO:
 		text = "Auto"
@@ -43,7 +45,7 @@ func _commit_text() -> void:
 	if _scrubbing:
 		return
 	var source := text.strip_edges()
-	if source == "" or source == "Mixed":
+	if source == "" or source == "Mixed" or (bound_name != "" and source == bound_name):
 		_refresh_text()
 		return
 	if source.to_lower() == "auto":

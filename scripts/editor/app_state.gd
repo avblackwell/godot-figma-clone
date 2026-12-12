@@ -734,7 +734,7 @@ func apply_live(snap: Dictionary) -> void:
 func commit_props(action: String, before: Dictionary, after: Dictionary, already_applied := false, merge := false) -> void:
 	if before.is_empty() or before == after:
 		return
-	var kept := _keep_instance_geometry(before, after)
+	var kept := detach_edited_links(_keep_instance_geometry(before, after), before)
 	if kept != after:
 		after = kept
 		if already_applied:
@@ -1162,6 +1162,14 @@ func capture() -> Dictionary:
 ## reorder.
 func commit_structure(action: String, before: Dictionary) -> void:
 	var after := capture()
+	var detached := detach_edited_links(after["data"], before["data"])
+	if detached != after["data"]:
+		document.begin_batch()
+		for id in detached:
+			if detached[id] != after["data"][id]:
+				document.set_node_props(id, detached[id])
+		document.end_batch()
+		after = capture()
 	var do_ops := _diff_ops(before, after)
 	if do_ops.is_empty():
 		return
@@ -2421,6 +2429,496 @@ func _keep_cut_component_ids(copies: Array) -> void:
 	for c in copies:
 		if rename.has(c.id):
 			c.id = rename[c.id]
+
+
+# --- Styles and variables ---------------------------------------------------
+# The library (styles, collections, variables) changes as a whole: each edit
+# stores the library before and after. Layers keep the values of the styles
+# and variables they use, and the document writes them in again whenever the
+# library changes, so undoing a library edit puts those values back too.
+
+## Layers whose style or variable value was changed by hand stop using that
+## style or variable (as in other design tools): a fill edit detaches the fill
+## style, typing a width unbinds the width variable, and so on. A link stays
+## while the layer's value is still what the link gives it, so values that
+## change because a layer moved into another variable mode keep their links.
+## Returns `after` with the edited links removed.
+func detach_edited_links(after: Dictionary, before: Dictionary) -> Dictionary:
+	var out := after
+	for id in after:
+		if not before.has(id):
+			continue
+		var a: Dictionary = after[id]
+		if a == before[id] or not DesignLibrary.data_has_links(a):
+			continue
+		var d := _detached(a, before[id])
+		if d != a:
+			if out == after:
+				out = after.duplicate()
+			out[id] = d
+	return out
+
+
+func _detached(a: Dictionary, b: Dictionary) -> Dictionary:
+	var lib := document.library
+	var d := a.duplicate()
+	var ua := DesignLibrary.unresolved(a)
+	for sk in DesignLibrary.STYLE_KEYS:
+		var style := lib.get_style(str(a.get(sk, "")))
+		if style.is_empty() or a.get(sk) != b.get(sk):
+			continue
+		var given := DesignLibrary.unresolved(DesignLibrary.style_props(style, sk, a))
+		for k in given:
+			if k == "styles" or not a.has(k) or DesignDocument._same_value(a[k], b.get(k)):
+				continue
+			if not DesignDocument._same_value(ua[k], given[k]):
+				d[sk] = ""
+				break
+	var bound: Dictionary = a.get("bound_variables", {})
+	var kept := bound.duplicate()
+	for k in bound:
+		if not a.has(k) or DesignDocument._same_value(a[k], b.get(k)) or b.get("bound_variables", {}).get(k) != bound[k]:
+			continue
+		var value: Variant = document.resolve_for_data(a, str(bound[k]))
+		if value == null or not DesignDocument._same_value(a[k], DesignLibrary.prop_value(k, value)):
+			kept.erase(k)
+	if kept.size() != bound.size():
+		d["bound_variables"] = kept
+	for key in ["fills", "strokes"]:
+		var sa: Array = a.get(key, [])
+		var sb: Array = b.get(key, [])
+		var stack := []
+		var touched := false
+		for i in sa.size():
+			var p: Dictionary = sa[i]
+			var v := str(p.get("variable", ""))
+			if v != "" and i < sb.size() and str(sb[i].get("variable", "")) == v \
+					and (p.get("color") != sb[i].get("color") or not is_equal_approx(float(p.get("opacity", 1.0)), float(sb[i].get("opacity", 1.0)))):
+				var value: Variant = document.resolve_for_data(a, v)
+				var c := DesignLibrary.to_color(value) if value != null else Color.TRANSPARENT
+				if value == null or p.get("color") != c.to_html(false) or not is_equal_approx(float(p.get("opacity", 1.0)), c.a):
+					p = p.duplicate()
+					p.erase("variable")
+					touched = true
+			stack.append(p)
+		if touched:
+			d[key] = stack
+	return d if d != a else a
+
+
+## Records a library change (already applied with document.set_library()
+## when `already_applied`). With merge, edits under the same action name
+## fold into one step (colour drags).
+func commit_library(action: String, before: Dictionary, after: Dictionary, already_applied := false, merge := false) -> void:
+	if before == after:
+		return
+	undo_redo.create_action(action, UndoRedo.MERGE_ENDS if merge else UndoRedo.MERGE_DISABLE)
+	undo_redo.add_do_method(document.set_library.bind(after))
+	undo_redo.add_undo_method(document.set_library.bind(before))
+	undo_redo.commit_action(not already_applied)
+
+
+## Changes the library with fn(library) (a working copy) as one undo step.
+## Returns what fn returned.
+func edit_library(fn: Callable, action: String, merge := false) -> Variant:
+	var before := document.library.to_dict()
+	var work := DesignLibrary.new()
+	work.load_dict(before.duplicate(true))
+	var result: Variant = fn.call(work)
+	commit_library(action, before, work.to_dict(), false, merge)
+	return result
+
+
+## One undo step that changes the library and the given layers together.
+## `after_nodes` is applied after the new library, `before_nodes` before the
+## old one comes back.
+func _commit_library_and_layers(action: String, lib_before: Dictionary, lib_after: Dictionary, before_nodes: Dictionary, after_nodes: Dictionary) -> void:
+	after_nodes = _keep_instance_geometry(before_nodes, after_nodes)
+	undo_redo.create_action(action)
+	undo_redo.add_do_method(document.set_library.bind(lib_after))
+	undo_redo.add_do_method(on_page(_apply_snapshot.bind(after_nodes)))
+	undo_redo.add_undo_method(on_page(_apply_snapshot.bind(before_nodes)))
+	undo_redo.add_undo_method(document.set_library.bind(lib_before))
+	undo_redo.commit_action()
+
+
+# Styles
+
+## The style key of the selection for a paint key ("fills" or "strokes").
+static func style_key_for(prop_key: String) -> String:
+	match prop_key:
+		"strokes":
+			return "stroke_style_id"
+		"effects":
+			return "effect_style_id"
+		"text":
+			return "text_style_id"
+	return "fill_style_id"
+
+
+## A name for a new style of `kind` that no style uses yet.
+func next_style_name(kind: String) -> String:
+	var base: String = {DesignLibrary.KIND_PAINT: "Color", DesignLibrary.KIND_TEXT: "Text", DesignLibrary.KIND_EFFECT: "Effect"}.get(kind, "Style")
+	var taken := {}
+	for st in document.library.styles:
+		taken[st["name"]] = true
+	var i := 1
+	while taken.has("%s %d" % [base, i]):
+		i += 1
+	return "%s %d" % [base, i]
+
+
+## Makes a style from the first editable selected layer's values for
+## `style_key` and applies it to every editable selected layer, as one undo
+## step. With nothing selected, makes a style with default values. Returns the
+## new style's id.
+func create_style(style_key: String, style_name := "") -> String:
+	var kind := DesignLibrary.kind_for_key(style_key)
+	var ids := get_editable_ids()
+	if kind == DesignLibrary.KIND_TEXT:
+		ids = ids.filter(func(id): return document.get_node_by_id(id).type == DesignNode.TYPE_TEXT)
+	if style_name.strip_edges() == "":
+		style_name = next_style_name(kind)
+	var value: Variant
+	if ids.is_empty():
+		value = DesignLibrary.style_value_from(DesignNode.create(DesignNode.TYPE_TEXT if kind == DesignLibrary.KIND_TEXT else DesignNode.TYPE_RECT).to_dict(), kind, style_key)
+		if kind == DesignLibrary.KIND_EFFECT:
+			value = [DesignEffect.create()]
+	else:
+		value = DesignLibrary.style_value_from(document.get_node_by_id(ids[0]).to_dict(), kind, style_key)
+	var style := DesignLibrary.make_style(kind, style_name, value)
+	var lib_before := document.library.to_dict()
+	var lib_after := lib_before.duplicate(true)
+	lib_after["styles"].append(style)
+	if ids.is_empty():
+		commit_library("Create style", lib_before, lib_after)
+		return style["id"]
+	var before := snapshot(ids)
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		d.merge(DesignLibrary.style_props(style, style_key, d), true)
+		d[style_key] = style["id"]
+		after[id] = d
+	_commit_library_and_layers("Create style", lib_before, lib_after, before, after)
+	return style["id"]
+
+
+## Applies style `style_id` to the editable selected layers (for paint
+## styles, as their fills or strokes by `style_key`).
+func apply_style(style_id: String, style_key: String) -> void:
+	var style := document.library.get_style(style_id)
+	if style.is_empty():
+		return
+	var ids := get_editable_ids()
+	if style_key == "text_style_id":
+		ids = ids.filter(func(id): return document.get_node_by_id(id).type == DesignNode.TYPE_TEXT)
+	var before := snapshot(ids)
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		d.merge(DesignLibrary.style_props(style, style_key, d), true)
+		d[style_key] = style_id
+		after[id] = d
+	commit_props("Apply style", before, after)
+
+
+## Stops the editable selected layers from using their `style_key` style,
+## keeping its values.
+func detach_style(style_key: String) -> void:
+	var ids := get_editable_ids().filter(func(id): return str(document.get_node_by_id(id).get(style_key)) != "")
+	set_props(ids, {style_key: ""}, "Detach style")
+
+
+## Changes keys of style `style_id` ("name", "description" or "value").
+func update_style(style_id: String, changes: Dictionary, action := "Edit style", merge := false) -> void:
+	edit_library(func(lib: DesignLibrary):
+		for st in lib.styles:
+			if st["id"] == style_id:
+				for k in changes:
+					st[k] = DesignLibrary.normalize_style_value(st["kind"], changes[k]) if k == "value" else str(changes[k])
+	, action, merge)
+
+
+func delete_style(style_id: String) -> void:
+	edit_library(func(lib: DesignLibrary): lib.styles = lib.styles.filter(func(st): return st["id"] != style_id), "Delete style")
+
+
+func duplicate_style(style_id: String) -> String:
+	return edit_library(func(lib: DesignLibrary):
+		var st := lib.get_style(style_id)
+		if st.is_empty():
+			return ""
+		var copy: Dictionary = st.duplicate(true)
+		copy["id"] = DesignNode.generate_id()
+		copy["name"] = str(st["name"]) + " copy"
+		lib.styles.insert(lib.styles.find(st) + 1, copy)
+		return copy["id"], "Duplicate style")
+
+
+## Every layer (on every page) that uses style `style_id`, as {"page", "node"}.
+func get_style_users(style_id: String) -> Array:
+	var out := []
+	for page in document.pages:
+		for node in page.nodes:
+			for k in DesignLibrary.STYLE_KEYS:
+				if node.get(k) == style_id:
+					out.append({"page": page, "node": node})
+					break
+	return out
+
+
+# Variables
+
+func create_collection(collection_name := "") -> String:
+	return edit_library(func(lib: DesignLibrary):
+		var c := {"id": DesignNode.generate_id(), "name": collection_name if collection_name != "" else _next_name(lib.collections, "Collection"), "modes": [{"id": DesignNode.generate_id(), "name": "Mode 1"}]}
+		lib.collections.append(c)
+		return c["id"], "Create collection")
+
+
+static func _next_name(list: Array, base: String) -> String:
+	var taken := {}
+	for e in list:
+		taken[str(e["name"])] = true
+	if not taken.has(base):
+		return base
+	var i := 2
+	while taken.has("%s %d" % [base, i]):
+		i += 1
+	return "%s %d" % [base, i]
+
+
+func rename_collection(collection_id: String, new_name: String) -> void:
+	if new_name.strip_edges() == "":
+		return
+	edit_library(func(lib: DesignLibrary):
+		var c := lib.get_collection(collection_id)
+		if not c.is_empty():
+			c["name"] = new_name.strip_edges(), "Rename collection")
+
+
+## Deletes a collection and its variables.
+func delete_collection(collection_id: String) -> void:
+	edit_library(func(lib: DesignLibrary):
+		lib.collections = lib.collections.filter(func(c): return c["id"] != collection_id)
+		lib.variables = lib.variables.filter(func(v): return v["collection"] != collection_id), "Delete collection")
+
+
+## Adds a mode to a collection, starting with the values of its first mode.
+## Returns the mode id.
+func add_mode(collection_id: String, mode_name := "") -> String:
+	return edit_library(func(lib: DesignLibrary):
+		var c := lib.get_collection(collection_id)
+		if c.is_empty():
+			return ""
+		var id := DesignNode.generate_id()
+		var first := str(c["modes"][0]["id"])
+		c["modes"].append({"id": id, "name": mode_name if mode_name != "" else _next_name(c["modes"], "Mode %d" % (c["modes"].size() + 1))})
+		for v in lib.variables_in(collection_id):
+			var values: Dictionary = v["values"]
+			var start: Variant = values.get(first, DesignLibrary.default_value(v["type"]))
+			values[id] = start.duplicate() if start is Dictionary else start
+		return id, "Add mode")
+
+
+func rename_mode(collection_id: String, mode_id: String, new_name: String) -> void:
+	if new_name.strip_edges() == "":
+		return
+	edit_library(func(lib: DesignLibrary):
+		var c := lib.get_collection(collection_id)
+		for m in c.get("modes", []):
+			if m["id"] == mode_id:
+				m["name"] = new_name.strip_edges(), "Rename mode")
+
+
+## Deletes a mode (a collection always keeps at least one). Layers set to it
+## go back to the default mode.
+func delete_mode(collection_id: String, mode_id: String) -> void:
+	var c := document.library.get_collection(collection_id)
+	if c.is_empty() or c["modes"].size() <= 1:
+		return
+	edit_library(func(lib: DesignLibrary):
+		var col := lib.get_collection(collection_id)
+		col["modes"] = col["modes"].filter(func(m): return m["id"] != mode_id)
+		for v in lib.variables_in(collection_id):
+			v["values"].erase(mode_id), "Delete mode")
+
+
+## Makes the mode the collection's default by moving it first.
+func make_default_mode(collection_id: String, mode_id: String) -> void:
+	edit_library(func(lib: DesignLibrary):
+		var col := lib.get_collection(collection_id)
+		var m: Array = col.get("modes", []).filter(func(x): return x["id"] == mode_id)
+		if m.is_empty():
+			return
+		col["modes"].erase(m[0])
+		col["modes"].insert(0, m[0]), "Change default mode")
+
+
+## Creates a variable of `type` in a collection with `value` in every mode
+## (the type's default when null). Returns its id.
+func create_variable(collection_id: String, type: String, variable_name := "", value: Variant = null) -> String:
+	return edit_library(func(lib: DesignLibrary):
+		var c := lib.get_collection(collection_id)
+		if c.is_empty() or not DesignLibrary.TYPES.has(type):
+			return ""
+		var values := {}
+		for m in c["modes"]:
+			values[m["id"]] = DesignLibrary.clean_value(type, value if value != null else DesignLibrary.default_value(type))
+		var v := {"id": DesignNode.generate_id(), "collection": collection_id, "type": type, "description": "",
+			"name": variable_name if variable_name != "" else _next_name(lib.variables_in(collection_id), DesignLibrary.type_label(type).to_lower()),
+			"values": values}
+		lib.variables.append(v)
+		return v["id"], "Create variable")
+
+
+## Sets a variable's value in one mode (`value` may be {"alias": id}).
+## Aliases that would loop are refused.
+func set_variable_value(variable_id: String, mode_id: String, value: Variant, merge := false) -> void:
+	var v := document.library.get_variable(variable_id)
+	if v.is_empty():
+		return
+	if value is Dictionary and value.has("alias"):
+		var target := document.library.get_variable(str(value["alias"]))
+		if target.is_empty() or target["type"] != v["type"] or document.library.alias_loops(variable_id, target["id"]):
+			return
+	edit_library(func(lib: DesignLibrary):
+		var w := lib.get_variable(variable_id)
+		w["values"][mode_id] = DesignLibrary.clean_value(w["type"], value), "Change variable value", merge)
+
+
+## Changes "name" or "description" of a variable.
+func update_variable(variable_id: String, changes: Dictionary, action := "Edit variable") -> void:
+	edit_library(func(lib: DesignLibrary):
+		var w := lib.get_variable(variable_id)
+		for k in changes:
+			if k in ["name", "description"]:
+				w[k] = str(changes[k]), action)
+
+
+func delete_variable(variable_id: String) -> void:
+	edit_library(func(lib: DesignLibrary): lib.variables = lib.variables.filter(func(v): return v["id"] != variable_id), "Delete variable")
+
+
+func duplicate_variable(variable_id: String) -> String:
+	return edit_library(func(lib: DesignLibrary):
+		var v := lib.get_variable(variable_id)
+		if v.is_empty():
+			return ""
+		var copy: Dictionary = v.duplicate(true)
+		copy["id"] = DesignNode.generate_id()
+		copy["name"] = str(v["name"]) + " copy"
+		lib.variables.insert(lib.variables.find(v) + 1, copy)
+		return copy["id"], "Duplicate variable")
+
+
+## Binds variable `variable_id` to property `key` of the editable selected
+## layers (properties the layer cannot take are left alone). Text bound to
+## a width or height stops sizing itself on that axis.
+func bind_variable(key: String, variable_id: String) -> void:
+	var v := document.library.get_variable(variable_id)
+	if v.is_empty() or v["type"] != DesignLibrary.type_for_key(key):
+		return
+	var before := snapshot(get_editable_ids())
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		if not d.has(key):
+			continue
+		var bound: Dictionary = d.get("bound_variables", {}).duplicate()
+		bound[key] = variable_id
+		d["bound_variables"] = bound
+		if d["type"] == DesignNode.TYPE_TEXT and (key == "width" or key == "height"):
+			d["text_resize"] = DesignNode.RESIZE_FIXED if key == "height" or d["text_resize"] == DesignNode.RESIZE_FIXED else DesignNode.RESIZE_AUTO_HEIGHT
+		if key in ["width", "height"]:
+			d["layout_sizing_" + ("h" if key == "width" else "v")] = DesignNode.SIZING_FIXED
+		after[id] = d
+	commit_props("Apply variable", before, after)
+
+
+## Removes the variable bound to `key` from the selected layers, keeping
+## the value it gave them.
+func unbind_variable(key: String) -> void:
+	var before := snapshot(get_editable_ids())
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		var bound: Dictionary = d.get("bound_variables", {}).duplicate()
+		if bound.erase(key):
+			d["bound_variables"] = bound
+			after[id] = d
+	for id in before.keys():
+		if not after.has(id):
+			before.erase(id)
+	commit_props("Detach variable", before, after)
+
+
+## Binds a colour variable to paint `index` of the "fills" or "strokes"
+## stacks (the paint becomes solid), or unbinds it when `variable_id` is "".
+func bind_paint_variable(key: String, index: int, variable_id: String) -> void:
+	if variable_id != "" and document.library.get_variable(variable_id).get("type") != DesignLibrary.TYPE_COLOR:
+		return
+	var style_key := style_key_for(key)
+	var before := snapshot(get_editable_ids())
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		var stack: Array = d.get(key, []).duplicate(true)
+		if index < 0 or index >= stack.size():
+			if variable_id == "" or index >= 0:
+				continue
+			stack.append(Paint.solid(Color.WHITE))
+			index = stack.size() - 1
+		var p: Dictionary = stack[index]
+		if variable_id == "":
+			p.erase("variable")
+		else:
+			if p.get("type") != Paint.SOLID:
+				p = Paint.convert_to(p, Paint.SOLID)
+			p["variable"] = variable_id
+		stack[index] = p
+		d = with_paints(d, key, stack)
+		d[style_key] = ""
+		after[id] = d
+	for id in before.keys():
+		if not after.has(id):
+			before.erase(id)
+	commit_props("Apply variable" if variable_id != "" else "Detach variable", before, after)
+
+
+## Sets the mode the selected layers use for a collection ("" goes back to
+## the mode they inherit).
+func set_variable_mode(collection_id: String, mode_id: String) -> void:
+	var before := snapshot(get_editable_ids())
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		var modes: Dictionary = d.get("variable_modes", {}).duplicate()
+		if mode_id == "":
+			modes.erase(collection_id)
+		else:
+			modes[collection_id] = mode_id
+		d["variable_modes"] = modes
+		after[id] = d
+	commit_props("Change variable mode", before, after)
+
+
+## Sets the mode the open page uses for a collection ("" for the default).
+func set_page_variable_mode(collection_id: String, mode_id: String) -> void:
+	var page := document.current_page
+	var before := page.variable_modes.duplicate()
+	var after := before.duplicate()
+	if mode_id == "":
+		after.erase(collection_id)
+	else:
+		after[collection_id] = mode_id
+	if before == after:
+		return
+	undo_redo.create_action("Change variable mode")
+	undo_redo.add_do_method(on_page(document.set_page_variable_modes.bind(page.id, after)))
+	undo_redo.add_undo_method(on_page(document.set_page_variable_modes.bind(page.id, before)))
+	undo_redo.commit_action()
 
 
 # --- Variants and component properties ---------------------------------------

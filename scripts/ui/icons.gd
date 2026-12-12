@@ -487,6 +487,46 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			for row in [[4.0, 10.0], [8.0, 5.0], [12.0, 9.0]]:
 				ci.draw_line(p.call(2.5, row[0]), p.call(13.5, row[0]), color, 0.9 * s, true)
 				ci.draw_circle(p.call(row[1], row[0]), 1.6 * s, color)
+		"styles":
+			# Four dots in a square: reusable styles.
+			for c in [Vector2(5, 5), Vector2(11, 5), Vector2(5, 11), Vector2(11, 11)]:
+				ci.draw_circle(p.call(c.x, c.y), 1.6 * s, color)
+		"variable":
+			# A hexagon with a dot: a variable.
+			var hexv := DesignNode.regular_vertices(false, 6, 1.0)
+			var ring := PackedVector2Array()
+			for v in hexv:
+				ring.append(p.call(8, 8) + Vector2(v.y, v.x) * 5.6 * s)
+			ring.append(ring[0])
+			ci.draw_polyline(ring, color, w, true)
+			ci.draw_circle(p.call(8, 8), 1.4 * s, color)
+		"variable_modes":
+			# A circle split into a filled and an empty half.
+			ci.draw_arc(p.call(8, 8), 5.5 * s, 0.0, TAU, 32, color, w, true)
+			var half := PackedVector2Array()
+			for i in 17:
+				var a := PI * 0.5 + PI * i / 16.0
+				half.append(p.call(8, 8) + Vector2(cos(a), sin(a)) * 5.5 * s)
+			ci.draw_colored_polygon(half, color)
+		"var_color":
+			ci.draw_circle(p.call(8, 8), 4.5 * s, color)
+		"var_number":
+			ci.draw_line(p.call(6.5, 3), p.call(5.5, 13), color, w, true)
+			ci.draw_line(p.call(10.5, 3), p.call(9.5, 13), color, w, true)
+			ci.draw_line(p.call(3, 6.2), p.call(13, 6.2), color, w, true)
+			ci.draw_line(p.call(3, 9.8), p.call(13, 9.8), color, w, true)
+		"var_string":
+			ci.draw_line(p.call(3.5, 3.5), p.call(12.5, 3.5), color, w, true)
+			ci.draw_line(p.call(8, 3.5), p.call(8, 13), color, w, true)
+		"var_boolean":
+			_stroke_round(ci, Rect2(p.call(2, 4.5), Vector2(12, 7) * s), color, w)
+			ci.draw_circle(p.call(10.5, 8), 2.0 * s, color)
+		"style_text":
+			icon = "txt:Ag"
+			draw(ci, icon, rect, color)
+		"style_effect":
+			ci.draw_rect(Rect2(p.call(4.5, 4.5), Vector2(9, 9) * s), Color(color, color.a * 0.35))
+			_stroke_rect(ci, Rect2(p.call(2.5, 2.5), Vector2(9, 9) * s), color, w)
 		_:
 			if icon.begins_with("txt:"):
 				# A short text label in place of a drawn icon ("txt:Aa").

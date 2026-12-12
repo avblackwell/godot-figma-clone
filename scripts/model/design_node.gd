@@ -344,6 +344,16 @@ var mask_type := MASK_ALPHA
 var export_settings: Array = []
 ## Shadows and blurs, top row first (see DesignEffect).
 var effects: Array = []
+## Styles this layer uses (see DesignLibrary), or "".
+var fill_style_id := ""
+var stroke_style_id := ""
+var text_style_id := ""
+var effect_style_id := ""
+## Property key -> id of the variable bound to it (see DesignLibrary.BINDABLE).
+var bound_variables := {}
+## Collection id -> mode id: the variable modes this layer and everything
+## inside it use, where they differ from the parent's.
+var variable_modes := {}
 
 # Text layers only.
 var text := ""
@@ -1279,6 +1289,12 @@ func to_dict() -> Dictionary:
 		"component_id": component_id,
 		"source_id": source_id,
 		"overrides": overrides.duplicate(),
+		"fill_style_id": fill_style_id,
+		"stroke_style_id": stroke_style_id,
+		"text_style_id": text_style_id,
+		"effect_style_id": effect_style_id,
+		"bound_variables": bound_variables.duplicate(),
+		"variable_modes": variable_modes.duplicate(),
 		"component_props": component_props.duplicate(true),
 		"prop_refs": prop_refs.duplicate(),
 		"prop_values": prop_values.duplicate(),
@@ -1458,6 +1474,13 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 			for k in data["overrides"]:
 				if not overrides.has(str(k)):
 					overrides.append(str(k))
+	for key in DesignLibrary.STYLE_KEYS:
+		if data.has(key):
+			set(key, str(data[key]) if data[key] != null else "")
+	if data.has("bound_variables"):
+		bound_variables = _string_map(data["bound_variables"], DesignLibrary.BINDABLE.keys())
+	if data.has("variable_modes"):
+		variable_modes = _string_map(data["variable_modes"])
 	if data.has("component_props"):
 		component_props = _sanitize_props(data["component_props"])
 	if data.has("prop_refs"):
@@ -1515,6 +1538,31 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 			name = name_for_text(text)
 		if TEXT_LAYOUT_KEYS.any(func(k): return data.has(k)):
 			fit_text()
+
+
+## A String -> String copy of `raw` (only `allowed` keys when given).
+static func _string_map(raw: Variant, allowed: Array = []) -> Dictionary:
+	var out := {}
+	if raw is Dictionary:
+		for k in raw:
+			if raw[k] == null or str(raw[k]) == "":
+				continue
+			if allowed.is_empty() or allowed.has(str(k)):
+				out[str(k)] = str(raw[k])
+	return out
+
+
+## True when the layer uses a style or a variable.
+func has_links() -> bool:
+	if fill_style_id != "" or stroke_style_id != "" or text_style_id != "" or effect_style_id != "":
+		return true
+	if not bound_variables.is_empty():
+		return true
+	for stack in [fills, strokes]:
+		for p in stack:
+			if str(p.get("variable", "")) != "":
+				return true
+	return false
 
 
 ## Component property definitions read from a file or a snapshot, with bad

@@ -12,6 +12,9 @@ var background := DesignDocument.DEFAULT_BACKGROUND
 ## Export settings for the whole page (the Export section with nothing
 ## selected). See DesignExporter.make_setting().
 var export_settings: Array = []
+## Collection id -> mode id: the variable modes this page uses where they
+## differ from each collection's default (see DesignLibrary).
+var variable_modes := {}
 ## id -> DesignNode for this page.
 var by_id := {}
 ## Last canvas view on this page. Editor state, not saved to the file.
@@ -36,6 +39,7 @@ func to_dict() -> Dictionary:
 		"name": name,
 		"background": background.to_html(true),
 		"exports": export_settings.duplicate(true),
+		"variable_modes": variable_modes.duplicate(),
 		"nodes": node_dicts,
 	}
 
@@ -51,6 +55,7 @@ static func from_dict(data: Dictionary, taken: Dictionary) -> DesignPage:
 	page.name = str(data.get("name", ""))
 	page.background = DesignNode.parse_color(data.get("background", ""), DesignDocument.DEFAULT_BACKGROUND)
 	page.export_settings = DesignExporter.normalize_settings(data.get("exports", []))
+	page.variable_modes = DesignNode._string_map(data.get("variable_modes", {}))
 	var raw: Variant = data.get("nodes", [])
 	var renamed := {}
 	if raw is Array:
@@ -80,6 +85,7 @@ func duplicate_page(new_name: String) -> DesignPage:
 	var copy := DesignPage.create(new_name)
 	copy.background = background
 	copy.export_settings = export_settings.duplicate(true)
+	copy.variable_modes = variable_modes.duplicate()
 	var new_ids := {}
 	for node in nodes:
 		var n := node.clone_with_new_id()
