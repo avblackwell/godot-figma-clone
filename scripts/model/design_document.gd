@@ -28,6 +28,8 @@ signal current_page_changed
 ## Emitted just before another page is opened (lets the canvas finish
 ## editing text on the page being left).
 signal current_page_changing
+## Styles, variables, collections or modes changed (see DesignLibrary).
+signal library_changed
 ## The layer list was replaced as a whole (new, open, or switching pages).
 signal reset
 ## Emitted after any of the above.
@@ -73,6 +75,11 @@ var images := {}
 ## Layers being dragged around inside an auto layout frame: they keep their
 ## place in the flow, but auto layout leaves their position to the drag.
 var layout_floating := {}
+## Local styles and variables (see DesignLibrary).
+var library := DesignLibrary.new()
+## While true, set_node_props() writes every style and variable value into
+## the layer, even over values the same call changes (see _link_props()).
+var _force_links := false
 var _textures := {}
 var _image_sizes := {}
 
@@ -116,6 +123,10 @@ func add_node(node: DesignNode, index := -1) -> void:
 		index = nodes.size()
 	nodes.insert(index, node)
 	_by_id[node.id] = node
+	if node.has_links():
+		var linked := _link_props(node, {}, true)
+		if not linked.is_empty():
+			node.apply_dict(linked, false)
 	node_added.emit(node)
 	_refit_groups_from(node.parent_id)
 	changed.emit()
@@ -142,10 +153,16 @@ func set_node_props(id: String, props: Dictionary) -> void:
 		return
 	var old_parent := node.parent_id
 	var tracked := node.is_instance() or node.source_id != ""
-	var old_data := node.to_dict() if tracked else {}
+	var old_data := node.to_dict() if tracked or node.has_links() or DesignLibrary.data_has_links(props) or props.has("variable_modes") else {}
 	node.apply_dict(props, false)
 	if node.parent_id != old_parent and not _is_valid_parent(node, node.parent_id):
 		node.parent_id = old_parent
+	var modes_moved: bool = node.parent_id != old_parent or (props.has("variable_modes") and old_data.get("variable_modes", {}) != node.variable_modes)
+	if node.has_links():
+		var relinked := DesignLibrary.link_signature(old_data) != DesignLibrary.link_signature(node.to_dict())
+		var linked := _link_props(node, _explicit_keys(props, old_data), _force_links or relinked)
+		if not linked.is_empty():
+			node.apply_dict(linked, false)
 	if tracked:
 		_track_overrides(node, props, old_data)
 	node_changed.emit(id)
@@ -161,6 +178,8 @@ func set_node_props(id: String, props: Dictionary) -> void:
 	if node.parent_id != old_parent:
 		_after_change(old_parent)
 	_after_change(id)
+	if modes_moved and not library.variables.is_empty():
+		refresh_links(get_descendant_ids(id))
 
 
 # --- Hierarchy --------------------------------------------------------------
@@ -530,6 +549,8 @@ func next_name(node_type: String, label := "") -> String:
 func clear() -> void:
 	current_page = DesignPage.create(PAGE_LABEL + " 1")
 	pages = [current_page]
+	library = DesignLibrary.new()
+	library_changed.emit()
 	pages_changed.emit()
 	current_page_changed.emit()
 	_clear_images()
@@ -653,6 +674,7 @@ func to_dict() -> Dictionary:
 		"current_page": current_page.id,
 		"pages": page_dicts,
 		"images": encode_images(used_image_hashes(get_all_nodes())),
+		"library": library.to_dict(),
 	}
 
 
@@ -694,6 +716,8 @@ func load_dict(data: Variant) -> Error:
 	if new_pages.is_empty():
 		new_pages.append(DesignPage.create(PAGE_LABEL + " 1"))
 	pages = new_pages
+	library = DesignLibrary.new()
+	library.load_dict(data.get("library", {}))
 	_clear_images()
 	if raw_images is Dictionary:
 		add_encoded_images(raw_images)
@@ -706,8 +730,10 @@ func load_dict(data: Variant) -> Error:
 		if page.id == saved_current:
 			current_page = page
 	set_block_signals(true)
+	refresh_all_links()
 	sync_all_components()
 	set_block_signals(false)
+	library_changed.emit()
 	pages_changed.emit()
 	current_page_changed.emit()
 	reset.emit()
@@ -997,11 +1023,14 @@ func queue_component_sync(component_id: String) -> void:
 	if _syncing or _batch > 0:
 		return
 	_syncing = true
+	var was_forcing := _force_links
+	_force_links = true
 	var guard := 0
 	while not _sync_queue.is_empty() and guard < 500:
 		_sync_component(_sync_queue.pop_front())
 		guard += 1
 	_sync_queue.clear()
+	_force_links = was_forcing
 	_syncing = false
 
 
@@ -1107,7 +1136,9 @@ func _set_if_different(node: DesignNode, data: Dictionary) -> void:
 	var now := node.to_dict()
 	var scratch := DesignNode.from_dict(now)
 	scratch.apply_dict(data, false)
-	if scratch.to_dict() != now:
+	# Values that come from variables may differ (the instance can use
+	# another mode); the bindings are what has to match.
+	if DesignLibrary.unresolved(scratch.to_dict()) != DesignLibrary.unresolved(now):
 		set_node_props(node.id, data)
 
 
@@ -1164,12 +1195,149 @@ func _track_overrides(node: DesignNode, props: Dictionary, old_data: Dictionary)
 	var changed_keys := keys.filter(func(k): return old_data.get(k) != now.get(k))
 	if changed_keys.is_empty():
 		return
-	var main_data := get_source_data(node)
+	var main_data := DesignLibrary.unresolved(get_source_data(node))
 	if main_data.is_empty():
 		return
+	now = DesignLibrary.unresolved(now)
 	for k in changed_keys:
 		var differs: bool = now.get(k) != main_data.get(k)
 		if differs and not node.overrides.has(k):
 			node.overrides.append(k)
 		elif not differs:
 			node.overrides.erase(k)
+
+
+# --- Styles and variables ---------------------------------------------------
+# Layers keep the values of the styles and variables they use in their own
+# properties (see DesignLibrary). These methods write those values in: when
+# a layer's links change (set_node_props), when it is added, and for every
+# layer when the library or a mode changes.
+
+## Replaces the library (styles, collections and variables) with `data` from
+## DesignLibrary.to_dict(), and updates every layer that uses it.
+func set_library(data: Dictionary) -> void:
+	library.load_dict(data)
+	refresh_all_links()
+	library_changed.emit()
+	changed.emit()
+
+
+## Sets the variable modes of page `page_id` (collection id -> mode id).
+func set_page_variable_modes(page_id: String, modes: Dictionary) -> void:
+	var page := get_page(page_id)
+	if page == null or page.variable_modes == modes:
+		return
+	page.variable_modes = modes.duplicate()
+	with_page_signals(page, func(): refresh_links(page.nodes.map(func(n): return n.id)))
+	library_changed.emit()
+	changed.emit()
+
+
+## Like with_page(), but listeners hear about changes on the active page.
+func with_page_signals(page: DesignPage, fn: Callable) -> Variant:
+	if page == current_page:
+		return fn.call()
+	return with_page(page, fn)
+
+
+## Writes style and variable values into every layer of every page.
+func refresh_all_links() -> void:
+	for page in pages:
+		with_page_signals(page, func(): refresh_links(page.nodes.map(func(n): return n.id)))
+
+
+## Writes style and variable values into the layers `ids` of the active page.
+func refresh_links(ids: Array) -> void:
+	var was := _force_links
+	_force_links = true
+	begin_batch()
+	for id in ids:
+		var node := get_node_by_id(id)
+		if node == null or not node.has_links():
+			continue
+		var linked := _link_props(node, {}, true)
+		if not linked.is_empty():
+			set_node_props(id, linked)
+	end_batch()
+	_force_links = was
+
+
+## The mode of collection `collection_id` that `node` (on the active page)
+## sees: its own, its nearest ancestor's, its page's, or "" for the default.
+func mode_for(node: DesignNode, collection_id: String) -> String:
+	var current := node
+	var guard := 0
+	while current != null and guard < 1000:
+		if current.variable_modes.has(collection_id):
+			return str(current.variable_modes[collection_id])
+		current = get_parent(current)
+		guard += 1
+	return str(current_page.variable_modes.get(collection_id, ""))
+
+
+## Value of variable `variable_id` as `node` sees it, or null.
+func resolve_for(node: DesignNode, variable_id: String) -> Variant:
+	return library.resolve(variable_id, func(c): return mode_for(node, c))
+
+
+## Keys of `props` that change the layer's own value (the layer is being
+## edited by hand, so the link gives way until the edit is committed, which
+## detaches it; see AppState.commit_props()).
+static func _explicit_keys(props: Dictionary, old_data: Dictionary) -> Dictionary:
+	var out := {}
+	for k in props:
+		if old_data.has(k) and props[k] != old_data[k]:
+			out[k] = true
+	return out
+
+
+## Properties that bring `node` in line with its styles and variables,
+## leaving out keys in `skip` unless `force`. Only values that differ.
+func _link_props(node: DesignNode, skip: Dictionary, force: bool) -> Dictionary:
+	var data := node.to_dict()
+	var props := {}
+	for style_key in DesignLibrary.STYLE_KEYS:
+		var style := library.get_style(str(data[style_key]))
+		if style.is_empty() or style["kind"] != DesignLibrary.kind_for_key(style_key):
+			continue
+		if style_key == "text_style_id" and node.type != DesignNode.TYPE_TEXT:
+			continue
+		props.merge(DesignLibrary.style_props(style, style_key, data), true)
+	for key in ["fills", "strokes"]:
+		var stack: Array = props.get(key, data[key])
+		var resolved := []
+		var touched := false
+		for p in stack:
+			var v := str(p.get("variable", ""))
+			var value: Variant = resolve_for(node, v) if v != "" else null
+			if value == null:
+				resolved.append(p)
+				continue
+			var c := DesignLibrary.to_color(value)
+			var q: Dictionary = p.duplicate()
+			q["color"] = c.to_html(false)
+			q["opacity"] = c.a
+			resolved.append(q)
+			touched = true
+		if touched:
+			props[key] = resolved
+	for key in node.bound_variables:
+		var value: Variant = resolve_for(node, str(node.bound_variables[key]))
+		if value == null or library.get_variable(str(node.bound_variables[key]))["type"] != DesignLibrary.type_for_key(key):
+			continue
+		props[key] = DesignLibrary.prop_value(key, value)
+		if key == "line_height":
+			props["line_height_unit"] = DesignNode.LINE_HEIGHT_PX
+	var out := {}
+	for k in props:
+		if not force and skip.has(k):
+			continue
+		if not data.has(k) or not _same_value(data[k], props[k]):
+			out[k] = props[k]
+	return out
+
+
+static func _same_value(a: Variant, b: Variant) -> bool:
+	if (a is float or a is int) and (b is float or b is int):
+		return is_equal_approx(float(a), float(b))
+	return a == b

@@ -221,6 +221,9 @@ static func normalize(raw: Variant) -> Dictionary:
 	}
 	if type == SOLID:
 		out["color"] = to_color(raw.get("color", "000000")).to_html(false)
+		# A colour variable bound to this paint (see DesignLibrary).
+		if raw.get("variable") != null and str(raw.get("variable", "")) != "":
+			out["variable"] = str(raw["variable"])
 		return out
 	if type == IMAGE:
 		var mode := str(raw.get("mode", ImagePaint.MODE_FILL))
