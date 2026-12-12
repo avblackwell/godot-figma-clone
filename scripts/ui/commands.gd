@@ -69,6 +69,9 @@ static func table() -> Dictionary:
 			"tool_ellipse": ["Ellipse", KEY_O],
 			"tool_line": ["Line", KEY_L],
 			"tool_frame": ["Frame", KEY_F],
+			"add_page": ["Add page", 0],
+			"previous_page": ["Previous page", KEY_PAGEUP],
+			"next_page": ["Next page", KEY_PAGEDOWN],
 		}
 	return _table
 
@@ -205,6 +208,10 @@ static func for_event(k: InputEventKey) -> String:
 			return "select_parent" if shift else "select_children"
 		KEY_DELETE, KEY_BACKSPACE:
 			return "delete"
+		KEY_PAGEUP:
+			return "previous_page"
+		KEY_PAGEDOWN:
+			return "next_page"
 		KEY_ESCAPE:
 			return "deselect"
 		KEY_1:

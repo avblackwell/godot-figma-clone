@@ -4,6 +4,9 @@ extends Node
 ## tool, undo history, clipboard and file path.
 ##
 ## Every user edit goes through this class so it lands in the undo history.
+## Edits to layers are recorded against the page they were made on: undoing
+## one while another page is open switches back to that page first. New undo
+## steps that touch layers should wrap their callables with on_page().
 ## Live interactions (dragging, scrubbing, colour picking) change the document
 ## directly while the pointer moves and then call commit_props() or
 ## commit_live_insert() once with the before/after state.
@@ -26,6 +29,8 @@ var last_shape_tool: int = Tool.RECT
 var file_path := ""
 var _saved_version := 0
 var _clipboard := ""
+## Page id -> the selection that page had when it was last left.
+var _page_selection := {}
 
 
 func _init() -> void:
@@ -157,6 +162,7 @@ func get_document_title() -> String:
 
 
 func new_document() -> void:
+	_page_selection.clear()
 	document.clear()
 	_reset_history("")
 
@@ -165,6 +171,7 @@ func open_file(path: String) -> Error:
 	var err := document.load_from_file(path)
 	if err != OK:
 		return err
+	_page_selection.clear()
 	_reset_history(path)
 	return OK
 
@@ -460,8 +467,8 @@ func commit_props(action: String, before: Dictionary, after: Dictionary, already
 	if before.is_empty() or before == after:
 		return
 	undo_redo.create_action(action, UndoRedo.MERGE_ENDS if merge else UndoRedo.MERGE_DISABLE)
-	undo_redo.add_do_method(_apply_snapshot.bind(after))
-	undo_redo.add_undo_method(_apply_snapshot.bind(before))
+	undo_redo.add_do_method(on_page(_apply_snapshot.bind(after)))
+	undo_redo.add_undo_method(on_page(_apply_snapshot.bind(before)))
 	undo_redo.commit_action(not already_applied)
 
 
@@ -511,8 +518,8 @@ func _commit_insert(action: String, entries: Array, execute: bool) -> void:
 		return
 	var ids := entries.map(func(e): return e["data"]["id"])
 	undo_redo.create_action(action)
-	undo_redo.add_do_method(_insert_entries.bind(entries))
-	undo_redo.add_undo_method(_remove_ids.bind(ids))
+	undo_redo.add_do_method(on_page(_insert_entries.bind(entries)))
+	undo_redo.add_undo_method(on_page(_remove_ids.bind(ids)))
 	undo_redo.commit_action(execute)
 
 
@@ -649,9 +656,126 @@ func set_background(color: Color, before: Color, already_applied := false) -> vo
 	if color == before:
 		return
 	undo_redo.create_action("Change background")
-	undo_redo.add_do_method(document.set_background.bind(color))
-	undo_redo.add_undo_method(document.set_background.bind(before))
+	undo_redo.add_do_method(on_page(document.set_background.bind(color)))
+	undo_redo.add_undo_method(on_page(document.set_background.bind(before)))
 	undo_redo.commit_action(not already_applied)
+
+
+# --- Pages ------------------------------------------------------------------
+
+## Wraps an undo/redo callable so it runs on the page that is active now,
+## switching back to that page first if needed.
+func on_page(callable: Callable) -> Callable:
+	return _run_on_page.bind(document.current_page.id, callable)
+
+
+func _run_on_page(page_id: String, callable: Callable) -> void:
+	switch_page(page_id)
+	callable.call()
+
+
+## Opens another page, remembering this page's selection and restoring the
+## other page's. Not an undo step.
+func switch_page(id: String) -> void:
+	if document.get_page(id) == null or document.current_page.id == id:
+		return
+	_page_selection[document.current_page.id] = selection.duplicate()
+	document.set_current_page(id)
+	set_selection(_page_selection.get(id, []))
+
+
+func switch_page_by_offset(offset: int) -> void:
+	var index := document.page_index_of(document.current_page.id) + offset
+	if index >= 0 and index < document.get_page_count():
+		switch_page(document.pages[index].id)
+
+
+## Adds an empty page after the last one and opens it. Returns its id.
+func add_page() -> String:
+	var page := DesignPage.create(document.next_page_name())
+	_commit_add_page(page, document.get_page_count(), "Add page")
+	return page.id
+
+
+## Copies a page and all its layers (with new ids) right after it, and opens
+## the copy. Returns the copy's id.
+func duplicate_page(id: String) -> String:
+	var source := document.get_page(id)
+	if source == null:
+		return ""
+	var copy := source.duplicate_page(source.name + " copy")
+	_commit_add_page(copy, document.page_index_of(id) + 1, "Duplicate page")
+	return copy.id
+
+
+func _commit_add_page(page: DesignPage, index: int, action: String) -> void:
+	var previous := document.current_page.id
+	undo_redo.create_action(action)
+	undo_redo.add_do_method(_insert_page.bind(page, index))
+	undo_redo.add_undo_method(_remove_page.bind(page.id, previous))
+	undo_redo.commit_action()
+
+
+## Deletes a page and its layers. The only page cannot be deleted.
+func delete_page(id: String) -> void:
+	var page := document.get_page(id)
+	if page == null or document.get_page_count() <= 1:
+		return
+	var index := document.page_index_of(id)
+	var previous := document.current_page.id
+	# Opening the neighbour first keeps "where am I" obvious after a delete.
+	var show := previous
+	if previous == id:
+		show = document.pages[index + 1 if index + 1 < document.get_page_count() else index - 1].id
+	undo_redo.create_action("Delete page")
+	undo_redo.add_do_method(_remove_page.bind(id, show))
+	undo_redo.add_undo_method(_insert_page.bind(page, index, previous))
+	undo_redo.commit_action()
+
+
+func rename_page(id: String, new_name: String) -> void:
+	var page := document.get_page(id)
+	new_name = new_name.strip_edges()
+	if page == null or new_name == "" or page.name == new_name:
+		return
+	undo_redo.create_action("Rename page")
+	undo_redo.add_do_method(document.set_page_name.bind(id, new_name))
+	undo_redo.add_undo_method(document.set_page_name.bind(id, page.name))
+	undo_redo.commit_action()
+
+
+func set_page_order(new_order: Array) -> void:
+	var old_order := document.get_page_order()
+	if old_order == new_order:
+		return
+	undo_redo.create_action("Reorder pages")
+	undo_redo.add_do_method(document.set_page_order.bind(new_order))
+	undo_redo.add_undo_method(document.set_page_order.bind(old_order))
+	undo_redo.commit_action()
+
+
+## Moves page `id` to `index` in the list (counted before the move).
+func move_page(id: String, index: int) -> void:
+	var order := document.get_page_order()
+	var from := order.find(id)
+	if from < 0:
+		return
+	order.remove_at(from)
+	if index > from:
+		index -= 1
+	order.insert(clampi(index, 0, order.size()), id)
+	set_page_order(order)
+
+
+func _insert_page(page: DesignPage, index: int, show := "") -> void:
+	document.add_page(page, index)
+	switch_page(show if show != "" else page.id)
+
+
+func _remove_page(id: String, show: String) -> void:
+	switch_page(show)
+	_page_selection.erase(id)
+	document.remove_page(id)
 
 
 # --- Structure --------------------------------------------------------------
@@ -674,8 +798,8 @@ func commit_structure(action: String, before: Dictionary) -> void:
 	if do_ops.is_empty():
 		return
 	undo_redo.create_action(action)
-	undo_redo.add_do_method(_run_ops.bind(do_ops))
-	undo_redo.add_undo_method(_run_ops.bind(_diff_ops(after, before)))
+	undo_redo.add_do_method(on_page(_run_ops.bind(do_ops)))
+	undo_redo.add_undo_method(on_page(_run_ops.bind(_diff_ops(after, before))))
 	undo_redo.commit_action(false)
 
 
@@ -871,8 +995,8 @@ func set_order(new_order: Array, action := "Reorder layers") -> void:
 	if old_order == new_order:
 		return
 	undo_redo.create_action(action)
-	undo_redo.add_do_method(document.set_order.bind(new_order))
-	undo_redo.add_undo_method(document.set_order.bind(old_order))
+	undo_redo.add_do_method(on_page(document.set_order.bind(new_order)))
+	undo_redo.add_undo_method(on_page(document.set_order.bind(old_order)))
 	undo_redo.commit_action()
 
 
