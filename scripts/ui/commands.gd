@@ -41,6 +41,8 @@ static func table() -> Dictionary:
 			"toggle_rulers": ["Rulers", s | KEY_R],
 			"toggle_outlines": ["Outlines", c | KEY_Y],
 			"toggle_pixel_grid": ["Pixel grid", s | KEY_APOSTROPHE],
+			"toggle_snap_pixel": ["Snap to pixel grid", c | s | KEY_APOSTROPHE],
+			"toggle_snap_objects": ["Snap to objects", 0],
 			"toggle_minimize": ["Minimize UI", s | KEY_BACKSLASH],
 			"toggle_ui": ["Show/Hide UI", c | KEY_BACKSLASH],
 			"bring_to_front": ["Bring to front", c | a | KEY_BRACKETRIGHT],
@@ -175,6 +177,8 @@ static func for_event(k: InputEventKey) -> String:
 				return "toggle_lock" if shift else ""
 			KEY_G:
 				return "frame_selection" if alt else ("ungroup" if shift else "group")
+			KEY_APOSTROPHE, KEY_QUOTEDBL:
+				return "toggle_snap_pixel" if shift else ""
 		return ""
 	if alt:
 		match code:

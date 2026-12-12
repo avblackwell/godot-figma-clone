@@ -31,6 +31,10 @@ const ROTATE_REACH := 16.0
 const ROTATE_SNAP := 15.0
 const FRAME_LABEL_SIZE := 11
 const FRAME_LABEL_GAP := 4.0
+## How close (screen pixels) an edge, centre or point must come to another
+## layer's before it snaps.
+const SNAP_DISTANCE := 5.0
+const GUIDE_COLOR := Color("#f2493a")
 
 enum Drag { NONE, PAN, MOVE, RESIZE, ROTATE, MARQUEE, CREATE }
 
@@ -52,6 +56,11 @@ var show_pixel_grid := true:
 	set(v):
 		show_pixel_grid = v
 		_view_updated()
+## Round positions and sizes to whole pixels while moving, resizing and drawing.
+var snap_to_pixel_grid := true
+## Snap to other layers' edges and centres and to equal spacing, with guides.
+## Holding Ctrl while dragging turns it off for that drag.
+var snap_to_objects := true
 
 var _drag := Drag.NONE
 var _drag_active := false
@@ -85,6 +94,16 @@ var _marquee_rect := Rect2()
 var _hover_id := ""
 var _space_held := false
 var _centered := false
+var _snapper: Snapping
+## Selection bounds on the page when a resize started (_start_bounds is the
+## layer's own box for a rotated layer).
+var _start_page_bounds := Rect2()
+## Alignment guides and equal-spacing hints for the drag in progress, in the
+## shapes Snapping.guides_for_rect() and Snapping.spacing_hints() return.
+var _guides := []
+var _spacing := []
+var _alt_held := false
+var _hover_pos := Vector2(-1, -1)
 
 
 func setup(p_state: AppState) -> void:
@@ -110,6 +129,22 @@ func _notification(what: int) -> void:
 			if _hover_id != "":
 				_hover_id = ""
 				queue_redraw()
+		NOTIFICATION_APPLICATION_FOCUS_OUT:
+			# Alt+Tab away never delivers the Alt release.
+			_set_alt_held(false)
+
+
+## Alt shows distances from the selection to the layer under the pointer.
+## Watched here rather than in _gui_input so it works without canvas focus.
+func _input(event: InputEvent) -> void:
+	if event is InputEventKey and (event as InputEventKey).keycode == KEY_ALT and is_visible_in_tree():
+		_set_alt_held(event.pressed)
+
+
+func _set_alt_held(held: bool) -> void:
+	if _alt_held != held:
+		_alt_held = held
+		queue_redraw()
 
 
 func is_dragging() -> bool:
@@ -307,7 +342,7 @@ func _pick(screen: Vector2, deep := false) -> DesignNode:
 
 func _on_left_press(mb: InputEventMouseButton) -> void:
 	if AppState.is_shape_tool(state.tool):
-		_begin_create(mb.position)
+		_begin_create(mb.position, not mb.ctrl_pressed)
 		return
 	var handle := _handle_at(mb.position)
 	if handle != -1:
@@ -372,6 +407,7 @@ func _is_see_through_frame(node: DesignNode) -> bool:
 
 func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 	var pos := mm.position
+	_set_alt_held(mm.alt_pressed)
 	if _drag == Drag.NONE:
 		_update_hover(pos)
 		return
@@ -386,18 +422,24 @@ func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 		_drag_active = true
 		if _drag == Drag.MOVE and _duplicating:
 			_start_duplicate_drag()
+		if _drag == Drag.MOVE:
+			_start_bounds = state.get_selection_bounds()
+		if _drag == Drag.MOVE or _drag == Drag.RESIZE:
+			_start_page_bounds = state.get_selection_bounds()
+			_snapper = _make_snapper(_before.keys())
 	var world := screen_to_world(pos)
+	var snap := not mm.ctrl_pressed
 	match _drag:
 		Drag.MOVE:
-			_drag_move(world, mm.shift_pressed)
+			_drag_move(world, mm.shift_pressed, snap)
 		Drag.RESIZE:
-			_drag_resize(world, mm.shift_pressed, mm.alt_pressed)
+			_drag_resize(world, mm.shift_pressed, mm.alt_pressed, snap)
 		Drag.ROTATE:
 			_drag_rotate(world, mm.shift_pressed)
 		Drag.MARQUEE:
 			_drag_marquee(pos)
 		Drag.CREATE:
-			_drag_create(world, mm.shift_pressed, mm.alt_pressed)
+			_drag_create(world, mm.shift_pressed, mm.alt_pressed, snap)
 	_last_screen = pos
 	queue_redraw()
 
@@ -432,8 +474,63 @@ func _finish_drag() -> void:
 	_handle = -1
 	_duplicating = false
 	_marquee_rect = Rect2()
+	_snapper = null
+	_guides = []
+	_spacing = []
 	_update_cursor()
 	queue_redraw()
+
+
+# --- Snapping ---------------------------------------------------------------
+
+## A snapper whose targets are the visible layers near the view (frames,
+## their children and everything else on the page), except `exclude` (the
+## layers being edited, with their children). Null when snapping to objects
+## is off.
+func _make_snapper(exclude: Array) -> Snapping:
+	if not snap_to_objects:
+		return null
+	var margin := SNAP_DISTANCE / zoom
+	var view := Rect2(screen_to_world(Vector2.ZERO), size / zoom).grow(margin)
+	# Groups around the edited layers refit as they change, so they cannot be
+	# targets either. Parent frames stay put and are good targets.
+	var skip := {}
+	for id in exclude:
+		skip[id] = true
+		for a in state.document.get_ancestors(id):
+			if a.is_group():
+				skip[a.id] = true
+	var targets := []
+	for node in state.document.nodes:
+		if skip.has(node.id) or not state.document.is_effectively_visible(node):
+			continue
+		var b := node.get_bounds()
+		if view.intersects(b, true):
+			targets.append(b)
+	return Snapping.new(targets, margin, 0.5 if snap_to_pixel_grid else 0.01)
+
+
+func _px(p: Vector2) -> Vector2:
+	return p.round() if snap_to_pixel_grid else p
+
+
+func _snap_point(world: Vector2, snap: bool, snap_x := true, snap_y := true) -> Vector2:
+	if snap and _snapper:
+		world = _snapper.snap_point(world, snap_x, snap_y)
+	return _px(world)
+
+
+func _show_point_guides(p: Vector2, snap: bool) -> void:
+	_guides = _snapper.guides_for_point(p) if snap and _snapper else []
+	_spacing = []
+
+
+func get_guides() -> Array:
+	return _guides
+
+
+func get_spacing_hints() -> Array:
+	return _spacing
 
 
 # --- Move / duplicate -------------------------------------------------------
@@ -445,20 +542,31 @@ func _start_duplicate_drag() -> void:
 	state.set_selection(_roots)
 
 
-func _drag_move(world: Vector2, constrain: bool) -> void:
+func _drag_move(world: Vector2, constrain: bool, snap := true) -> void:
 	var delta := world - _press_world
 	if constrain:
 		if absf(delta.x) > absf(delta.y):
 			delta.y = 0.0
 		else:
 			delta.x = 0.0
+	snap = snap and _snapper != null
+	if snap:
+		var moved := Rect2(_start_bounds.position + delta, _start_bounds.size)
+		delta += _snapper.snap_move(moved, not (constrain and delta.x == 0.0), not (constrain and delta.y == 0.0))
 	# Keep whole-pixel positions for the dragged layers.
-	if not _roots.is_empty() and _before.has(_roots[0]):
+	if snap_to_pixel_grid and not _roots.is_empty() and _before.has(_roots[0]):
 		var first := Vector2(float(_before[_roots[0]]["x"]), float(_before[_roots[0]]["y"]))
 		delta = (first + delta).round() - first
 	state.apply_live(AppState.move_subtrees(_before, _roots, delta))
 	var target := _drop_target(world)
 	_drop_target_id = target.id if target else ""
+	_guides = []
+	_spacing = []
+	if snap:
+		var bounds := state.get_selection_bounds()
+		_guides = _snapper.guides_for_rect(bounds)
+		for axis in 2:
+			_spacing.append_array(_snapper.spacing_hints(bounds, axis))
 
 
 ## The frame the dragged layers would land in, or null for the page. Layers
@@ -494,26 +602,33 @@ func _reparent_dragged() -> void:
 
 # --- Resize -----------------------------------------------------------------
 
-func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool) -> void:
-	var p := world.round()
+func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool, snap := true) -> void:
+	var is_line := _handle == HANDLE_LINE_START or _handle == HANDLE_LINE_END
+	var p: Vector2
 	var framed := _start_xf != Transform2D.IDENTITY
 	if framed:
-		# Work in the layer's own box; rounding only makes sense on the page.
-		p = _start_xf.affine_inverse() * world
-		if _is_axis_aligned(_start_xf):
-			p = p.round()
-	if _handle == HANDLE_LINE_START or _handle == HANDLE_LINE_END:
+		# Work in the layer's own box; rounding and snapping only make sense
+		# when that box still lines up with the page.
+		var aligned := _is_axis_aligned(_start_xf)
+		var w := _snapper.snap_point(world) if snap and aligned and _snapper else world
+		p = _start_xf.affine_inverse() * w
+		if aligned:
+			p = _px(p)
+	else:
+		p = _snap_point(world, snap, is_line or _handle in [0, 2, 3, 4, 6, 7], is_line or _handle in [0, 1, 2, 4, 5, 6])
+	if is_line:
 		var id: String = _before.keys()[0]
 		var d: Dictionary = _before[id]
 		var start := Vector2(float(d["x"]), float(d["y"]))
 		var end := start + Vector2(float(d["width"]), float(d["height"]))
 		var anchor := end if _handle == HANDLE_LINE_START else start
 		if keep_aspect:
-			p = _snap_angle(anchor, p)
+			p = _px(_snap_angle(anchor, p))
 		if _handle == HANDLE_LINE_START:
 			state.document.set_node_props(id, {"x": p.x, "y": p.y, "width": end.x - p.x, "height": end.y - p.y})
 		else:
 			state.document.set_node_props(id, {"width": p.x - start.x, "height": p.y - start.y})
+		_show_point_guides(p, snap)
 		return
 
 	var ob := _start_bounds
@@ -577,8 +692,20 @@ func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool) -> void:
 		var center := _start_xf * new_bounds.get_center()
 		var corner := center - new_bounds.size * 0.5
 		state.apply_live(AppState.transform_subtrees(_before, {id: {"x": corner.x, "y": corner.y, "width": new_bounds.size.x, "height": new_bounds.size.y}}))
-		return
-	state.apply_live(AppState.resize_subtrees(_before, _roots, ob, new_bounds))
+	else:
+		state.apply_live(AppState.resize_subtrees(_before, _roots, ob, new_bounds))
+	_guides = []
+	_spacing = []
+	if snap and _snapper and (not framed or _is_axis_aligned(_start_xf)):
+		# Guides only for the edges this drag moved, on the page.
+		var now := state.get_selection_bounds()
+		var parts := [[], []]
+		for axis in 2:
+			if absf(now.position[axis] - _start_page_bounds.position[axis]) > 0.001:
+				parts[axis].append(Snapping.START)
+			if absf(now.end[axis] - _start_page_bounds.end[axis]) > 0.001:
+				parts[axis].append(Snapping.END)
+		_guides = _snapper.guides_for_rect(now, parts[0], parts[1])
 
 
 static func _is_axis_aligned(xf: Transform2D) -> bool:
@@ -621,7 +748,7 @@ static func _snap_angle(anchor: Vector2, p: Vector2) -> Vector2:
 	if rel == Vector2.ZERO:
 		return p
 	var a := snappedf(rel.angle(), PI / 4.0)
-	return (anchor + Vector2.from_angle(a) * rel.length()).round()
+	return anchor + Vector2.from_angle(a) * rel.length()
 
 
 ## The box the handles sit on: {"rect": box, "xf": box to document}.
@@ -750,12 +877,13 @@ func _drag_marquee(pos: Vector2) -> void:
 
 # --- Create -----------------------------------------------------------------
 
-func _begin_create(screen: Vector2) -> void:
+func _begin_create(screen: Vector2, snap := true) -> void:
 	_structure_before = state.capture()
+	_snapper = _make_snapper([])
 	var node_type := AppState.node_type_for_tool(state.tool)
 	var node := DesignNode.create(node_type)
 	node.name = state.document.next_name(node_type)
-	node.position = screen_to_world(screen).round()
+	node.position = _snap_point(screen_to_world(screen), snap)
 	node.size = Vector2.ZERO
 	# Shapes and frames drawn inside a frame go into it, in front.
 	var parent := state.frame_at(node.position)
@@ -772,15 +900,16 @@ func _begin_create(screen: Vector2) -> void:
 	_press_world = node.position
 
 
-func _drag_create(world: Vector2, constrain: bool, from_center: bool) -> void:
+func _drag_create(world: Vector2, constrain: bool, from_center: bool, snap := true) -> void:
 	var node := state.document.get_node_by_id(_creating_id)
 	if node == null:
 		return
-	var p := world.round()
+	var p := _snap_point(world, snap)
 	var start := _press_world
 	if node.type == DesignNode.TYPE_LINE:
 		if constrain:
-			p = _snap_angle(start, p)
+			p = _px(_snap_angle(start, p))
+		_show_point_guides(p, snap)
 		if from_center:
 			var half := p - start
 			state.document.set_node_props(node.id, {"x": start.x - half.x, "y": start.y - half.y, "width": half.x * 2.0, "height": half.y * 2.0})
@@ -791,6 +920,7 @@ func _drag_create(world: Vector2, constrain: bool, from_center: bool) -> void:
 	if constrain:
 		var m := maxf(absf(d.x), absf(d.y))
 		d = Vector2(_sign1(d.x) * m, _sign1(d.y) * m)
+	_show_point_guides(start + d, snap)
 	var r := Rect2(start - d.abs(), d.abs() * 2.0) if from_center else Rect2(start, d).abs()
 	state.document.set_node_props(node.id, {"x": r.position.x, "y": r.position.y, "width": r.size.x, "height": r.size.y})
 
@@ -853,6 +983,7 @@ func _frame_label_at(screen: Vector2) -> DesignNode:
 # --- Hover and cursor -------------------------------------------------------
 
 func _update_hover(pos: Vector2) -> void:
+	_hover_pos = pos
 	var id := ""
 	if state.tool == AppState.Tool.MOVE and not _space_held:
 		var node := _pick(pos)
@@ -1045,7 +1176,10 @@ static func _closed(pts: PackedVector2Array) -> PackedVector2Array:
 
 
 func _draw_overlay() -> void:
-	if _hover_id != "" and _drag == Drag.NONE and not state.is_selected(_hover_id):
+	var measured := get_measure_target()
+	if measured:
+		_draw_outline(measured, GUIDE_COLOR, 1.0)
+	elif _hover_id != "" and _drag == Drag.NONE and not state.is_selected(_hover_id):
 		var hovered := state.document.get_node_by_id(_hover_id)
 		if hovered and hovered.visible:
 			_draw_outline(hovered, ACCENT, 2.0)
@@ -1080,6 +1214,110 @@ func _draw_overlay() -> void:
 	if _drag == Drag.MARQUEE and _drag_active:
 		draw_rect(_marquee_rect, Color(ACCENT, 0.08))
 		draw_rect(_marquee_rect, ACCENT, false, 1.0)
+	if _drag_active:
+		_draw_guides()
+	if measured:
+		_draw_measure(state.get_selection_bounds(false), measured.get_bounds())
+
+
+# --- Smart guides -----------------------------------------------------------
+
+## While Alt is held with a selection: the layer under the pointer to measure
+## to, or else the frame the pointer is in (so distances to a parent frame's
+## edges show anywhere inside it). Null when not measuring.
+func get_measure_target() -> DesignNode:
+	if not _alt_held or _drag != Drag.NONE or state.selection.is_empty() or state.tool != AppState.Tool.MOVE:
+		return null
+	var node: DesignNode = null
+	if _hover_id != "" and not state.is_selected(_hover_id):
+		node = state.document.get_node_by_id(_hover_id)
+	if node == null:
+		var skip := {}
+		for id in state.selection:
+			skip[id] = true
+		node = state.frame_at(screen_to_world(_hover_pos), skip)
+	if node == null or state.is_selected(node.id) or not state.document.is_effectively_visible(node):
+		return null
+	return node
+
+## A screen coordinate in the middle of a device pixel, so 1 px lines are crisp.
+static func _crisp(v: float) -> float:
+	return floorf(v) + 0.5
+
+
+func _draw_guides() -> void:
+	for g in _guides:
+		var axis: int = g["axis"]
+		var a := Vector2.ZERO
+		var b := Vector2.ZERO
+		a[axis] = g["value"]
+		b[axis] = g["value"]
+		a[1 - axis] = g["from"]
+		b[1 - axis] = g["to"]
+		a = world_to_screen(a)
+		b = world_to_screen(b)
+		a[axis] = _crisp(a[axis])
+		b[axis] = _crisp(b[axis])
+		draw_line(a, b, GUIDE_COLOR, 1.0)
+		for m in g["marks"]:
+			var p := world_to_screen(m)
+			p[axis] = a[axis]
+			_draw_cross(p)
+	for h in _spacing:
+		_draw_gap(h)
+
+
+func _draw_cross(p: Vector2) -> void:
+	var r := 3.0
+	draw_line(p + Vector2(-r, -r), p + Vector2(r, r), GUIDE_COLOR, 1.0, true)
+	draw_line(p + Vector2(-r, r), p + Vector2(r, -r), GUIDE_COLOR, 1.0, true)
+
+
+## An equal-spacing hint: the gap shaded, a line across it with end ticks and
+## its size in a label.
+func _draw_gap(h: Dictionary) -> void:
+	var axis: int = h["axis"]
+	var a := Vector2.ZERO
+	var b := Vector2.ZERO
+	a[axis] = h["from"]
+	b[axis] = h["to"]
+	a[1 - axis] = h["at"]
+	b[1 - axis] = h["at"]
+	a = world_to_screen(a)
+	b = world_to_screen(b)
+	a[1 - axis] = _crisp(a[1 - axis])
+	b[1 - axis] = _crisp(b[1 - axis])
+	var tick := Vector2.ZERO
+	tick[1 - axis] = 4.0
+	draw_line(a, b, GUIDE_COLOR, 1.0)
+	draw_line(a - tick, a + tick, GUIDE_COLOR, 1.0)
+	draw_line(b - tick, b + tick, GUIDE_COLOR, 1.0)
+	_draw_pill((a + b) * 0.5, NumberField.format_number(float(h["value"]), 1), GUIDE_COLOR)
+
+
+## Alt over another layer: distances from the selection to it.
+func _draw_measure(sel: Rect2, other: Rect2) -> void:
+	var m := Snapping.measure(sel, other)
+	for e in m["extensions"]:
+		draw_dashed_line(world_to_screen(e[0]), world_to_screen(e[1]), GUIDE_COLOR, 1.0, 4.0)
+	for line in m["lines"]:
+		var a := world_to_screen(line["from"])
+		var b := world_to_screen(line["to"])
+		var axis := 0 if absf(b.x - a.x) >= absf(b.y - a.y) else 1
+		a[1 - axis] = _crisp(a[1 - axis])
+		b[1 - axis] = _crisp(b[1 - axis])
+		draw_line(a, b, GUIDE_COLOR, 1.0)
+		_draw_pill((a + b) * 0.5, NumberField.format_number(float(line["value"]), 1), GUIDE_COLOR)
+
+
+func _draw_pill(center: Vector2, text: String, color: Color) -> void:
+	var font := get_theme_default_font()
+	var fs := 11
+	var text_size := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs)
+	var box_size := text_size + Vector2(8, 4)
+	var box := Rect2((center - box_size * 0.5).round(), box_size)
+	draw_style_box(UiTheme.box(color, 3, 0, 0), box)
+	draw_string(font, box.position + Vector2(4, 2 + font.get_ascent(fs)), text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Color.WHITE)
 
 
 func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
