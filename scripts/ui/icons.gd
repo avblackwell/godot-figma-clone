@@ -92,6 +92,27 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			# Two overlapping squares joined by a bracket.
 			_stroke_rect(ci, Rect2(p.call(2.5, 2.5), Vector2(7, 7) * s), color, w)
 			_stroke_rect(ci, Rect2(p.call(6.5, 6.5), Vector2(7, 7) * s), color, w)
+		"boolean_union", "boolean_subtract", "boolean_intersect", "boolean_exclude":
+			# A square and a circle combined: the result filled, the parts
+			# it leaves out as faint outlines.
+			var shapes := _boolean_shapes(icon.trim_prefix("boolean_"))
+			var xf := Transform2D(0.0, Vector2(s, s), 0.0, o)
+			for poly in shapes["fills"]:
+				ci.draw_colored_polygon(xf * poly, color)
+			for ring in shapes["rings"]:
+				var closed: PackedVector2Array = xf * ring
+				closed.append(closed[0])
+				ci.draw_polyline(closed, color, w * 0.8, true)
+			for ring in shapes["parts"]:
+				var closed: PackedVector2Array = xf * ring
+				closed.append(closed[0])
+				ci.draw_polyline(closed, Color(color, color.a * 0.45), w * 0.7, true)
+		"flatten":
+			# A curve with square points, pressed flat onto a base line.
+			ci.draw_polyline(PackedVector2Array([p.call(3, 9), p.call(6, 4.5), p.call(10, 4.5), p.call(13, 9)]), color, w, true)
+			for q in [Vector2(3, 9), Vector2(13, 9)]:
+				ci.draw_rect(Rect2(p.call(q.x - 1.3, q.y - 1.3), Vector2(2.6, 2.6) * s), color)
+			ci.draw_line(p.call(2.5, 12.5), p.call(13.5, 12.5), color, w, true)
 		"chevron_down":
 			ci.draw_polyline(PackedVector2Array([p.call(5, 6.5), p.call(8, 9.5), p.call(11, 6.5)]), color, w, true)
 		"chevron_right":
@@ -475,6 +496,23 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 				var tw := font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x
 				var at := rect.position + Vector2((rect.size.x - tw) * 0.5, (rect.size.y + font.get_ascent(fs) - font.get_descent(fs)) * 0.5)
 				ci.draw_string(font, at, label, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, color)
+
+
+static var _boolean_icon_cache := {}
+
+
+## Shapes for a boolean icon on the 16x16 grid, worked out once per
+## operation with the same code that combines layers.
+static func _boolean_shapes(op: String) -> Dictionary:
+	if not _boolean_icon_cache.has(op):
+		var square := [ShapePaths.rect_path(Rect2(2.5, 2.5, 8, 8), 1.0)]
+		var circle := [ShapePaths.ellipse_path(Rect2(6.5, 6.5, 7.5, 7.5))]
+		var result := PathBoolean.combine([square, circle], op)
+		var parts := []
+		for ring in PathBoolean.flatten_paths(square + circle):
+			parts.append(ring)
+		_boolean_icon_cache[op] = {"fills": PathBoolean.fill_polygons(result["rings"]), "rings": result["rings"], "parts": parts}
+	return _boolean_icon_cache[op]
 
 
 static func _stroke_round(ci: CanvasItem, r: Rect2, color: Color, width: float, radius := -1.0) -> void:

@@ -430,14 +430,14 @@ func _frame_at_in(child_map: Dictionary, parent_id: String, point: Vector2, excl
 		var node: DesignNode = list[i]
 		if not node.is_container() or not node.visible or node.locked or exclude.has(node.id) or node.is_instance():
 			continue
-		if not node.is_group() and not node.get_bounds().has_point(point):
+		if not node.fits_children() and not node.get_bounds().has_point(point):
 			continue
 		if for_type == DesignNode.TYPE_SECTION and not node.is_section():
 			continue
 		var inner := _frame_at_in(child_map, node.id, point, exclude, for_type)
 		if inner:
 			return inner
-		if not node.is_group():
+		if not node.fits_children():
 			return node
 	return null
 
@@ -511,6 +511,35 @@ func get_editing_node() -> DesignNode:
 	return document.get_node_by_id(editing_path_id) if editing_path_id != "" else null
 
 
+## Enter or double-click on a layer: edits its points. A rectangle, ellipse,
+## polygon, star or line is turned into a vector layer first, as one undo
+## step. Returns true when point editing started.
+func edit_points(id: String) -> bool:
+	var node := document.get_node_by_id(id)
+	if node == null or node.locked:
+		return false
+	if DesignNode.PATH_CONVERTIBLE_TYPES.has(node.type):
+		if not convert_to_path(id, "Edit points"):
+			return false
+	return enter_path_edit(id)
+
+
+## Turns one shape into a vector layer in place (same id, place, paint and
+## rotation). Returns false when the layer has no outline to turn into one.
+func convert_to_path(id: String, action := "Convert to path") -> bool:
+	var node := document.get_node_by_id(id)
+	if node == null or not DesignNode.PATH_CONVERTIBLE_TYPES.has(node.type) or document.is_inside_instance(id):
+		return false
+	var props := _vector_props_for(node, [node])
+	if props.is_empty():
+		return false
+	var before := snapshot([id])
+	var after := {id: before[id].duplicate()}
+	after[id].merge(props, true)
+	commit_props(action, before, after)
+	return true
+
+
 ## Starts editing the points of a vector layer (Enter or double-click).
 func enter_path_edit(id: String, points: Array = []) -> bool:
 	var node := document.get_node_by_id(id)
@@ -571,19 +600,30 @@ func delete_points() -> void:
 	var pts := PackedVector2Array()
 	var ins := PackedVector2Array()
 	var outs := PackedVector2Array()
+	var subpaths := []
 	var world := node.get_path_world_points()
-	for i in world.size():
-		if not point_selection.has(i):
+	# Each sub-path keeps its remaining points; one left with fewer than two
+	# goes away, and one left with two cannot stay closed.
+	for r in node.get_subpath_ranges():
+		var kept := []
+		for i in range(r[0], r[0] + r[1]):
+			if not point_selection.has(i):
+				kept.append(i)
+		if kept.size() < 2:
+			continue
+		for i in kept:
 			pts.append(world[i])
 			ins.append(node.path_in[i])
 			outs.append(node.path_out[i])
+		subpaths.append([kept.size(), r[2] and kept.size() > 2])
 	if pts.size() < 2:
 		var id := node.id
 		exit_path_edit()
 		delete_nodes([id], "Delete points")
 		return
 	var before := snapshot([node.id])
-	var after := {node.id: node.path_props_keep(pts, ins, outs, node.path_closed and pts.size() > 2)}
+	var closed: bool = subpaths.all(func(e): return e[1])
+	var after := {node.id: node.path_props_keep(pts, ins, outs, closed, Rect2(), subpaths if subpaths.size() > 1 else [])}
 	point_selection = []
 	commit_props("Delete points", before, after)
 	path_edit_changed.emit()
@@ -633,7 +673,7 @@ static func transform_subtrees(before: Dictionary, root_after: Dictionary, use_c
 			var parent_before: Dictionary = before[parent_id]
 			var from := rect_of(parent_before)
 			var to := rect_of(after[parent_id])
-			if str(parent_before["type"]) == DesignNode.TYPE_GROUP:
+			if str(parent_before["type"]) in [DesignNode.TYPE_GROUP, DesignNode.TYPE_BOOLEAN]:
 				d.merge(map_props(before[id], from, to), true)
 			elif str(parent_before["type"]) == DesignNode.TYPE_SECTION and not from.size.is_equal_approx(to.size):
 				# Resizing a section leaves what is inside it where it is.
@@ -1179,7 +1219,7 @@ func _remove_empty_groups() -> void:
 	while again:
 		again = false
 		for node in document.nodes.duplicate():
-			if node.is_group() and document.get_children(node.id).is_empty():
+			if node.fits_children() and document.get_children(node.id).is_empty():
 				document.remove_node(node.id)
 				again = true
 
@@ -1318,7 +1358,7 @@ func _wrap_nodes(container: DesignNode, nodes: Array) -> void:
 	if container.name == "":
 		container.name = document.next_name(container.type)
 	container.parent_id = front.parent_id
-	if container.is_group():
+	if container.fits_children():
 		container.position = get_selection_bounds(false).position
 		container.size = get_selection_bounds(false).size
 	var front_subtree := [front.id] + document.get_descendant_ids(front.id)
@@ -1347,6 +1387,150 @@ func ungroup_selected() -> void:
 	commit_structure("Ungroup", before)
 	var keep := selection.filter(func(id): return document.has_node_id(id))
 	set_selection(keep + released)
+
+
+# --- Boolean groups and flattening ------------------------------------------
+
+## Combines the selection into a boolean group with `op`, or changes the
+## operation of a selected boolean group. Union and intersect take the paint
+## of the frontmost layer, subtract and exclude that of the backmost, as
+## design tools do.
+func boolean_selected(op: String) -> void:
+	if not PathBoolean.OPS.has(op):
+		return
+	var nodes := get_selected_nodes().filter(func(n): return not document.is_effectively_locked(n))
+	if nodes.size() == 1 and nodes[0].is_boolean():
+		var node: DesignNode = nodes[0]
+		if node.boolean_op == op:
+			return
+		var props := {"boolean_op": op}
+		if node.name == PathBoolean.op_label(node.boolean_op):
+			props["name"] = PathBoolean.op_label(op)
+		set_props([node.id], props, "Change boolean operation")
+		return
+	if nodes.size() < 2:
+		return
+	var tree := document.get_tree_order()
+	nodes.sort_custom(func(a, b): return tree.find(a.id) < tree.find(b.id))
+	var source: DesignNode = nodes[0] if op in [PathBoolean.OP_SUBTRACT, PathBoolean.OP_EXCLUDE] else nodes[nodes.size() - 1]
+	source = _paint_source(source)
+	var boolean := DesignNode.create_boolean(op)
+	boolean.name = PathBoolean.op_label(op)
+	_copy_paint(source, boolean)
+	_wrap_selection(boolean, PathBoolean.op_label(op) + " selection")
+
+
+## Can the selection be combined (or, for one boolean group, re-combined)?
+func can_boolean() -> bool:
+	var nodes := get_selected_nodes()
+	return nodes.size() >= 2 or (nodes.size() == 1 and nodes[0].is_boolean())
+
+
+## The selected boolean group's operation, or "".
+func selected_boolean_op() -> String:
+	var nodes := get_selected_nodes()
+	return nodes[0].boolean_op if nodes.size() == 1 and nodes[0].is_boolean() else ""
+
+
+## Ctrl+E: turns the selection into one vector layer. One shape keeps its
+## rotation; a boolean group becomes its result, a group the union of its
+## contents and text its glyph outlines. Several layers are merged into one
+## vector in place of the frontmost, with its paint.
+func flatten_selected() -> void:
+	var nodes := get_selected_nodes().filter(func(n): return not document.is_effectively_locked(n))
+	# Layers inside an instance follow their main component.
+	if nodes.is_empty() or nodes.any(func(n): return document.is_inside_instance(n.id) or n.is_instance() or n.is_component()):
+		return
+	var tree := document.get_tree_order()
+	nodes.sort_custom(func(a, b): return tree.find(a.id) < tree.find(b.id))
+	var target: DesignNode = nodes[nodes.size() - 1]
+	if nodes.size() == 1 and target.is_vector() and not target.has_subpaths():
+		return
+	var props := _vector_props_for(target, nodes)
+	if props.is_empty():
+		return
+	var before := capture()
+	exit_path_edit()
+	var child_map := document.get_child_map()
+	var remove := []
+	for node in nodes:
+		var ids: Array = document.get_descendant_ids(node.id, child_map)
+		if node != target:
+			ids = [node.id] + ids
+		for each in ids:
+			if not remove.has(each):
+				remove.append(each)
+	for id in remove:
+		document.remove_node(id)
+	document.set_node_props(target.id, props)
+	_remove_empty_groups()
+	_normalize_order()
+	commit_structure("Flatten", before)
+	set_selection([target.id])
+
+
+## Properties that turn `target` into a vector layer holding the outlines of
+## `nodes` (target included), or {} when they have no outline.
+func _vector_props_for(target: DesignNode, nodes: Array) -> Dictionary:
+	var props := {}
+	if nodes.size() == 1 and target.has_own_rotation() and not target.is_container():
+		# One shape keeps its own rotation and flips around its box.
+		var local := ShapePaths.local_paths(target)
+		if local.is_empty():
+			return {}
+		props = target.keep_frame(DesignNode.path_set_props(local), target.get_rect())
+	else:
+		var sets := []
+		for node in nodes:
+			var paths := document.get_paths(node)
+			if not paths.is_empty():
+				sets.append(paths)
+		if sets.is_empty():
+			return {}
+		var paths: Array = sets[0]
+		if sets.size() > 1:
+			var all_closed := sets.all(func(one): return one.all(func(sp): return sp["closed"]))
+			if all_closed:
+				paths = PathBoolean.combine(sets, PathBoolean.OP_UNION)["paths"]
+			else:
+				paths = []
+				for one in sets:
+					paths.append_array(one)
+		if paths.is_empty():
+			return {}
+		props = DesignNode.path_set_props(paths)
+		props.merge({"rotation": 0.0, "flip_x": false, "flip_y": false}, true)
+	props["type"] = DesignNode.TYPE_VECTOR
+	var paint := DesignNode.new()
+	_copy_paint(_paint_source(target), paint)
+	var paint_dict := paint.to_dict()
+	for key in ["fills", "strokes", "stroke_width", "stroke_align"]:
+		props[key] = paint_dict[key]
+	if target.is_container():
+		props["name"] = document.next_name(DesignNode.TYPE_VECTOR) if not target.is_boolean() else target.name
+	return props
+
+
+## The layer whose paint stands for `node`: itself, or for a group its
+## frontmost visible descendant that is not a plain group.
+func _paint_source(node: DesignNode) -> DesignNode:
+	var guard := 0
+	while node.is_group() and guard < 1000:
+		var kids := document.get_children(node.id).filter(func(n): return n.visible)
+		if kids.is_empty():
+			break
+		node = kids[kids.size() - 1]
+		guard += 1
+	return node
+
+
+static func _copy_paint(from: DesignNode, to: DesignNode) -> void:
+	to.fills = from.fills.duplicate(true) if from.type != DesignNode.TYPE_LINE else []
+	if from.type == DesignNode.TYPE_GROUP:
+		to.fills = [Paint.solid(DesignNode.DEFAULT_FILL)]
+	to.strokes = from.strokes.duplicate(true)
+	to.stroke_width = from.stroke_width
+	to.stroke_align = from.stroke_align
 
 
 ## Moves `ids` (with their children) into `parent_id` ("" for the page). With

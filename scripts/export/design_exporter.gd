@@ -216,7 +216,9 @@ static func _paint_bounds(node: DesignNode, child_map := {}) -> Rect2:
 					for p in shape:
 						r = r.expand(p - Vector2(half, half)).expand(p + Vector2(half, half))
 			return r
-		DesignNode.TYPE_RECT, DesignNode.TYPE_ELLIPSE, DesignNode.TYPE_TEXT:
+		DesignNode.TYPE_RECT, DesignNode.TYPE_ELLIPSE, DesignNode.TYPE_TEXT, DesignNode.TYPE_BOOLEAN:
+			return node.get_bounds().grow(half)
+		DesignNode.TYPE_VECTOR when node.has_subpaths():
 			return node.get_bounds().grow(half)
 	var pts := node.get_outline()
 	if pts.is_empty():
@@ -360,7 +362,8 @@ static func _emit_tree(node: DesignNode, child_map: Dictionary, out: PackedStrin
 
 ## Writes a layer and its children, without effects.
 static func _emit_tree_content(node: DesignNode, child_map: Dictionary, out: PackedStringArray, ctx: Dictionary) -> void:
-	if not node.is_container():
+	# A boolean group is written as its result; its children only shape it.
+	if not node.is_container() or node.is_boolean():
 		var el := node_to_svg(node, ctx)
 		if el != "":
 			out.append(el)
@@ -426,7 +429,7 @@ static func _mask_svg(mask: DesignNode, child_map: Dictionary, out: PackedString
 	var kind := "luminance" if mask.mask_type == DesignNode.MASK_LUMINANCE else "alpha"
 	var inner := PackedStringArray()
 	if mask.mask_type == DesignNode.MASK_VECTOR and not mask.is_group():
-		var geom := _geometry(mask)
+		var geom := _geometry(mask, ctx)
 		if mask.type == DesignNode.TYPE_TEXT or geom == "":
 			var b := mask.get_bounds()
 			geom = '<rect x="%s" y="%s" width="%s" height="%s"' % [_num(b.position.x), _num(b.position.y), _num(b.size.x), _num(b.size.y)]
@@ -510,7 +513,7 @@ static func node_to_svg(node: DesignNode, ctx := {}) -> String:
 ## left out for frames, whose opacity wraps their children too. A shape with
 ## one solid fill and one centred solid stroke is a single element.
 static func _shape_svg(node: DesignNode, ctx: Dictionary, with_fill: bool, with_stroke: bool, with_opacity: bool) -> String:
-	var geom := _geometry(node)
+	var geom := _geometry(node, ctx)
 	if geom == "":
 		return ""
 	var fills := node.fills.filter(func(p): return Paint.is_visible(p) and float(p.get("opacity", 1.0)) > 0.0) if with_fill else []
@@ -572,7 +575,7 @@ static func _shape_svg(node: DesignNode, ctx: Dictionary, with_fill: bool, with_
 
 ## The unrotated shape as an unclosed SVG element (no paint, no transform),
 ## or "" when it has no area to draw.
-static func _geometry(node: DesignNode) -> String:
+static func _geometry(node: DesignNode, ctx := {}) -> String:
 	var r := node.get_rect()
 	match node.type:
 		DesignNode.TYPE_RECT, DesignNode.TYPE_FRAME, DesignNode.TYPE_SECTION:
@@ -586,6 +589,15 @@ static func _geometry(node: DesignNode) -> String:
 				return ""
 			var c := r.get_center()
 			return '<ellipse cx="%s" cy="%s" rx="%s" ry="%s"' % [_num(c.x), _num(c.y), _num(r.size.x * 0.5), _num(r.size.y * 0.5)]
+		DesignNode.TYPE_BOOLEAN:
+			var doc: DesignDocument = ctx.get("document")
+			if doc == null:
+				return ""
+			var d := PathBoolean.to_svg_path(doc.get_boolean_result(node)["paths"], _num)
+			return '<path d="%s"' % d if d != "" else ""
+		DesignNode.TYPE_VECTOR when node.has_subpaths():
+			var d := PathBoolean.to_svg_path(node.get_path_set(), _num)
+			return '<path d="%s"' % d if d != "" else ""
 		DesignNode.TYPE_VECTOR:
 			var pts := node.get_path_world_points()
 			if pts.size() < 2:

@@ -58,6 +58,11 @@ static func table() -> Dictionary:
 			"frame_selection": ["Frame selection", c | a | KEY_G],
 			"group": ["Group selection", c | KEY_G],
 			"ungroup": ["Ungroup", c | s | KEY_G],
+			"boolean_union": ["Union selection", a | s | KEY_U],
+			"boolean_subtract": ["Subtract selection", a | s | KEY_S],
+			"boolean_intersect": ["Intersect selection", a | s | KEY_I],
+			"boolean_exclude": ["Exclude selection", a | s | KEY_E],
+			"flatten": ["Flatten", c | KEY_E],
 			"add_auto_layout": ["Add auto layout", s | KEY_A],
 			"remove_auto_layout": ["Remove auto layout", a | s | KEY_A],
 			"create_component": ["Create component", c | a | KEY_K],
@@ -174,7 +179,7 @@ static func for_event(k: InputEventKey) -> String:
 			KEY_O:
 				return "open"
 			KEY_E:
-				return "export" if shift else ""
+				return "export" if shift else "flatten"
 			KEY_N:
 				return "new"
 			KEY_W:
@@ -236,6 +241,16 @@ static func for_event(k: InputEventKey) -> String:
 			KEY_APOSTROPHE, KEY_QUOTEDBL:
 				return "toggle_snap_pixel" if shift else ""
 		return ""
+	if alt and shift:
+		match code:
+			KEY_U:
+				return "boolean_union"
+			KEY_S:
+				return "boolean_subtract"
+			KEY_I:
+				return "boolean_intersect"
+			KEY_E:
+				return "boolean_exclude"
 	if alt:
 		match code:
 			KEY_A:

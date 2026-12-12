@@ -118,7 +118,7 @@ static func collect(document: DesignDocument, outline_mode := false, effects: Ef
 	var ops := []
 	if outline_mode:
 		for node in document.nodes:
-			if not node.is_group() and not node.is_slice() and document.is_effectively_visible(node):
+			if not node.fits_children() and not node.is_slice() and document.is_effectively_visible(node):
 				ops.append(_op(node, "outline", -1, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL))
 		return ops
 	var child_map := document.get_child_map()

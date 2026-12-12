@@ -1576,6 +1576,15 @@ func draw_ops(ci: CanvasItem, ops: Array, last: bool) -> void:
 ## Open and self-crossing vector paths fill as design tools fill them.
 func _fill_polygons(node: DesignNode, clip: PackedVector2Array) -> Array:
 	var out := []
+	var region := _region_of(node)
+	if not region.is_empty():
+		# Boolean results and multi-path vectors come as convex pieces.
+		for poly: PackedVector2Array in region["fills"]:
+			var parts: Array = [poly] if clip.is_empty() else Geometry2D.intersect_polygons(poly, clip)
+			for part: PackedVector2Array in parts:
+				if part.size() >= 3:
+					out.append(part)
+		return out
 	if node.is_vector():
 		var pts := node.get_transform() * node.get_path_polyline()
 		if pts.size() < 3:
@@ -1611,6 +1620,21 @@ func _fill_polygons(node: DesignNode, clip: PackedVector2Array) -> Array:
 	return out
 
 
+## The area of a boolean group or a vector layer with several sub-paths, in
+## document coordinates: {"rings", "fills"} (see PathBoolean), or {} for
+## other layers.
+func _region_of(node: DesignNode) -> Dictionary:
+	if node.is_boolean():
+		return state.document.get_boolean_result(node)
+	if node.is_vector() and node.has_subpaths():
+		var region := node.get_path_region()
+		var xf := node.get_transform()
+		if xf == Transform2D.IDENTITY:
+			return region
+		return {"rings": region["rings"].map(func(r): return xf * r), "fills": region["fills"].map(func(f): return xf * f)}
+	return {}
+
+
 ## Draws a layer's fills (or only fill `index`), bottom to top.
 func _draw_fill(node: DesignNode, alpha: float, clip: PackedVector2Array, index := -1) -> void:
 	if node.type == DesignNode.TYPE_LINE or node.type == DesignNode.TYPE_TEXT or not node.has_fill():
@@ -1628,6 +1652,21 @@ func _draw_fill(node: DesignNode, alpha: float, clip: PackedVector2Array, index 
 			continue
 		# Polygons are not antialiased; a hairline of the top fill smooths the edge.
 		var hairline := 1.0 / zoom if smooth and i == node.fills.size() - 1 else 0.0
+		var region := _region_of(node)
+		if not region.is_empty():
+			# Convex pieces: a hairline round each would show their seams, so
+			# it goes round the outline instead.
+			if hairline > 0.0 and paint.get("type") == Paint.SOLID:
+				var c := Paint.first_color(paint)
+				c.a *= float(paint.get("opacity", 1.0)) * alpha
+				if c.a >= 0.99:
+					for ring: PackedVector2Array in region["rings"]:
+						var line := ring.duplicate()
+						line.append(ring[0])
+						var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
+						for piece: PackedVector2Array in pieces:
+							_ci.draw_polyline(piece, c, hairline, true)
+			hairline = 0.0
 		for poly in polys:
 			if Paint.is_image(paint):
 				PaintRenderer.draw_image(_ci, paint, poly, node, state.document, alpha)
@@ -1649,6 +1688,22 @@ func _draw_stroke(node: DesignNode, alpha: float, clip: PackedVector2Array) -> v
 		for line: PackedVector2Array in [geo["shaft"]] + geo["strokes"]:
 			bands.append([PaintRenderer.stroke_band(line, false, Paint.STROKE_CENTER, w), false])
 		cap_fills = geo["fills"]
+	elif node.is_boolean():
+		# Every outline of the result is stroked. Holes run the other way, so
+		# inside and outside swap for them.
+		for ring: PackedVector2Array in state.document.get_boolean_result(node)["rings"]:
+			var align := node.stroke_align
+			if Geometry2D.is_polygon_clockwise(ring):
+				align = {Paint.STROKE_INSIDE: Paint.STROKE_OUTSIDE, Paint.STROKE_OUTSIDE: Paint.STROKE_INSIDE}.get(align, align)
+			bands.append([PaintRenderer.stroke_band(ring, true, align, w), true])
+	elif node.is_vector() and node.has_subpaths():
+		var xf := node.get_transform()
+		var ranges := node.get_subpath_ranges()
+		var lines := node.get_path_polylines()
+		for k in lines.size():
+			var line: PackedVector2Array = xf * lines[k]
+			if line.size() >= 2:
+				bands.append([PaintRenderer.stroke_band(line, ranges[k][2], node.stroke_align, w), ranges[k][2]])
 	elif node.is_vector():
 		var pts := node.get_transform() * node.get_path_polyline()
 		if pts.size() < 2:
@@ -2119,6 +2174,26 @@ func _draw_text_session() -> void:
 
 
 func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
+	if node.is_boolean() or (node.is_vector() and node.has_subpaths()):
+		var lines := []
+		if node.is_boolean():
+			for ring in state.document.get_boolean_result(node)["rings"]:
+				lines.append(_closed(ring))
+		else:
+			var xf := node.get_transform()
+			var ranges := node.get_subpath_ranges()
+			var polys := node.get_path_polylines()
+			for k in polys.size():
+				lines.append(_closed(xf * polys[k]) if ranges[k][2] else xf * polys[k])
+		if lines.is_empty():
+			_ci.draw_rect(_bounds_to_screen(node.get_bounds()), color, false, width)
+		for line: PackedVector2Array in lines:
+			var screen_pts := PackedVector2Array()
+			for p in line:
+				screen_pts.append(world_to_screen(p))
+			if screen_pts.size() >= 2:
+				_ci.draw_polyline(screen_pts, color, width, true)
+		return
 	if node.is_container():
 		_ci.draw_rect(_bounds_to_screen(node.get_bounds()), color, false, width)
 		return
