@@ -1,6 +1,8 @@
 class_name LayersPanel
 extends VBoxContainer
-## The layer list, frontmost layer at the top.
+## The layer list, frontmost layer at the top. Frames and groups show their
+## children indented below them and can be expanded or collapsed; selecting a
+## layer on the canvas expands the containers around it.
 
 var state: AppState
 var _list: VBoxContainer
@@ -10,6 +12,8 @@ var _rows := {}
 var _rebuild_queued := false
 var _drop_row: LayerRow
 var _drop_side := 0
+## Ids of expanded frames and groups.
+var _expanded := {}
 var _title: Label
 var _search: LineEdit
 var _filter := ""
@@ -95,12 +99,42 @@ func _rebuild() -> void:
 		child.queue_free()
 		_list.remove_child(child)
 	_rows.clear()
-	var nodes := state.document.nodes
-	for i in range(nodes.size() - 1, -1, -1):
-		var row := LayerRow.new(self, nodes[i].id)
-		_list.add_child(row)
-		_rows[nodes[i].id] = row
+	_add_rows(state.document.get_child_map(), "", 0)
 	_apply_filter()
+
+
+func _add_rows(child_map: Dictionary, parent_id: String, depth: int) -> void:
+	var children: Array = child_map.get(parent_id, [])
+	for i in range(children.size() - 1, -1, -1):
+		var node: DesignNode = children[i]
+		var row := LayerRow.new(self, node.id)
+		row.depth = depth
+		row.has_children = child_map.has(node.id) and not child_map[node.id].is_empty()
+		_list.add_child(row)
+		_rows[node.id] = row
+		if row.has_children and is_expanded(node.id):
+			_add_rows(child_map, node.id, depth + 1)
+
+
+func is_expanded(id: String) -> bool:
+	return _expanded.has(id)
+
+
+func toggle_expanded(id: String) -> void:
+	if _expanded.has(id):
+		_expanded.erase(id)
+	else:
+		_expanded[id] = true
+	_rebuild()
+
+
+## True when one of the layer's containers is selected (drawn with a lighter
+## highlight).
+func is_inside_selection(id: String) -> bool:
+	for a in state.document.get_ancestors(id):
+		if state.is_selected(a.id):
+			return true
+	return false
 
 
 ## Find mode: a search field that filters the list by layer name.
@@ -150,6 +184,14 @@ func _on_node_changed(id: String) -> void:
 
 
 func _on_selection_changed() -> void:
+	var expanded_more := false
+	for id in state.selection:
+		for a in state.document.get_ancestors(id):
+			if not _expanded.has(a.id):
+				_expanded[a.id] = true
+				expanded_more = true
+	if expanded_more:
+		_rebuild()
 	for row in _rows.values():
 		row.queue_redraw()
 	if state.selection.size() > 0:
@@ -227,26 +269,24 @@ func _filler_can_drop(_pos: Vector2, data: Variant) -> bool:
 
 
 func _filler_drop(_pos: Vector2, data: Variant) -> void:
-	# Dropped below the last row: send to the back.
-	var order := state.document.get_order().filter(func(id): return not data["ids"].has(id))
-	var moved := state.document.get_order().filter(func(id): return data["ids"].has(id))
-	state.set_order(moved + order)
+	# Dropped below the last row: send to the back of the page.
 	set_drop_hint(null, 0)
+	state.move_layers(data["ids"], "", "", false, "Reorder layers")
 
 
-## Moves `ids` next to `target_id`: above it in the list (in front) or below.
+## Moves `ids` next to `target_id`, in the same container: above it in the
+## list (in front) or below.
 func drop_layers(ids: Array, target_id: String, above: bool) -> void:
 	set_drop_hint(null, 0)
-	if ids.has(target_id):
+	var target := state.document.get_node_by_id(target_id)
+	if target == null or ids.has(target_id):
 		return
-	var order := state.document.get_order()
-	var moved := order.filter(func(id): return ids.has(id))
-	var rest := order.filter(func(id): return not ids.has(id))
-	var target_index := rest.find(target_id)
-	if target_index < 0:
-		return
-	# The list is drawn front to back, so "above" means a higher index.
-	var insert_at := target_index + 1 if above else target_index
-	var new_order := rest.slice(0, insert_at) + moved + rest.slice(insert_at)
-	state.set_order(new_order)
-	state.set_selection(moved)
+	state.move_layers(ids, target.parent_id, target_id, above, "Reorder layers")
+
+
+## Moves `ids` into the frame or group `target_id`, in front of its children.
+func drop_into(ids: Array, target_id: String) -> void:
+	set_drop_hint(null, 0)
+	state.move_layers(ids, target_id, "", true, "Move into " + state.document.get_node_by_id(target_id).name)
+	_expanded[target_id] = true
+	_queue_rebuild()
