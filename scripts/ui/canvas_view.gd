@@ -957,9 +957,8 @@ func _drag_marquee(pos: Vector2) -> void:
 func _begin_create(screen: Vector2, snap := true) -> void:
 	_structure_before = state.capture()
 	_snapper = _make_snapper([])
-	var node_type := AppState.node_type_for_tool(state.tool)
-	var node := DesignNode.create(node_type)
-	node.name = state.document.next_name(node_type)
+	var node := AppState.create_node_for_tool(state.tool)
+	node.name = state.document.next_name(node.type, AppState.tool_label(state.tool) if state.tool == AppState.Tool.ARROW else "")
 	node.position = _snap_point(screen_to_world(screen), snap)
 	node.size = Vector2.ZERO
 	# Shapes and frames drawn inside a frame go into it, in front.
@@ -1015,7 +1014,7 @@ func _finish_create(was_dragged: bool) -> void:
 		state.document.set_node_props(node.id, {"width": maxf(node.size.x, 1.0), "height": maxf(node.size.y, 1.0)})
 	if node.is_frame() and was_dragged:
 		_adopt_enclosed(node)
-	state.commit_structure("Add " + DesignNode.type_label(node.type).to_lower(), _structure_before)
+	state.commit_structure("Add " + ("arrow" if node.is_arrow() else DesignNode.type_label(node.type).to_lower()), _structure_before)
 	_structure_before = {}
 	state.set_tool(AppState.Tool.MOVE)
 
@@ -1350,17 +1349,16 @@ func _draw_stroke(node: DesignNode, alpha: float, clip: PackedVector2Array) -> v
 	if node.stroke.a <= 0.0 or node.stroke_width <= 0.0:
 		return
 	var color := _fade(node.stroke, alpha)
-	var line: PackedVector2Array
 	if node.type == DesignNode.TYPE_LINE:
-		line = PackedVector2Array([node.position, node.get_end()])
-	else:
-		var b := node.get_bounds()
-		if b.size.x <= 0.0 or b.size.y <= 0.0:
-			return
-		var pts := node.get_outline()
-		if pts.size() < 3:
-			return
-		line = _closed(pts)
+		_draw_line_node(node, color, clip)
+		return
+	var b := node.get_bounds()
+	if b.size.x <= 0.0 or b.size.y <= 0.0:
+		return
+	var pts := node.get_outline()
+	if pts.size() < 3:
+		return
+	var line := _closed(pts)
 	# Strokes are centred on the outline.
 	var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
 	for piece in pieces:
@@ -1464,6 +1462,23 @@ func _draw_text(node: DesignNode, alpha: float, override := Color(0, 0, 0, 0), c
 		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 	else:
 		draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
+
+
+## A line with its start and end caps (see DesignNode.get_line_geometry).
+func _draw_line_node(node: DesignNode, color: Color, clip: PackedVector2Array) -> void:
+	var geo := node.get_line_geometry()
+	var lines: Array = [geo["shaft"]] + geo["strokes"]
+	for line: PackedVector2Array in lines:
+		var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
+		for piece: PackedVector2Array in pieces:
+			if piece.size() >= 2:
+				draw_polyline(piece, color, node.stroke_width, true)
+	for pts: PackedVector2Array in geo["fills"]:
+		var parts: Array = [pts] if clip.is_empty() else Geometry2D.intersect_polygons(pts, clip)
+		for part: PackedVector2Array in parts:
+			if part.size() >= 3:
+				draw_colored_polygon(part, color)
+				draw_polyline(_closed(part), color, 1.0 / zoom, true)
 
 
 static func _fade(c: Color, alpha: float) -> Color:

@@ -20,6 +20,12 @@ var _background_hex: LineEdit
 var _fields := {}
 var _radius_field: NumberField
 var _appearance_row: HBoxContainer
+var _shape_row: HBoxContainer
+var _ratio_field: NumberField
+var _ratio_spacer: Control
+var _caps_row: HBoxContainer
+var _start_cap: OptionButton
+var _end_cap: OptionButton
 var _clip_check: CheckBox
 var _stroke_section: VBoxContainer
 var _fill_section: VBoxContainer
@@ -224,6 +230,20 @@ func _build_selection_section() -> void:
 	_radius_field = _number("corner_radius", "", "radius", 0.0)
 	_appearance_row = _pair(opacity, _radius_field)
 	appearance_box.add_child(_appearance_row)
+	# Polygons and stars: corner count, and for stars the inner radius ratio.
+	var count := _number("point_count", "", "point_count", DesignNode.MIN_POINTS)
+	count.max_value = DesignNode.MAX_POINTS
+	count.decimals = 0
+	count.tooltip_text = "Count"
+	_ratio_field = _number("star_ratio", "", "star_ratio", DesignNode.MIN_STAR_RATIO * 100.0, "%", 0.5)
+	_ratio_field.max_value = 100.0
+	_ratio_field.decimals = 1
+	_ratio_field.tooltip_text = "Ratio"
+	_ratio_spacer = Control.new()
+	_ratio_spacer.size_flags_horizontal = SIZE_EXPAND_FILL
+	_shape_row = _pair(count, _ratio_field)
+	_shape_row.add_child(_ratio_spacer)
+	appearance_box.add_child(_shape_row)
 	_clip_check = CheckBox.new()
 	_clip_check.text = "Clip content"
 	_clip_check.focus_mode = FOCUS_NONE
@@ -255,6 +275,32 @@ func _build_selection_section() -> void:
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = SIZE_EXPAND_FILL
 	_stroke_rows.add_child(_pair(weight, spacer))
+	# Lines: start and end point caps, with a button to swap them.
+	_start_cap = _cap_menu("start_cap", "Start point")
+	_end_cap = _cap_menu("end_cap", "End point")
+	var swap := ToolbarButton.new("swap", "Swap start and end points", Vector2(28, 28))
+	swap.pressed.connect(_on_swap_caps)
+	_caps_row = HBoxContainer.new()
+	_caps_row.add_theme_constant_override("separation", 4)
+	_caps_row.add_child(_start_cap)
+	_caps_row.add_child(swap)
+	_caps_row.add_child(_end_cap)
+	_stroke_rows.add_child(_caps_row)
+
+
+func _cap_menu(key: String, tooltip: String) -> OptionButton:
+	var menu := OptionButton.new()
+	menu.tooltip_text = tooltip
+	menu.focus_mode = FOCUS_NONE
+	menu.fit_to_longest_item = false
+	menu.size_flags_horizontal = SIZE_EXPAND_FILL
+	menu.custom_minimum_size = Vector2(0, 28)
+	menu.clip_text = true
+	for cap in DesignNode.CAPS:
+		menu.add_item(DesignNode.cap_label(cap))
+		menu.set_item_metadata(menu.item_count - 1, cap)
+	menu.item_selected.connect(_on_cap_selected.bind(menu, key))
+	return menu
 
 
 func _build_typography_section() -> void:
@@ -397,7 +443,7 @@ func _refresh() -> void:
 		return
 
 	var first: DesignNode = nodes[0]
-	_title.text = DesignNode.type_label(first.type) if nodes.size() == 1 else "%d layers" % nodes.size()
+	_title.text = ("Arrow" if first.is_arrow() else DesignNode.type_label(first.type)) if nodes.size() == 1 else "%d layers" % nodes.size()
 	var editable := nodes.any(func(n): return not n.locked)
 	for f in _fields.values():
 		f.editable = editable
@@ -422,7 +468,16 @@ func _refresh() -> void:
 	_set_field("rotation", nodes, func(n): return n.get_rotation_degrees())
 	_set_field("opacity", nodes, func(n): return n.opacity * 100.0)
 	_set_field("corner_radius", nodes, func(n): return n.corner_radius)
-	_radius_field.visible = nodes.all(func(n): return n.type == DesignNode.TYPE_RECT or n.is_frame())
+	_radius_field.visible = nodes.all(func(n): return n.type in [DesignNode.TYPE_RECT, DesignNode.TYPE_POLYGON, DesignNode.TYPE_STAR] or n.is_frame())
+	var shapes_only := nodes.all(func(n): return n.type in [DesignNode.TYPE_POLYGON, DesignNode.TYPE_STAR])
+	var stars_only := nodes.all(func(n): return n.type == DesignNode.TYPE_STAR)
+	_shape_row.visible = shapes_only
+	_ratio_field.visible = stars_only
+	_ratio_spacer.visible = not stars_only
+	if shapes_only:
+		_set_field("point_count", nodes, func(n): return float(n.point_count))
+		if stars_only:
+			_set_field("star_ratio", nodes, func(n): return n.star_ratio * 100.0)
 	var frames_only := nodes.all(func(n): return n.is_frame())
 	_clip_check.visible = frames_only
 	if frames_only:
@@ -462,9 +517,21 @@ func _refresh() -> void:
 			_stroke_hex.text = _hex(c)
 		_set_field("stroke_opacity", nodes, func(n): return n.stroke.a * 100.0)
 		_set_field("stroke_width", nodes, func(n): return n.stroke_width)
+	_caps_row.visible = lines_only
+	if lines_only:
+		_set_cap_menu(_start_cap, nodes, "start_cap")
+		_set_cap_menu(_end_cap, nodes, "end_cap")
 	_updating = false
 
 
+## Shows the shared cap, or no selection when the lines differ.
+func _set_cap_menu(menu: OptionButton, nodes: Array, key: String) -> void:
+	var cap: String = nodes[0].get(key)
+	if nodes.any(func(n): return n.get(key) != cap):
+		menu.select(-1)
+		menu.text = "Mixed"
+		return
+	menu.select(DesignNode.CAPS.find(cap))
 func _refresh_typography(nodes: Array) -> void:
 	var texts := nodes.filter(func(n): return n.type == DesignNode.TYPE_TEXT)
 	_set_section_visible(_typography_box, not texts.is_empty())
@@ -602,6 +669,10 @@ func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 				d["opacity"] = value / 100.0
 			"corner_radius", "stroke_width":
 				d[key] = value
+			"point_count":
+				d[key] = clampi(roundi(value), DesignNode.MIN_POINTS, DesignNode.MAX_POINTS)
+			"star_ratio":
+				d[key] = clampf(value / 100.0, DesignNode.MIN_STAR_RATIO, 1.0)
 			"font_size", "letter_spacing":
 				if d.get("type") == DesignNode.TYPE_TEXT:
 					d[key] = value
@@ -619,6 +690,26 @@ func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 	return after
 
 
+func _line_ids() -> Array:
+	return state.get_selected_nodes().filter(func(n): return not n.locked and n.type == DesignNode.TYPE_LINE).map(func(n): return n.id)
+
+
+func _on_cap_selected(index: int, menu: OptionButton, key: String) -> void:
+	if _updating or index < 0:
+		return
+	var label := "Change start point" if key == "start_cap" else "Change end point"
+	state.set_props(_line_ids(), {key: menu.get_item_metadata(index)}, label)
+
+
+func _on_swap_caps() -> void:
+	var before := state.snapshot(_line_ids())
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		d["start_cap"] = before[id]["end_cap"]
+		d["end_cap"] = before[id]["start_cap"]
+		after[id] = d
+	state.commit_props("Swap start and end points", before, after)
 ## Sets each selected layer's angle, turning it about its own centre together
 ## with its descendants.
 func _compute_rotation(before: Dictionary, roots: Array, value: float) -> Dictionary:

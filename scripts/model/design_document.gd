@@ -340,8 +340,11 @@ func get_content_bounds() -> Rect2:
 	return bounds
 
 
-func next_name(node_type: String) -> String:
-	var label := DesignNode.type_label(node_type)
+## "Rectangle 3" and so on. Pass `label` to number a different stem, such as
+## "Arrow" for lines drawn with the Arrow tool.
+func next_name(node_type: String, label := "") -> String:
+	if label == "":
+		label = DesignNode.type_label(node_type)
 	var highest := 0
 	for node in nodes:
 		if node.name.begins_with(label + " "):
