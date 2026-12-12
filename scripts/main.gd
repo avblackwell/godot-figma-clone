@@ -1,7 +1,8 @@
 extends Control
-## The app window: file tabs along the top, one EditorWorkspace per tab
-## below. Handles app-level commands (new, open, save, tabs, quit), keyboard
-## routing, quick actions and file dialogs.
+## The app window: file tabs along the top (in the title bar, see
+## WindowChrome), one EditorWorkspace per tab below. Handles app-level
+## commands (new, open, save, tabs, window, quit), keyboard routing, quick
+## actions and file dialogs.
 
 const APP_NAME := "Godot Design Editor"
 
@@ -26,6 +27,15 @@ var properties: PropertiesPanel:
 		return active().properties
 
 var _tabs: FileTabBar
+var chrome: WindowChrome
+var _tab_menu: TabMenu
+var _tab_context: PopupMenu
+## The tab the right-click menu was opened on.
+var _context_tab := -1
+## Saved files whose tabs were closed, most recent first:
+## [{"title": String, "path": String}]. Untitled files can't come back.
+var recently_closed: Array = []
+const MAX_RECENTLY_CLOSED := 20
 var _home: HomeView
 var _stack: Control
 var _quick_actions: QuickActions
@@ -85,6 +95,8 @@ func _build_ui() -> void:
 	_tabs.tab_close_pressed.connect(close_tab)
 	_tabs.tab_moved.connect(_on_tab_moved)
 	_tabs.new_tab_pressed.connect(func(): new_tab())
+	_tabs.tab_context_requested.connect(_show_tab_context)
+	_tabs.tab_menu_requested.connect(show_tab_menu)
 	root.add_child(_tabs)
 
 	_stack = Control.new()
@@ -100,6 +112,23 @@ func _build_ui() -> void:
 	_quick_actions = QuickActions.new()
 	_quick_actions.command_chosen.connect(run_command)
 	add_child(_quick_actions)
+
+	_tab_menu = TabMenu.new()
+	_tab_menu.open_tab_chosen.connect(_select)
+	_tab_menu.closed_tab_chosen.connect(reopen_closed_tab)
+	add_child(_tab_menu)
+	_tab_context = PopupMenu.new()
+	_tab_context.index_pressed.connect(func(i): _on_tab_context(str(_tab_context.get_item_metadata(i))))
+	add_child(_tab_context)
+
+	# Last, so its window-edge resize handles stay above everything.
+	chrome = WindowChrome.new()
+	chrome.header_height = FileTabBar.HEIGHT
+	chrome.close_requested.connect(func(): run_command("quit"))
+	add_child(chrome)
+	_tabs.chrome = chrome
+	if OS.get_name() == "macOS" and not Engine.is_embedded_in_editor():
+		_build_mac_menu_bar()
 
 
 func new_tab() -> EditorWorkspace:
@@ -149,6 +178,7 @@ func close_tab(index: int) -> void:
 	var ws := workspaces[index]
 	var close := func():
 		var was_current := index == current_index
+		_remember_closed(ws)
 		workspaces.remove_at(index)
 		ws.queue_free()
 		if workspaces.is_empty():
@@ -162,6 +192,114 @@ func close_tab(index: int) -> void:
 		_confirm_discard(close, "%s has unsaved changes. Close it anyway?" % ws.get_title())
 	else:
 		close.call()
+
+
+## Closes several tabs, asking once if any has unsaved changes.
+func close_tabs(indices: Array) -> void:
+	var targets: Array[EditorWorkspace] = []
+	for i in indices:
+		if i >= 0 and i < workspaces.size():
+			targets.append(workspaces[i])
+	if targets.is_empty():
+		return
+	var close := func():
+		var keep := active()
+		var keep_index := current_index
+		for ws in targets:
+			var i := workspaces.find(ws)
+			if i < 0:
+				continue
+			_remember_closed(ws)
+			workspaces.remove_at(i)
+			ws.queue_free()
+		if workspaces.is_empty():
+			show_home()
+		elif keep and workspaces.has(keep):
+			_select(workspaces.find(keep))
+		else:
+			_select(clampi(keep_index, 0, workspaces.size() - 1))
+	var dirty := targets.filter(func(w): return w.state.is_dirty())
+	if dirty.is_empty():
+		close.call()
+	else:
+		var msg := "%s has unsaved changes. Close it anyway?" % dirty[0].get_title() if dirty.size() == 1 else "%d files have unsaved changes. Close them anyway?" % dirty.size()
+		_confirm_discard(close, msg)
+
+
+func close_other_tabs(index: int) -> void:
+	var others := []
+	for i in workspaces.size():
+		if i != index:
+			others.append(i)
+	if index >= 0 and index < workspaces.size():
+		_select(index)
+	close_tabs(others)
+
+
+func close_all_tabs() -> void:
+	close_tabs(range(workspaces.size()))
+
+
+func _remember_closed(ws: EditorWorkspace) -> void:
+	var path := ws.state.file_path
+	if path == "":
+		return
+	recently_closed = recently_closed.filter(func(e): return e["path"] != path)
+	recently_closed.push_front({"title": ws.get_title(), "path": path})
+	if recently_closed.size() > MAX_RECENTLY_CLOSED:
+		recently_closed.resize(MAX_RECENTLY_CLOSED)
+
+
+## Opens a recently closed tab again (the most recent with no index).
+func reopen_closed_tab(index := 0) -> void:
+	if index < 0 or index >= recently_closed.size():
+		return
+	var entry: Dictionary = recently_closed[index]
+	recently_closed.remove_at(index)
+	if not FileAccess.file_exists(entry["path"]):
+		_show_error("%s is no longer at %s." % [entry["title"], entry["path"]])
+		return
+	open_path(entry["path"])
+
+
+func show_tab_menu(anchor := Rect2()) -> void:
+	if anchor.size == Vector2.ZERO:
+		anchor = _tabs.menu_button_screen_rect()
+	var open_tabs := []
+	for i in workspaces.size():
+		open_tabs.append({"title": workspaces[i].get_title(), "path": workspaces[i].state.file_path, "current": i == current_index})
+	_tab_menu.open(anchor, open_tabs, recently_closed)
+
+
+func _show_tab_context(index: int, at: Vector2) -> void:
+	_context_tab = index
+	_tab_context.clear()
+	for c in ["close_tab", "close_other_tabs", "close_all_tabs", "-", "reopen_closed_tab"]:
+		if c == "-":
+			_tab_context.add_separator()
+			continue
+		_tab_context.add_item(Commands.label(c), -1, Commands.accel(c))
+		_tab_context.set_item_metadata(_tab_context.item_count - 1, c)
+	_tab_context.set_item_disabled(1, workspaces.size() < 2)
+	_tab_context.set_item_disabled(4, recently_closed.is_empty())
+	_tab_context.reset_size()
+	_tab_context.popup(Rect2i(Vector2i(at), Vector2i.ZERO))
+
+
+func _on_tab_context(command: String) -> void:
+	var i := _context_tab
+	_context_tab = -1
+	if i < 0 or i >= workspaces.size():
+		return
+	match command:
+		"close_tab":
+			close_tab(i)
+		"close_other_tabs":
+			close_other_tabs(i)
+		"close_all_tabs":
+			close_all_tabs()
+		"reopen_closed_tab":
+			reopen_closed_tab()
 
 
 func _refresh_tabs() -> void:
@@ -180,6 +318,32 @@ func _refresh_tabs() -> void:
 		get_window().title = "Home – " + APP_NAME
 
 
+## On macOS the menus live in the system menu bar, as in other Mac apps,
+## plus a Window menu. (Elsewhere they are in the main menu button.)
+## Shortcuts are left off these items: the app handles its keys itself, and
+## menu key equivalents would take keys from text fields first.
+func _build_mac_menu_bar() -> void:
+	var bar := MenuBar.new()
+	bar.prefer_global_menu = true
+	bar.mouse_filter = MOUSE_FILTER_IGNORE
+	add_child(bar)
+	var entries := EditorWorkspace.menu_entries()
+	entries.append(["Window", ["minimize_window", "zoom_window", "toggle_fullscreen", "-", "next_tab", "previous_tab", "show_tab_menu", "reopen_closed_tab", "-", "close_other_tabs", "close_all_tabs"]])
+	for entry in entries:
+		var menu := Commands.make_menu(entry[1], run_command)
+		menu.name = entry[0]
+		_strip_accelerators(menu)
+		bar.add_child(menu)
+
+
+static func _strip_accelerators(menu: PopupMenu) -> void:
+	for i in menu.item_count:
+		menu.set_item_accelerator(i, 0)
+	for child in menu.get_children():
+		if child is PopupMenu:
+			_strip_accelerators(child)
+
+
 # --- Present mode -----------------------------------------------------------
 
 ## Plays the prototype of `ws`'s active page over the whole window.
@@ -188,7 +352,9 @@ func present(ws: EditorWorkspace, frame_id := "") -> void:
 	ws.canvas.finish_path_session()
 	ws.canvas.end_text_edit()
 	present_view = PresentView.new()
+	present_view.chrome = chrome
 	add_child(present_view)
+	move_child(chrome, -1)
 	present_view.setup(ws.state, frame_id)
 	present_view.closed.connect(close_present)
 
@@ -235,6 +401,21 @@ func run_command(command: String) -> void:
 		"previous_tab":
 			if not workspaces.is_empty():
 				_select((current_index - 1 + workspaces.size()) % workspaces.size())
+		"reopen_closed_tab":
+			reopen_closed_tab()
+		"close_other_tabs":
+			if active():
+				close_other_tabs(current_index)
+		"close_all_tabs":
+			close_all_tabs()
+		"show_tab_menu":
+			show_tab_menu()
+		"toggle_fullscreen":
+			chrome.toggle_fullscreen()
+		"minimize_window":
+			chrome.minimize()
+		"zoom_window":
+			chrome.toggle_maximize()
 		"tool_image":
 			if active():
 				var ws := active()
@@ -264,10 +445,13 @@ func handle_shortcut(event: InputEvent) -> bool:
 	if k == null:
 		return false
 	if present_view:
+		if k.pressed and Commands.for_event(k) == "toggle_fullscreen":
+			run_command("toggle_fullscreen")
+			return true
 		return present_view.handle_key(k) if k.pressed else true
 	if active() == null:
 		var cmd := Commands.for_event(k) if k.pressed else ""
-		if cmd in ["new", "open", "next_tab", "previous_tab", "quit", "quick_actions"]:
+		if cmd in Commands.WINDOW_COMMANDS:
 			run_command(cmd)
 			return true
 		return false
@@ -275,7 +459,7 @@ func handle_shortcut(event: InputEvent) -> bool:
 		# An old version is on screen: only viewing commands and app
 		# commands (save, tabs, quit) apply.
 		var app_cmd := Commands.for_event(k) if k.pressed else ""
-		if app_cmd in ["new", "open", "save", "save_as", "close_tab", "next_tab", "previous_tab", "quit", "quick_actions", "export"]:
+		if app_cmd in Commands.WINDOW_COMMANDS or app_cmd in ["save", "save_as", "export"]:
 			run_command(app_cmd)
 			return true
 		return active().preview_key(k)

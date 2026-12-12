@@ -22,6 +22,13 @@ static func table() -> Dictionary:
 			"close_tab": ["Close tab", c | KEY_W],
 			"next_tab": ["Next tab", c | KEY_TAB],
 			"previous_tab": ["Previous tab", c | s | KEY_TAB],
+			"reopen_closed_tab": ["Reopen closed tab", c | s | KEY_T],
+			"close_other_tabs": ["Close other tabs", 0],
+			"close_all_tabs": ["Close all tabs", 0],
+			"show_tab_menu": ["Search tabs…", 0],
+			"toggle_fullscreen": ["Full screen", (KEY_MASK_CTRL | KEY_MASK_META | KEY_F) if is_mac() else KEY_F11],
+			"minimize_window": ["Minimize", (KEY_MASK_META | KEY_M) if is_mac() else 0],
+			"zoom_window": ["Zoom" if is_mac() else "Maximize", 0],
 			"quit": ["Quit", c | KEY_Q],
 			"undo": ["Undo", c | KEY_Z],
 			"redo": ["Redo", c | s | KEY_Z],
@@ -137,7 +144,15 @@ static func table() -> Dictionary:
 
 
 ## Commands that leave the document as it is, the only ones Dev Mode runs.
-const DEV_MODE_COMMANDS := ["new", "open", "save", "save_as", "export", "close_tab", "next_tab", "previous_tab",
+## Commands about tabs and the window, which work whatever the tab shows
+## (Home, Dev Mode, an old version).
+const WINDOW_COMMANDS := ["new", "open", "close_tab", "next_tab", "previous_tab", "reopen_closed_tab",
+	"close_other_tabs", "close_all_tabs", "show_tab_menu", "toggle_fullscreen", "minimize_window", "zoom_window",
+	"quit", "quick_actions"]
+
+const DEV_MODE_COMMANDS := ["reopen_closed_tab", "close_other_tabs", "close_all_tabs", "show_tab_menu",
+	"toggle_fullscreen", "minimize_window", "zoom_window",
+	"new", "open", "save", "save_as", "export", "close_tab", "next_tab", "previous_tab",
 	"quit", "copy", "select_all", "deselect", "find", "quick_actions", "zoom_in", "zoom_out", "zoom_fit",
 	"zoom_selection", "zoom_50", "zoom_100", "zoom_200", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid",
 	"toggle_snap_pixel", "toggle_snap_objects", "toggle_minimize", "toggle_ui", "tool_move", "tool_hand",
@@ -166,6 +181,9 @@ static func shortcut_text(command: String) -> String:
 	ev.command_or_control_autoremap = (key & KEY_MASK_CMD_OR_CTRL) != 0
 	ev.shift_pressed = (key & KEY_MASK_SHIFT) != 0
 	ev.alt_pressed = (key & KEY_MASK_ALT) != 0
+	if not ev.command_or_control_autoremap:
+		ev.ctrl_pressed = (key & KEY_MASK_CTRL) != 0
+		ev.meta_pressed = (key & KEY_MASK_META) != 0
 	var text := ev.as_text_keycode()
 	# Show punctuation keys as the characters printed on them.
 	var parts := text.split("+")
@@ -180,6 +198,10 @@ const KEY_SYMBOLS := {
 	"Apostrophe": "'", "Backslash": "\\", "Slash": "/", "Comma": ",",
 	"Period": ".", "Semicolon": ";", "QuoteLeft": "`",
 }
+
+
+static func is_mac() -> bool:
+	return OS.get_name() == "macOS"
 
 
 ## The Copy/Paste as submenu, as an entry for make_menu() and fill_menu().
@@ -225,6 +247,10 @@ static func for_event(k: InputEventKey) -> String:
 	var shift := k.shift_pressed
 	var alt := k.alt_pressed
 	var code := k.keycode
+	if is_mac() and k.ctrl_pressed and k.meta_pressed and code == KEY_F and not shift and not alt:
+		return "toggle_fullscreen"
+	if code == KEY_F11 and not is_mac() and not cmd and not shift and not alt:
+		return "toggle_fullscreen"
 	if cmd:
 		match code:
 			KEY_Z:
@@ -236,7 +262,9 @@ static func for_event(k: InputEventKey) -> String:
 					return "save_version"
 				return "save_as" if shift else "save"
 			KEY_M:
-				return "use_as_mask" if alt else ""
+				if alt:
+					return "use_as_mask"
+				return "minimize_window" if is_mac() and not shift else ""
 			KEY_O:
 				return "open"
 			KEY_E:
@@ -247,6 +275,8 @@ static func for_event(k: InputEventKey) -> String:
 				return "close_tab"
 			KEY_TAB:
 				return "previous_tab" if shift else "next_tab"
+			KEY_T:
+				return "reopen_closed_tab" if shift and not alt else ""
 			KEY_Q:
 				return "quit"
 			KEY_C:

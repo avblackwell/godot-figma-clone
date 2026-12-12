@@ -21,6 +21,10 @@ config/icon="res://icon.svg"
 
 window/size/viewport_width=1440
 window/size/viewport_height=900
+window/size/borderless.windows=true
+window/size/borderless.linuxbsd=true
+window/size/extend_to_title=true
+window/size/enable_toggle_fullscreen_shortcut=false
 window/energy_saving/keep_screen_on=false
 
 [gui]
