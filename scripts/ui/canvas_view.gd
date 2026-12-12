@@ -170,6 +170,10 @@ var spacing_overlay_id := "":
 ## Present mode: draw only this top-level frame (and what is in it), with
 ## no page background, overlays or editing.
 var present_root_id := ""
+## Read-only viewing (an old version): pan, zoom and select only. Clicks
+## select layers and drags draw a marquee or pan; nothing moves, resizes or
+## gets edited, and there is no context menu.
+var view_only := false
 var _crop_shown := Rect2()
 
 
@@ -408,6 +412,8 @@ func _on_mouse_button(mb: InputEventMouseButton) -> void:
 					return
 				if _space_held or state.tool == AppState.Tool.HAND:
 					_begin(Drag.PAN, mb.position)
+				elif view_only:
+					_view_only_press(mb)
 				elif text_session and _text_press(mb):
 					return
 				elif path_tools.press(mb):
@@ -429,6 +435,8 @@ func _on_mouse_button(mb: InputEventMouseButton) -> void:
 					state.set_selection([hit.id])
 				elif hit == null:
 					state.clear_selection()
+				if view_only:
+					return
 				context_menu_requested.emit(get_screen_transform() * mb.position)
 
 
@@ -552,6 +560,29 @@ func _on_left_press(mb: InputEventMouseButton) -> void:
 		elif not state.is_selected(hit.id):
 			state.set_selection([hit.id])
 		_begin_move(mb)
+	else:
+		_begin(Drag.MARQUEE, mb.position)
+		_marquee_parent = ""
+		_marquee_base = state.selection.duplicate() if mb.shift_pressed else []
+		if not mb.shift_pressed:
+			state.clear_selection()
+
+
+## A press while viewing read-only: select what was clicked, or start a
+## marquee.
+func _view_only_press(mb: InputEventMouseButton) -> void:
+	var hit := _pick(mb.position, mb.is_command_or_control_pressed())
+	if hit and _is_see_through_frame(hit) and _frame_label_at(mb.position) == null and not state.is_selected(hit.id) and not mb.shift_pressed:
+		_begin(Drag.MARQUEE, mb.position)
+		_marquee_base = []
+		_marquee_parent = hit.id
+		_click_select_id = hit.id
+		state.clear_selection()
+	elif hit:
+		if mb.shift_pressed:
+			state.toggle_selected(hit.id)
+		else:
+			state.set_selection([hit.id])
 	else:
 		_begin(Drag.MARQUEE, mb.position)
 		_marquee_parent = ""

@@ -483,6 +483,15 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			ci.draw_arc(p.call(8, 8.5), 5.0 * s, -PI * 0.35, PI * 1.45, 28, color, w, true)
 			var tip: Vector2 = p.call(8, 8.5) + Vector2(cos(-PI * 0.35), sin(-PI * 0.35)) * 5.0 * s
 			ci.draw_polyline(PackedVector2Array([tip + Vector2(-3.2, -0.4) * s, tip, tip + Vector2(-0.2, 3.0) * s]), color, w, true)
+		"history":
+			# A clock face with a counter-clockwise arrow around it.
+			ci.draw_arc(p.call(8, 8), 5.5 * s, -PI * 0.95, PI * 0.8, 32, color, w, true)
+			var start: Vector2 = p.call(8, 8) + Vector2(cos(-PI * 0.95), sin(-PI * 0.95)) * 5.5 * s
+			ci.draw_polyline(PackedVector2Array([start + Vector2(-0.6, -2.8) * s, start, start + Vector2(2.6, 0.4) * s]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(8, 5), p.call(8, 8.3), p.call(10.3, 9.6)]), color, w, true)
+		"more":
+			for x in [4.0, 8.0, 12.0]:
+				ci.draw_circle(p.call(x, 8), 1.2 * s, color)
 		"code":
 			# Angle brackets around a slash, for Dev Mode and code.
 			ci.draw_polyline(PackedVector2Array([p.call(5, 4.5), p.call(1.8, 8), p.call(5, 11.5)]), color, w, true)

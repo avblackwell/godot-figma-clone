@@ -109,6 +109,7 @@ func new_tab() -> EditorWorkspace:
 	ws.title_changed.connect(_refresh_tabs)
 	ws.export_requested.connect(start_export)
 	ws.present_requested.connect(func(id): present(ws, id))
+	ws.duplicate_requested.connect(open_copy)
 	_select(workspaces.size() - 1)
 	return ws
 
@@ -213,7 +214,7 @@ func run_command(command: String) -> void:
 			_show_open_dialog()
 		"export":
 			if active():
-				_export_dialog.open(state)
+				_export_dialog.open(active().view_state())
 		"save", "save_as":
 			if active() == null:
 				return
@@ -266,6 +267,14 @@ func handle_shortcut(event: InputEvent) -> bool:
 			run_command(cmd)
 			return true
 		return false
+	if active().preview_state:
+		# An old version is on screen: only viewing commands and app
+		# commands (save, tabs, quit) apply.
+		var app_cmd := Commands.for_event(k) if k.pressed else ""
+		if app_cmd in ["new", "open", "save", "save_as", "close_tab", "next_tab", "previous_tab", "quit", "quick_actions", "export"]:
+			run_command(app_cmd)
+			return true
+		return active().preview_key(k)
 	if k.keycode == KEY_SPACE and not k.is_command_or_control_pressed():
 		canvas.set_space_held(k.pressed)
 		return true
@@ -487,6 +496,16 @@ func open_path(path: String) -> void:
 		return
 	RecentFiles.add(path)
 	ws.canvas.zoom_to_fit.call_deferred()
+
+
+## Opens `data` (a document dict) as a new untitled file in its own tab.
+func open_copy(data: Dictionary, title: String) -> EditorWorkspace:
+	var ws := new_tab()
+	if ws.state.load_as_new(data, title) != OK:
+		_show_error("Could not open a copy of this version.")
+		return ws
+	ws.canvas.zoom_to_fit.call_deferred()
+	return ws
 
 
 func _save_to(ws: EditorWorkspace, path: String) -> void:

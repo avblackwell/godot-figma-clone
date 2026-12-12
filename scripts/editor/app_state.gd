@@ -15,6 +15,8 @@ signal selection_changed
 signal tool_changed(tool: int)
 ## The file path or the unsaved-changes flag changed.
 signal file_state_changed
+## The version history gained, lost or changed a version.
+signal history_changed
 ## The paint being edited in the paint picker changed (see paint_focus).
 signal paint_focus_changed
 ## Point editing of a vector layer started, ended, or its selected points changed.
@@ -66,6 +68,14 @@ var file_path := ""
 ## {"hash": String, "name": String}.
 var pending_images: Array = []
 var _saved_version := 0
+## Checkpoints and named versions of this document (see VersionHistory).
+var history := VersionHistory.new()
+## The name of an untitled document, such as a duplicated version's.
+var untitled_name := ""
+## True once the document changed after the last checkpoint.
+var _changed_since_checkpoint := false
+## Checks every minute whether an autosave checkpoint is due.
+var _autosave_timer: Timer
 ## The paint open in the paint picker, whose gradient handles the canvas
 ## shows: {"key": "fills" | "strokes", "index": int, "stop": int}, or {}.
 var paint_focus := {}
@@ -95,6 +105,11 @@ func _init() -> void:
 	undo_redo.version_changed.connect(_on_version_changed)
 	document.node_removed.connect(_on_node_removed)
 	document.reset.connect(_on_document_reset)
+	_autosave_timer = Timer.new()
+	_autosave_timer.wait_time = 60.0
+	_autosave_timer.autostart = true
+	_autosave_timer.timeout.connect(autosave_if_due)
+	add_child(_autosave_timer)
 
 
 func _notification(what: int) -> void:
@@ -286,14 +301,17 @@ func is_dirty() -> bool:
 
 func get_document_title() -> String:
 	if file_path == "":
-		return "Untitled"
+		return untitled_name if untitled_name != "" else "Untitled"
 	return file_path.get_file().get_basename()
 
 
 func new_document() -> void:
 	_page_selection.clear()
 	document.clear()
+	untitled_name = ""
+	history = VersionHistory.new()
 	_reset_history("")
+	history_changed.emit()
 
 
 func open_file(path: String) -> Error:
@@ -301,18 +319,123 @@ func open_file(path: String) -> Error:
 	if err != OK:
 		return err
 	_page_selection.clear()
+	history = VersionHistory.new()
+	if history.load_from_file(VersionHistory.sidecar_path(path)) != OK:
+		push_warning("Could not read the version history of %s." % path.get_file())
+		history = VersionHistory.new()
 	_reset_history(path)
+	_changed_since_checkpoint = false
+	history_changed.emit()
 	return OK
 
 
+## Saves the document to `path`, records an autosave checkpoint and writes
+## the version history next to it.
 func save_file(path: String) -> Error:
 	var err := document.save_to_file(path)
 	if err != OK:
 		return err
 	file_path = path
 	_saved_version = undo_redo.get_version()
+	checkpoint()
 	file_state_changed.emit()
 	return OK
+
+
+## Opens `data` (a document dict) as a new untitled document named `title`,
+## with unsaved changes. Used to duplicate a version as a new file.
+func load_as_new(data: Dictionary, title: String) -> Error:
+	var err := document.load_dict(data)
+	if err != OK:
+		return err
+	_page_selection.clear()
+	history = VersionHistory.new()
+	_reset_history("")
+	untitled_name = title
+	_saved_version = -1
+	_changed_since_checkpoint = true
+	file_state_changed.emit()
+	history_changed.emit()
+	return OK
+
+
+# --- Version history ----------------------------------------------------------
+
+## Records an autosave checkpoint if the document changed since the last
+## one (see VersionHistory.autosave).
+func checkpoint() -> void:
+	var before := [history.versions.size(), history.latest().get("time", 0.0)]
+	history.autosave(document.to_dict())
+	_changed_since_checkpoint = false
+	if before != [history.versions.size(), history.latest().get("time", 0.0)]:
+		_write_history()
+		history_changed.emit()
+
+
+## Called every minute: records a checkpoint once the document has changed
+## and the newest autosave's 30 minute window has passed.
+func autosave_if_due() -> void:
+	if not _changed_since_checkpoint:
+		return
+	var last := history.latest()
+	if last.is_empty() or history.now() - float(last["window"]) >= VersionHistory.AUTOSAVE_WINDOW:
+		checkpoint()
+
+
+## Saves the document as it is now as a named version (Ctrl+Alt+S).
+func save_version(title: String, description := "") -> Dictionary:
+	var v := history.add_named(document.to_dict(), title, description)
+	_changed_since_checkpoint = false
+	_write_history()
+	history_changed.emit()
+	return v
+
+
+## Names an autosave, edits a named version's info, or (with both empty)
+## removes a version's info.
+func set_version_info(id: String, title: String, description: String) -> void:
+	history.set_info(id, title, description)
+	_write_history()
+	history_changed.emit()
+
+
+## The name the history shows for a version.
+func version_label(v: Dictionary) -> String:
+	return v["title"] if v.get("kind", "") == VersionHistory.KIND_NAMED else VersionHistory.default_title(v)
+
+
+## Replaces the document with version `id`. Restoring loses nothing: the
+## state before it is kept as an autosave, and the restored state is
+## recorded as a new one. Clears undo history and leaves unsaved changes.
+func restore_version(id: String) -> bool:
+	var v := history.get_version(id)
+	var data := history.get_document(id)
+	if data.is_empty():
+		return false
+	var current := document.to_dict()
+	if history.differs_from_latest(current):
+		history.autosave(current, "Before restoring", true)
+	if document.load_dict(data) != OK:
+		return false
+	_page_selection.clear()
+	selection = []
+	history.autosave(document.to_dict(), "Restored %s" % version_label(v), true)
+	_reset_history(file_path)
+	_changed_since_checkpoint = false
+	_saved_version = -1
+	_write_history()
+	file_state_changed.emit()
+	history_changed.emit()
+	selection_changed.emit()
+	return true
+
+
+func _write_history() -> void:
+	if file_path == "" or history.is_empty():
+		return
+	var err := history.save_to_file(VersionHistory.sidecar_path(file_path))
+	if err != OK:
+		push_warning("Could not save the version history (%s)." % error_string(err))
 
 
 func _reset_history(path: String) -> void:
@@ -324,6 +447,7 @@ func _reset_history(path: String) -> void:
 
 
 func _on_version_changed() -> void:
+	_changed_since_checkpoint = true
 	file_state_changed.emit()
 
 

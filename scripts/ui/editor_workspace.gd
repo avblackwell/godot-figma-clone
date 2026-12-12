@@ -10,6 +10,8 @@ signal title_changed
 signal export_requested(targets: Array)
 ## Present mode was asked for, starting at `frame_id` ("" for the default).
 signal present_requested(frame_id: String)
+## Asks the app to open `data` (a document dict) in a new tab named `title`.
+signal duplicate_requested(data: Dictionary, title: String)
 
 const RAIL_WIDTH := 48.0
 ## The tools under the tool bar's move button.
@@ -73,6 +75,28 @@ var _frame_button: ToolbarButton
 var _frame_menu: PopupMenu
 var _view_menu: PopupMenu
 var _context_menu: PopupMenu
+var _center: Control
+var _left_box: VBoxContainer
+var _right_box: VBoxContainer
+
+## Version history: the panel in the right sidebar, the dialog for a
+## version's title and description, and the read-only preview of an old
+## version. The preview has its own AppState holding a copy of the version,
+## shown by its own canvas, pages and layers in place of the editor's, so
+## nothing done while previewing can reach the document.
+var history_panel: VersionHistoryPanel
+var version_dialog: VersionInfoDialog
+var history_open := false
+## The version being previewed, "" when showing the current document.
+var previewing_id := ""
+var preview_state: AppState
+var preview_canvas: CanvasView
+var _preview_left: VBoxContainer
+var _preview_bar: PanelContainer
+var _preview_title: Label
+
+## Commands that work while previewing an old version.
+const PREVIEW_COMMANDS := ["copy", "select_all", "deselect", "zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_50", "zoom_100", "zoom_200", "toggle_minimize", "toggle_ui", "previous_page", "next_page", "show_version_history", "select_parent", "select_children"]
 ## The bulk rename dialog (made the first time it is needed).
 var rename_dialog: BulkRenameDialog
 
@@ -114,6 +138,9 @@ func is_pristine() -> bool:
 # --- Commands ---------------------------------------------------------------
 
 func run_command(command: String) -> void:
+	if preview_state:
+		_run_preview_command(command)
+		return
 	if canvas.is_dragging():
 		return
 	if state.dev_mode and not Commands.allowed_in_dev_mode(command):
@@ -346,6 +373,10 @@ func run_command(command: String) -> void:
 
 		"present":
 			present_requested.emit("")
+		"save_version":
+			open_save_version_dialog()
+		"show_version_history":
+			show_history(true)
 		"show_design":
 			set_right_tab("design")
 		"show_prototype":
@@ -431,6 +462,7 @@ func _build() -> void:
 	var left_box := VBoxContainer.new()
 	left_box.add_theme_constant_override("separation", 0)
 	left.add_child(left_box)
+	_left_box = left_box
 	left_box.add_child(_build_file_header())
 	left_box.add_child(HSeparator.new())
 	pages = PagesPanel.new()
@@ -453,6 +485,7 @@ func _build() -> void:
 	center.size_flags_horizontal = SIZE_EXPAND_FILL
 	center.clip_contents = true
 	body.add_child(center)
+	_center = center
 	canvas = CanvasView.new()
 	canvas.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	center.add_child(canvas)
@@ -484,6 +517,10 @@ func _build() -> void:
 	var right_box := VBoxContainer.new()
 	right_box.add_theme_constant_override("separation", 0)
 	right.add_child(right_box)
+	_right_box = right_box
+	history_panel = VersionHistoryPanel.new()
+	history_panel.visible = false
+	right.add_child(history_panel)
 	right_box.add_child(_build_right_header())
 	right_box.add_child(HSeparator.new())
 	var scroll := ScrollContainer.new()
@@ -532,6 +569,17 @@ func _build() -> void:
 	properties.crop_requested.connect(canvas.begin_crop_edit)
 	prototype.setup(state)
 	prototype.present_requested.connect(func(id): present_requested.emit(id))
+	history_panel.setup(state)
+	history_panel.version_selected.connect(preview_version)
+	history_panel.save_requested.connect(open_save_version_dialog)
+	history_panel.close_requested.connect(func(): show_history(false))
+	history_panel.action_requested.connect(_on_version_action)
+	state.file_state_changed.connect(func():
+		if history_open:
+			history_panel.refresh())
+	version_dialog = VersionInfoDialog.new()
+	version_dialog.info_confirmed.connect(_on_version_info)
+	add_child(version_dialog)
 	inspect.setup(state)
 	inspect.focus_requested.connect(func(id):
 		state.set_selection([id])
@@ -558,7 +606,7 @@ func _header_margin() -> MarginContainer:
 func _main_menu() -> PopupMenu:
 	var menu := PopupMenu.new()
 	for entry in [
-		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "import", "export", "-", "close_tab", "quit"]],
+		["File", ["new", "open", "-", "save", "save_as", "-", "save_version", "show_version_history", "-", "tool_image", "import", "export", "-", "close_tab", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "paste_over_selection", "duplicate", "delete", "-", Commands.copy_paste_as(), "-", "select_all", "deselect", "find", "rename", "-", "variables"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "toggle_layout_grids", "-", "toggle_lock_guides", "remove_all_guides", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui", "-", "show_design", "show_prototype", "present"]],
 		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_underline", "text_strikethrough", "-", "text_bullet_list", "text_number_list", "-", "text_bigger", "text_smaller"]],
@@ -615,7 +663,7 @@ func _build_file_header() -> Control:
 	_subtitle_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	titles.add_child(_subtitle_label)
 	title_button.add_child(titles)
-	var file_menu := Commands.make_menu(["new", "open", "-", "save", "save_as", "-", "export", "-", "close_tab"], _send)
+	var file_menu := Commands.make_menu(["new", "open", "-", "save", "save_as", "-", "save_version", "show_version_history", "-", "export", "-", "close_tab"], _send)
 	title_button.add_child(file_menu)
 	title_button.pressed.connect(func(): _popup_below(file_menu, title_button))
 	row.add_child(title_button)
@@ -714,6 +762,9 @@ func set_dev_mode(on: bool) -> void:
 
 func _on_dev_mode_changed() -> void:
 	var on := state.dev_mode
+	if on and history_open:
+		# Version history (which can restore) belongs to the design view.
+		show_history(false)
 	if on:
 		canvas.end_text_edit()
 		canvas.end_crop_edit()
@@ -987,13 +1038,17 @@ func _update_panels() -> void:
 	_right_sep.visible = show_right
 	_right_splitter.visible = show_right
 	_mini_bar.visible = minimized and not ui_hidden
-	_toolbar.visible = not ui_hidden
+	_toolbar.visible = not ui_hidden and preview_state == null
+	if _preview_bar:
+		_preview_bar.visible = not ui_hidden
+	_right_box.visible = not history_open
+	history_panel.visible = history_open
 	_rail_layers.active = docked and not _left_collapsed and _left_mode == "layers"
 	_rail_find.active = docked and not _left_collapsed and _left_mode == "find"
 	_rail_assets.active = docked and not _left_collapsed and _left_mode == "assets"
 	for section in _file_sections:
-		section.visible = _left_mode != "assets"
-	assets.visible = _left_mode == "assets"
+		section.visible = _left_mode != "assets" and preview_state == null
+	assets.visible = _left_mode == "assets" and preview_state == null
 
 
 func _update_tool_buttons() -> void:
@@ -1029,7 +1084,7 @@ func _update_tool_buttons() -> void:
 
 
 func _update_zoom_label() -> void:
-	_zoom_button.text = "%d%%" % roundi(canvas.zoom * 100.0)
+	_zoom_button.text = "%d%%" % roundi((preview_canvas if preview_canvas else canvas).zoom * 100.0)
 
 
 func _on_file_state_changed() -> void:
@@ -1039,3 +1094,288 @@ func _on_file_state_changed() -> void:
 	_subtitle_label.text = where
 	_subtitle_label.tooltip_text = state.file_path
 	title_changed.emit()
+
+
+# --- Version history --------------------------------------------------------
+
+## Opens or closes the version history in the right sidebar. Closing it
+## returns to the current version.
+func show_history(on: bool) -> void:
+	if not on:
+		exit_preview()
+	history_open = on
+	if on:
+		if minimized:
+			set_minimized(false)
+		history_panel.select(previewing_id)
+	_update_panels()
+
+
+## Ctrl+Alt+S: asks for a title and description, then saves a named version.
+func open_save_version_dialog() -> void:
+	version_dialog.open("", "Save to version history")
+
+
+func _on_version_info(id: String, title: String, description: String) -> void:
+	if id == "":
+		state.save_version(title, description)
+		if not history_open:
+			show_history(true)
+	else:
+		state.set_version_info(id, title, description)
+		_update_preview_title()
+
+
+func _on_version_action(id: String, action: String) -> void:
+	var v := state.history.get_version(id)
+	if v.is_empty():
+		return
+	match action:
+		"edit_info":
+			var named: bool = v["kind"] == VersionHistory.KIND_NAMED
+			version_dialog.open(id, "Edit version info" if named else "Name this version", v["title"] if named else "", v["description"])
+		"restore":
+			restore_version(id)
+		"duplicate":
+			duplicate_version(id)
+		"delete_info":
+			state.set_version_info(id, "", "")
+			_update_preview_title()
+
+
+## Replaces the document with version `id` and returns to editing it.
+func restore_version(id: String) -> void:
+	exit_preview()
+	if state.restore_version(id):
+		history_panel.select("")
+		canvas._restore_page_view()
+
+
+## Opens version `id` as a new untitled file in its own tab.
+func duplicate_version(id: String) -> void:
+	var data := state.history.get_document(id)
+	if not data.is_empty():
+		duplicate_requested.emit(data, "%s (copy)" % state.get_document_title())
+
+
+## Shows version `id` read-only on the canvas ("" returns to the current
+## version).
+func preview_version(id: String) -> void:
+	if id == "" or state.history.get_version(id).is_empty():
+		exit_preview()
+		history_panel.select("")
+		return
+	var data := state.history.get_document(id)
+	if data.is_empty():
+		return
+	canvas.finish_path_session()
+	canvas.end_text_edit()
+	_close_preview()
+	preview_state = AppState.new()
+	preview_state.name = "PreviewState"
+	preview_state._autosave_timer.autostart = false
+	add_child(preview_state)
+	preview_state._autosave_timer.stop()
+	if preview_state.document.load_dict(data) != OK:
+		_close_preview()
+		return
+	# Keep the view: open the same page, where it was, if the version has it.
+	for page in preview_state.document.pages:
+		var mine := state.document.get_page(page.id)
+		if mine and mine.has_view:
+			page.has_view = true
+			page.view_zoom = mine.view_zoom
+			page.view_pan = mine.view_pan
+	if preview_state.document.get_page(state.document.current_page.id):
+		preview_state.document.set_current_page(state.document.current_page.id)
+	# Anything that would edit the copy is undone at once.
+	var guard := preview_state.undo_redo
+	guard.version_changed.connect(func():
+		if guard.has_undo():
+			_revert_preview_edit.call_deferred())
+	previewing_id = id
+
+	preview_canvas = CanvasView.new()
+	preview_canvas.name = "PreviewCanvas"
+	preview_canvas.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	preview_canvas.view_only = true
+	preview_canvas._centered = true
+	preview_canvas.setup(preview_state)
+	preview_canvas.shortcut_handler = func(e): return shortcut_handler.call(e) if shortcut_handler.is_valid() else preview_key(e)
+	_center.add_child(preview_canvas)
+	_center.move_child(preview_canvas, canvas.get_index() + 1)
+	canvas.visible = false
+	preview_canvas._restore_page_view()
+	preview_canvas.view_changed.connect(_update_zoom_label)
+
+	_preview_left = VBoxContainer.new()
+	_preview_left.size_flags_vertical = SIZE_EXPAND_FILL
+	_preview_left.add_theme_constant_override("separation", 0)
+	var preview_pages := PagesPanel.new()
+	_preview_left.add_child(preview_pages)
+	_preview_left.add_child(HSeparator.new())
+	var preview_layers := LayersPanel.new()
+	preview_layers.size_flags_vertical = SIZE_EXPAND_FILL
+	_preview_left.add_child(preview_layers)
+	_left_box.add_child(_preview_left)
+	preview_pages.setup(preview_state)
+	preview_layers.setup(preview_state)
+
+	_build_preview_bar()
+	history_open = true
+	history_panel.select(id)
+	_update_panels()
+	preview_canvas.grab_focus.call_deferred()
+
+
+func _revert_preview_edit() -> void:
+	if preview_state == null:
+		return
+	var guard := preview_state.undo_redo
+	while guard.has_undo():
+		guard.undo()
+	guard.clear_history()
+
+
+## Leaves the preview and shows the current document again.
+func exit_preview() -> void:
+	if preview_state == null:
+		return
+	_close_preview()
+	history_panel.select("")
+	_update_panels()
+	canvas.grab_focus.call_deferred()
+
+
+func _close_preview() -> void:
+	previewing_id = ""
+	canvas.visible = true
+	for item in [preview_canvas, _preview_left, _preview_bar, preview_state]:
+		if item and is_instance_valid(item):
+			item.get_parent().remove_child(item)
+			item.queue_free()
+	preview_canvas = null
+	_preview_left = null
+	_preview_bar = null
+	_preview_title = null
+	preview_state = null
+	if _zoom_button:
+		_update_zoom_label()
+
+
+func _build_preview_bar() -> void:
+	_preview_bar = PanelContainer.new()
+	_preview_bar.name = "PreviewBar"
+	_preview_bar.add_theme_stylebox_override("panel", UiTheme.floating(UiTheme.PANEL, 13, 6))
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 6)
+	_preview_bar.add_child(row)
+	var icon := ToolbarButton.new("history", "", Vector2(28, 32))
+	icon.mouse_filter = MOUSE_FILTER_IGNORE
+	row.add_child(icon)
+	_preview_title = Label.new()
+	_preview_title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_preview_title.custom_minimum_size = Vector2(120, 0)
+	row.add_child(_preview_title)
+	var restore := Button.new()
+	restore.name = "Restore"
+	restore.text = "Restore"
+	restore.focus_mode = FOCUS_NONE
+	restore.tooltip_text = "Restore this version"
+	for st in ["normal", "hover", "pressed"]:
+		restore.add_theme_stylebox_override(st, UiTheme.box(UiTheme.ACCENT.darkened(0.08 if st != "normal" else 0.0), 6, 12, 6))
+	for c in ["font_color", "font_hover_color", "font_pressed_color"]:
+		restore.add_theme_color_override(c, Color.WHITE)
+	restore.pressed.connect(func(): restore_version(previewing_id))
+	row.add_child(restore)
+	var done := Button.new()
+	done.name = "Done"
+	done.text = "Back to current"
+	done.focus_mode = FOCUS_NONE
+	done.tooltip_text = "Edit the current version (Esc)"
+	done.pressed.connect(func():
+		exit_preview())
+	row.add_child(done)
+	_center.add_child(_preview_bar)
+	_preview_bar.set_anchors_and_offsets_preset(PRESET_CENTER_BOTTOM, PRESET_MODE_MINSIZE, 16)
+	_preview_bar.grow_horizontal = GROW_DIRECTION_BOTH
+	_preview_bar.grow_vertical = GROW_DIRECTION_BEGIN
+	_update_preview_title()
+
+
+func _update_preview_title() -> void:
+	if _preview_title == null:
+		return
+	var v := state.history.get_version(previewing_id)
+	if v.is_empty():
+		return
+	_preview_title.text = state.version_label(v)
+	_preview_title.tooltip_text = VersionHistory.format_time(float(v["time"]))
+
+
+## Keys while previewing: Space pans, view commands and copy work, Esc
+## clears the selection and then returns to the current version.
+func preview_key(k: InputEventKey) -> bool:
+	if preview_canvas == null:
+		return false
+	if k.keycode == KEY_SPACE and not k.is_command_or_control_pressed():
+		preview_canvas.set_space_held(k.pressed)
+		return true
+	if not k.pressed:
+		return false
+	var command := Commands.for_event(k)
+	if command == "":
+		return false
+	_run_preview_command(command)
+	return true
+
+
+func _run_preview_command(command: String) -> void:
+	if not command in PREVIEW_COMMANDS:
+		return
+	var ps := preview_state
+	match command:
+		"copy":
+			ps.copy_selected()
+		"select_all":
+			ps.select_all()
+		"select_parent":
+			ps.select_parent()
+		"select_children":
+			ps.select_children()
+		"deselect":
+			if not ps.selection.is_empty():
+				ps.clear_selection()
+			else:
+				exit_preview()
+		"zoom_in":
+			preview_canvas.zoom_in()
+		"zoom_out":
+			preview_canvas.zoom_out()
+		"zoom_fit":
+			preview_canvas.zoom_to_fit()
+		"zoom_selection":
+			preview_canvas.zoom_to_selection()
+		"zoom_50":
+			preview_canvas.set_zoom_centered(0.5)
+		"zoom_100":
+			preview_canvas.set_zoom_centered(1.0)
+		"zoom_200":
+			preview_canvas.set_zoom_centered(2.0)
+		"toggle_minimize":
+			set_minimized(not minimized)
+		"toggle_ui":
+			ui_hidden = not ui_hidden
+			_update_panels()
+		"previous_page":
+			ps.switch_page_by_offset(-1)
+		"next_page":
+			ps.switch_page_by_offset(1)
+		"show_version_history":
+			show_history(true)
+
+
+## The state that exports and copies come from: the previewed version while
+## one is shown, otherwise the document.
+func view_state() -> AppState:
+	return preview_state if preview_state else state

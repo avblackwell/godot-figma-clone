@@ -16,6 +16,8 @@ static func table() -> Dictionary:
 			"open": ["Open…", c | KEY_O],
 			"save": ["Save", c | KEY_S],
 			"save_as": ["Save as…", c | s | KEY_S],
+			"save_version": ["Save to version history…", c | a | KEY_S],
+			"show_version_history": ["Show version history", 0],
 			"export": ["Export…", c | s | KEY_E],
 			"close_tab": ["Close tab", c | KEY_W],
 			"next_tab": ["Next tab", c | KEY_TAB],
@@ -112,7 +114,7 @@ static func table() -> Dictionary:
 			"tool_slice": ["Slice", KEY_S],
 			"use_as_mask": ["Use as mask", c | a | KEY_M],
 			"release_mask": ["Release mask", 0],
-			"wrap_in_section": ["Wrap in section", c | a | KEY_S],
+			"wrap_in_section": ["Wrap in section", 0],
 			"add_page": ["Add page", 0],
 			"previous_page": ["Previous page", KEY_PAGEUP],
 			"next_page": ["Next page", KEY_PAGEDOWN],
@@ -218,7 +220,7 @@ static func for_event(k: InputEventKey) -> String:
 				return "toggle_outlines"
 			KEY_S:
 				if alt:
-					return "wrap_in_section"
+					return "save_version"
 				return "save_as" if shift else "save"
 			KEY_M:
 				return "use_as_mask" if alt else ""
