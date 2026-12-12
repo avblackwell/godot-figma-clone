@@ -64,6 +64,7 @@ func _run() -> void:
 	_test("auto layout and constraints", load("res://tests/auto_layout_tests.gd").new(self).run_unit)
 	_test("components and instances", func(): load("res://tests/component_tests.gd").new(self).run())
 	_test("variants and component properties", func(): load("res://tests/variant_tests.gd").new(self).run())
+	_test("masks, sections and slices", func(): load("res://tests/region_tests.gd").new(self).run())
 	await _test_ui()
 	await _test_containers_ui()
 	await _test_text_ui()
@@ -82,6 +83,9 @@ func _run() -> void:
 	print("• variants UI")
 	await load("res://tests/variant_tests.gd").new(self).run_ui()
 	await load("res://tests/paint_tests.gd").new(self).run()
+	_current = "masks, sections and slices UI"
+	print("• masks, sections and slices UI")
+	await load("res://tests/region_tests.gd").new(self).run_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
 

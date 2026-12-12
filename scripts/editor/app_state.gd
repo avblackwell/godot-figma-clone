@@ -26,12 +26,17 @@ signal text_edit_changed
 ## The text layer being edited on the canvas, if any (set by the canvas).
 var text_session: TextEditSession
 
-enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL, ARROW, POLYGON, STAR, IMAGE }
+enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL, ARROW, POLYGON, STAR, IMAGE, SECTION, SLICE }
+
+## Region tools in the order the toolbar's frame menu lists them.
+const REGION_TOOLS := [Tool.FRAME, Tool.SECTION, Tool.SLICE]
 
 ## Shape tools in the order the toolbar's shape menu lists them.
 const SHAPE_TOOLS := [Tool.RECT, Tool.LINE, Tool.ARROW, Tool.ELLIPSE, Tool.POLYGON, Tool.STAR]
 
 const CLIPBOARD_FORMAT := "godot-design-clipboard"
+## Room left around layers wrapped in a new section.
+const SECTION_PADDING := 40.0
 
 var document := DesignDocument.new()
 var undo_redo := UndoRedo.new()
@@ -39,6 +44,8 @@ var selection: Array = []
 var tool: int = Tool.MOVE
 ## The shape tool the toolbar's shape button shows (last one used).
 var last_shape_tool: int = Tool.RECT
+## The region tool (frame, section or slice) the frame button shows.
+var last_region_tool: int = Tool.FRAME
 var file_path := ""
 ## Images waiting to be placed with the image tool, in order. Each entry is
 ## {"hash": String, "name": String}.
@@ -83,6 +90,10 @@ static func node_type_for_tool(t: int) -> String:
 			return DesignNode.TYPE_STAR
 		Tool.FRAME:
 			return DesignNode.TYPE_FRAME
+		Tool.SECTION:
+			return DesignNode.TYPE_SECTION
+		Tool.SLICE:
+			return DesignNode.TYPE_SLICE
 	return ""
 
 
@@ -292,6 +303,8 @@ func set_tool(t: int) -> void:
 		pending_images = []
 	if t in SHAPE_TOOLS:
 		last_shape_tool = t
+	if t in REGION_TOOLS:
+		last_region_tool = t
 	if tool == t:
 		return
 	tool = t
@@ -394,8 +407,8 @@ func pick_child_at(point: Vector2, tolerance: float) -> DesignNode:
 ## containers around the current selection.
 func _entered_containers() -> Dictionary:
 	var out := {}
-	for node in document.get_children(""):
-		if node.is_frame() and not node.is_instance():
+	for node in document.nodes:
+		if node.is_section() or (node.is_frame() and not node.is_instance() and document.is_top_level(node)):
 			out[node.id] = true
 	for id in selection:
 		for a in document.get_ancestors(id):
@@ -403,24 +416,28 @@ func _entered_containers() -> Dictionary:
 	return out
 
 
-## The innermost visible, unlocked frame under `point` that is not in
-## `exclude` (ids), or null. Used to find where dragged layers land.
-func frame_at(point: Vector2, exclude: Dictionary = {}) -> DesignNode:
-	return _frame_at_in(document.get_child_map(), "", point, exclude)
+## The innermost visible, unlocked frame or section under `point` that is
+## not in `exclude` (ids), or null. Used to find where dragged layers land.
+## With `for_type`, only containers that can hold that kind of layer count
+## (sections go only into sections).
+func frame_at(point: Vector2, exclude: Dictionary = {}, for_type := "") -> DesignNode:
+	return _frame_at_in(document.get_child_map(), "", point, exclude, for_type)
 
 
-func _frame_at_in(child_map: Dictionary, parent_id: String, point: Vector2, exclude: Dictionary) -> DesignNode:
+func _frame_at_in(child_map: Dictionary, parent_id: String, point: Vector2, exclude: Dictionary, for_type := "") -> DesignNode:
 	var list: Array = child_map.get(parent_id, [])
 	for i in range(list.size() - 1, -1, -1):
 		var node: DesignNode = list[i]
 		if not node.is_container() or not node.visible or node.locked or exclude.has(node.id) or node.is_instance():
 			continue
-		if node.is_frame() and not node.get_bounds().has_point(point):
+		if not node.is_group() and not node.get_bounds().has_point(point):
 			continue
-		var inner := _frame_at_in(child_map, node.id, point, exclude)
+		if for_type == DesignNode.TYPE_SECTION and not node.is_section():
+			continue
+		var inner := _frame_at_in(child_map, node.id, point, exclude, for_type)
 		if inner:
 			return inner
-		if node.is_frame():
+		if not node.is_group():
 			return node
 	return null
 
@@ -600,7 +617,8 @@ func snapshot_subtrees(ids: Array) -> Dictionary:
 
 ## The after-state of a snapshot from snapshot_subtrees() once the layers in
 ## `root_after` take the given geometry. Children of a resized group scale
-## with it. Children of a resized frame follow their constraints (unless
+## with it; children of a resized section stay where they are. Children of
+## a resized frame follow their constraints (unless
 ## `use_constraints` is false, or the frame is turned, when they keep their
 ## offset from its top-left corner); children that auto layout places just
 ## move along, and the document lays them out again.
@@ -617,6 +635,9 @@ static func transform_subtrees(before: Dictionary, root_after: Dictionary, use_c
 			var to := rect_of(after[parent_id])
 			if str(parent_before["type"]) == DesignNode.TYPE_GROUP:
 				d.merge(map_props(before[id], from, to), true)
+			elif str(parent_before["type"]) == DesignNode.TYPE_SECTION and not from.size.is_equal_approx(to.size):
+				# Resizing a section leaves what is inside it where it is.
+				pass
 			elif use_constraints and _follows_constraints(d, parent_before, after[parent_id]) and not from.size.is_equal_approx(to.size):
 				var child := DesignNode.from_dict(before[id])
 				var cb := child.get_bounds()
@@ -917,6 +938,8 @@ func nudge_selected(delta: Vector2) -> void:
 ## whole subtree about one pivot keeps it together).
 func rotate_selected(degrees: float, action := "Rotate") -> void:
 	var roots := get_editable_ids()
+	if not can_rotate(roots):
+		return
 	var before := snapshot_subtrees(roots)
 	if before.is_empty():
 		return
@@ -928,6 +951,8 @@ func rotate_selected(degrees: float, action := "Rotate") -> void:
 ## Mirrors the editable selection across the centre of its bounds.
 func flip_selected(horizontal: bool) -> void:
 	var roots := get_editable_ids()
+	if not can_rotate(roots):
+		return
 	var before := snapshot_subtrees(roots)
 	if before.is_empty():
 		return
@@ -1166,6 +1191,98 @@ func _normalize_order() -> void:
 		document.set_order(order)
 
 
+## Sections and slices are never turned or flipped, nor is anything
+## selected together with them.
+func can_rotate(ids: Array) -> bool:
+	return not ids.is_empty() and ids.all(func(id):
+		var n := document.get_node_by_id(id)
+		return n != null and not n.is_section() and not n.is_slice())
+
+
+# --- Masks and sections -----------------------------------------------------
+
+## Layers that can become masks: not sections or slices, and not inside an
+## instance (whose structure comes from its main component).
+func _maskable(nodes: Array) -> Array:
+	return nodes.filter(func(n): return not n.is_section() and not n.is_slice() and not document.is_inside_instance(n.id))
+
+
+func can_use_as_mask() -> bool:
+	var nodes := get_selected_nodes()
+	return not nodes.is_empty() and _maskable(nodes).size() == nodes.size()
+
+
+## Ctrl+Alt+M. When every selected layer is a mask, releases them. One layer
+## becomes a mask for the layers above it in its container; several are
+## grouped into a "Mask group" whose bottom layer becomes the mask.
+func toggle_mask() -> void:
+	var nodes := get_selected_nodes()
+	if not nodes.is_empty() and nodes.all(func(n): return n.is_mask):
+		release_mask()
+	else:
+		use_as_mask()
+
+
+func use_as_mask() -> void:
+	if not can_use_as_mask():
+		return
+	var nodes := get_selected_nodes()
+	if nodes.size() == 1:
+		set_props([nodes[0].id], {"is_mask": true}, "Use as mask")
+		return
+	var before := capture()
+	var group := DesignNode.create(DesignNode.TYPE_GROUP)
+	group.name = _next_mask_group_name()
+	_wrap_nodes(group, nodes)
+	var bottom: DesignNode = document.get_children(group.id)[0]
+	document.set_node_props(bottom.id, {"is_mask": true})
+	commit_structure("Use as mask", before)
+	set_selection([group.id])
+
+
+## Turns the selected masks back into ordinary layers. With a mask group
+## selected, releases the masks inside it.
+func release_mask() -> void:
+	var ids := []
+	for node in get_selected_nodes():
+		if node.is_mask:
+			ids.append(node.id)
+		elif node.is_container():
+			for child in document.get_children(node.id):
+				if child.is_mask:
+					ids.append(child.id)
+	ids = ids.filter(func(id): return not document.is_inside_instance(id))
+	if not ids.is_empty():
+		set_props(ids, {"is_mask": false}, "Release mask")
+
+
+func _next_mask_group_name() -> String:
+	var label := "Mask group"
+	for node in document.nodes:
+		if node.name == label:
+			return document.next_name(DesignNode.TYPE_GROUP, label)
+	return label
+
+
+## Ctrl+Alt+S: wraps the selected layers in a new section with some room
+## around them. Only layers that may sit in a section's place qualify.
+func wrap_in_section() -> void:
+	var nodes := get_selected_nodes()
+	if nodes.is_empty():
+		return
+	var parent_id: String = nodes[0].parent_id
+	var parent := document.get_node_by_id(parent_id)
+	if parent != null and not parent.is_section():
+		return
+	if nodes.any(func(n): return n.parent_id != parent_id):
+		return
+	var section := DesignNode.create(DesignNode.TYPE_SECTION)
+	var bounds := get_selection_bounds(false).grow(SECTION_PADDING)
+	section.position = bounds.position
+	section.size = bounds.size
+	_wrap_selection(section, "Wrap in section")
+
+
 ## Ctrl+G: wraps the selection in a new group.
 func group_selected() -> void:
 	_wrap_selection(DesignNode.create(DesignNode.TYPE_GROUP), "Group selection")
@@ -1184,7 +1301,7 @@ func frame_selected() -> void:
 ## frontmost selected layer.
 func _wrap_selection(container: DesignNode, action: String) -> void:
 	var nodes := get_selected_nodes()
-	if nodes.is_empty() or nodes.any(func(n): return document.is_inside_instance(n.id)):
+	if nodes.is_empty() or nodes.any(func(n): return document.is_inside_instance(n.id) or not container.can_hold(n.type)):
 		return
 	var before := capture()
 	_wrap_nodes(container, nodes)
@@ -1247,12 +1364,14 @@ func move_layers(ids: Array, parent_id: String, anchor_id := "", above := true, 
 ## Does what move_layers() does without recording it, and returns the layers
 ## that moved (for live drags, which record the whole drag at the end).
 func move_layers_live(ids: Array, parent_id: String, anchor_id := "", above := true) -> Array:
+	var parent: DesignNode = null
 	if parent_id != "":
-		var parent := document.get_node_by_id(parent_id)
+		parent = document.get_node_by_id(parent_id)
 		if parent == null or not parent.is_container() or parent.is_instance() or document.is_inside_instance(parent_id):
 			return []
 	var roots := ids.filter(func(id):
 		return document.has_node_id(id) and id != parent_id and id != anchor_id \
+			and (parent == null or parent.can_hold(document.get_node_by_id(id).type)) \
 			and not document.is_inside_instance(id) and not _nests_in_own_component(id, parent_id) \
 			and not document.is_ancestor_of(id, parent_id) \
 			and not document.get_ancestors(id).any(func(a): return ids.has(a.id)))
@@ -1324,7 +1443,7 @@ func flow_index_at(frame: DesignNode, point: Vector2, exclude: Dictionary = {}) 
 ## by where they sit.
 func add_auto_layout() -> void:
 	var nodes := get_selected_nodes().filter(func(n): return not document.is_effectively_locked(n))
-	if nodes.is_empty():
+	if nodes.is_empty() or nodes.any(func(n): return n.is_section()):
 		return
 	var before := capture()
 	var frame: DesignNode
@@ -1658,7 +1777,7 @@ func paste() -> void:
 		return
 	var target := ""
 	var selected := get_selected_nodes()
-	if selected.size() == 1 and selected[0].is_frame() and not selected[0].is_instance() and not document.is_inside_instance(selected[0].id):
+	if selected.size() == 1 and (selected[0].is_frame() or selected[0].is_section()) and not selected[0].is_instance() and not document.is_inside_instance(selected[0].id):
 		target = selected[0].id
 	var ids := {}
 	for item in items:
@@ -1673,8 +1792,9 @@ func paste() -> void:
 		var original_parent := str(items[i].get("parent_id", ""))
 		if not ids.has(original_parent):
 			var parent := document.get_node_by_id(original_parent)
-			var usable := parent != null and parent.is_container() and not parent.is_instance() and not document.is_inside_instance(original_parent)
-			node.parent_id = target if target != "" else (original_parent if usable else "")
+			var usable := parent != null and parent.can_hold(node.type) and not parent.is_instance() and not document.is_inside_instance(original_parent)
+			var target_ok := target != "" and document.get_node_by_id(target).can_hold(node.type)
+			node.parent_id = target if target_ok else (original_parent if usable else "")
 			roots.append(node.id)
 	link_component_copies(copies)
 	document.begin_batch()
@@ -1793,7 +1913,7 @@ func can_create_component() -> bool:
 	if nodes.is_empty():
 		return false
 	for node in nodes:
-		if node.is_component() or document.is_inside_instance(node.id):
+		if node.is_component() or node.is_section() or document.is_inside_instance(node.id):
 			return false
 		if document.get_ancestors(node.id).any(func(a): return a.is_component()):
 			return false
