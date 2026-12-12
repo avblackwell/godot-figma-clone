@@ -42,6 +42,8 @@ static func table() -> Dictionary:
 			"toggle_rulers": ["Rulers", s | KEY_R],
 			"toggle_outlines": ["Outlines", c | KEY_Y],
 			"toggle_pixel_grid": ["Pixel grid", s | KEY_APOSTROPHE],
+			"toggle_snap_pixel": ["Snap to pixel grid", c | s | KEY_APOSTROPHE],
+			"toggle_snap_objects": ["Snap to objects", 0],
 			"toggle_minimize": ["Minimize UI", s | KEY_BACKSLASH],
 			"toggle_ui": ["Show/Hide UI", c | KEY_BACKSLASH],
 			"bring_to_front": ["Bring to front", c | a | KEY_BRACKETRIGHT],
@@ -61,6 +63,14 @@ static func table() -> Dictionary:
 			"boolean_intersect": ["Intersect selection", a | s | KEY_I],
 			"boolean_exclude": ["Exclude selection", a | s | KEY_E],
 			"flatten": ["Flatten", c | KEY_E],
+			"add_auto_layout": ["Add auto layout", s | KEY_A],
+			"remove_auto_layout": ["Remove auto layout", a | s | KEY_A],
+			"create_component": ["Create component", c | a | KEY_K],
+			"create_multiple_components": ["Create multiple components", 0],
+			"detach_instance": ["Detach instance", c | a | KEY_B],
+			"reset_overrides": ["Reset all changes", 0],
+			"go_to_main": ["Go to main component", 0],
+			"assets": ["Assets", 0],
 			"select_children": ["Select children", KEY_ENTER],
 			"select_parent": ["Select parent", s | KEY_ENTER],
 			"align_left": ["Align left", a | KEY_A],
@@ -88,6 +98,10 @@ static func table() -> Dictionary:
 			"edit_text": ["Edit text", KEY_ENTER],
 			"text_bold": ["Bold", c | KEY_B],
 			"text_italic": ["Italic", c | KEY_I],
+			"text_underline": ["Underline", c | KEY_U],
+			"text_strikethrough": ["Strikethrough", c | s | KEY_X],
+			"text_bullet_list": ["Bulleted list", c | s | KEY_8],
+			"text_number_list": ["Numbered list", c | s | KEY_7],
 			"text_bigger": ["Increase font size", c | s | KEY_PERIOD],
 			"text_smaller": ["Decrease font size", c | s | KEY_COMMA],
 		}
@@ -166,7 +180,13 @@ static func for_event(k: InputEventKey) -> String:
 			KEY_C:
 				return "copy"
 			KEY_X:
-				return "cut"
+				return "text_strikethrough" if shift else "cut"
+			KEY_U:
+				return "text_underline"
+			KEY_8, KEY_ASTERISK:
+				return "text_bullet_list" if shift else ""
+			KEY_7, KEY_AMPERSAND:
+				return "text_number_list" if shift else ""
 			KEY_V:
 				return "paste"
 			KEY_D:
@@ -176,6 +196,8 @@ static func for_event(k: InputEventKey) -> String:
 			KEY_F:
 				return "find"
 			KEY_K:
+				if alt:
+					return "create_component"
 				return "tool_image" if shift else "quick_actions"
 			KEY_SLASH:
 				return "quick_actions"
@@ -196,7 +218,7 @@ static func for_event(k: InputEventKey) -> String:
 			KEY_L:
 				return "toggle_lock" if shift else ""
 			KEY_B:
-				return "text_bold"
+				return "detach_instance" if alt else "text_bold"
 			KEY_I:
 				return "text_italic"
 			KEY_PERIOD, KEY_GREATER:
@@ -205,6 +227,8 @@ static func for_event(k: InputEventKey) -> String:
 				return "text_smaller" if shift else ""
 			KEY_G:
 				return "frame_selection" if alt else ("ungroup" if shift else "group")
+			KEY_APOSTROPHE, KEY_QUOTEDBL:
+				return "toggle_snap_pixel" if shift else ""
 		return ""
 	if alt and shift:
 		match code:
@@ -216,11 +240,10 @@ static func for_event(k: InputEventKey) -> String:
 				return "boolean_intersect"
 			KEY_E:
 				return "boolean_exclude"
-		return ""
 	if alt:
 		match code:
 			KEY_A:
-				return "align_left"
+				return "remove_auto_layout" if shift else "align_left"
 			KEY_H:
 				return "align_hcenter"
 			KEY_D:
@@ -247,7 +270,9 @@ static func for_event(k: InputEventKey) -> String:
 			return "tool_pencil" if shift else "tool_pen"
 		KEY_T:
 			return "tool_text"
-		KEY_F, KEY_A:
+		KEY_A:
+			return "add_auto_layout" if shift else "tool_frame"
+		KEY_F:
 			return "tool_frame"
 		KEY_ENTER, KEY_KP_ENTER:
 			# On a text layer the workspace turns this into editing the text.

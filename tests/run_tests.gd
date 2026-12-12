@@ -7,6 +7,7 @@ extends SceneTree
 var _checks := 0
 var _failures := 0
 var _current := ""
+var _boolean_tests: RefCounted
 
 
 func _initialize() -> void:
@@ -45,9 +46,15 @@ func _run() -> void:
 	_test("moving layers between containers", _test_move_layers)
 	_test("copy, duplicate and delete subtrees", _test_subtree_clipboard)
 	_test("ordering and selecting inside containers", _test_nested_ordering)
+	_test("snapping and smart guides", _test_snapping)
 	_test("text layout and sizing", _test_text_layout)
 	_test("text serialization and undo", _test_text_model)
 	_test("text editing session", _test_text_session)
+	_test("style runs", _test_style_runs)
+	_test("mixed styles in one text layer", _test_mixed_text_model)
+	_test("decoration, case, lists and paragraphs", _test_text_details)
+	_test("styling while editing text", _test_rich_text_session)
+	_test("export of styled text", _test_styled_text_export)
 	_test("image paint geometry", _test_image_geometry)
 	_test("document image store", _test_image_store)
 	_test("placing images and image fills", _test_image_edits)
@@ -55,18 +62,26 @@ func _run() -> void:
 	_test("export rendering", _test_export_render)
 	_test("export of every layer type", _test_export_layer_types)
 	_test("export settings are saved and undoable", _test_export_model)
-	_test("boolean geometry", _test_path_boolean)
-	_test("shapes as paths", _test_shape_paths)
-	_test("vector layers with several sub-paths", _test_multi_path_vector)
-	_test("boolean groups", _test_boolean_groups)
-	_test("flatten and convert to path", _test_flatten)
-	_test("boolean export", _test_boolean_export)
+	_test("auto layout and constraints", load("res://tests/auto_layout_tests.gd").new(self).run_unit)
+	_test("components and instances", func(): load("res://tests/component_tests.gd").new(self).run())
+	_boolean_tests = load("res://tests/boolean_tests.gd").new(self)
+	_boolean_tests.run_unit()
 	await _test_ui()
 	await _test_containers_ui()
 	await _test_text_ui()
+	await _test_snapping_ui()
+	await _test_rich_text_ui()
 	await _test_path_ui()
 	await _test_export_ui()
-	await _test_boolean_ui()
+	_test("effects model and files", _test_effects_model)
+	_test("effects in exports", _test_effects_export)
+	await _test_effects_ui()
+	await load("res://tests/auto_layout_tests.gd").new(self).run_ui()
+	_current = "components UI"
+	print("• components UI")
+	await load("res://tests/component_tests.gd").new(self).run_ui()
+	await load("res://tests/paint_tests.gd").new(self).run()
+	await _boolean_tests.run_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
 
@@ -1102,6 +1117,9 @@ func _test_image_store() -> void:
 	check(not doc2.nodes[0].has_image_fill(), "old layers have solid fills")
 	check(doc2.images.is_empty(), "opening a file replaces the image store")
 	var bad := _rect(0, 0, 1, 1).to_dict()
+	# A layer as saved before paint stacks: one image fill on the layer.
+	bad.erase("fills")
+	bad["fill_image"] = "abc"
 	bad["image_mode"] = "stretch"
 	bad["image_rotation"] = 100
 	var parsed := DesignNode.from_dict(bad)
@@ -1402,6 +1420,50 @@ func _test_rotate_containers() -> void:
 
 # --- UI smoke test ----------------------------------------------------------
 
+func _test_snapping() -> void:
+	var a := Rect2(0, 0, 100, 100)
+	var b := Rect2(300, 0, 100, 50)
+	var sn := Snapping.new([a, b], 6.0)
+	# Edges and centres snap to edges and centres.
+	check_eq(sn.snap_move(Rect2(103, 200, 50, 50)), Vector2(-3, 0), "left edge snaps to the right edge of A")
+	check_eq(sn.snap_move(Rect2(22, 200, 50, 50)), Vector2(3, 0), "centre snaps to A's centre")
+	check_eq(sn.snap_move(Rect2(500, 47, 50, 50)), Vector2(0, 3), "top snaps to B's bottom and A's centre")
+	check_eq(sn.snap_move(Rect2(500, 200, 50, 50)), Vector2.ZERO, "nothing in reach")
+	check_eq(sn.snap_move(Rect2(103, 47, 50, 50), false, true), Vector2(0, 3), "a locked axis does not snap")
+	check_eq(sn.snap_point(Vector2(298, 52)), Vector2(300, 50), "points snap on both axes")
+	# Guides list every target that lines up, with crosses at the aligned points.
+	var guides := sn.guides_for_rect(Rect2(100, 200, 50, 100))
+	check_eq(guides.size(), 1, "one guide for the shared edge")
+	check_eq(guides[0]["axis"], Snapping.AXIS_X, "a vertical guide")
+	check_eq(guides[0]["value"], 100.0, "at x = 100")
+	check_eq([guides[0]["from"], guides[0]["to"]], [0.0, 300.0], "spanning both layers")
+	check_eq(guides[0]["marks"].size(), 4, "crosses at both layers' corners")
+	check_eq(sn.guides_for_rect(Rect2(100, 200, 50, 100), [Snapping.END], []).size(), 0, "parts filter the guides")
+	check_eq(sn.guides_for_point(Vector2(400, 25)).size(), 2, "a point on B's right edge and A's centre line")
+	# Equal spacing: A and C are 100 apart, so 100 after C is a snap spot.
+	var c := Rect2(200, 0, 50, 100)
+	var row := Snapping.new([a, c], 6.0)
+	check_eq(row.snap_move(Rect2(347, 10, 40, 40)), Vector2(3, 0), "snaps to the same gap after the last layer")
+	var hints := row.spacing_hints(Rect2(350, 10, 40, 40), Snapping.AXIS_X)
+	check_eq(hints.size(), 2, "both equal gaps are hinted")
+	check_eq(hints.map(func(h): return h["value"]), [100.0, 100.0], "each gap is 100")
+	check_eq(row.snap_move(Rect2(128, 10, 40, 40)), Vector2(2, 0), "centres in the gap between two layers")
+	check_eq(row.spacing_hints(Rect2(130, 10, 40, 40), Snapping.AXIS_X).size(), 2, "both sides hinted in the middle")
+	check_eq(row.spacing_hints(Rect2(340, 10, 40, 40), Snapping.AXIS_X).size(), 0, "no hint when the gaps differ")
+	check_eq(row.spacing_hints(Rect2(350, 500, 40, 40), Snapping.AXIS_X).size(), 0, "layers in another row do not count")
+	var chain := Snapping.new([a, c, Rect2(350, 0, 50, 50)], 6.0)
+	check_eq(chain.spacing_hints(Rect2(500, 0, 20, 20), Snapping.AXIS_X).size(), 3, "a chain of equal gaps is hinted")
+	# Measuring with Alt.
+	var m := Snapping.measure(Rect2(0, 0, 100, 100), Rect2(150, 0, 50, 30))
+	check_eq(m["lines"].size(), 1, "one distance to a layer beside the selection")
+	check_eq(m["lines"][0]["value"], 50.0, "the gap is 50")
+	check_eq(m["extensions"].size(), 1, "dashed extension when the line misses the other layer")
+	m = Snapping.measure(Rect2(10, 20, 30, 40), Rect2(0, 0, 100, 100))
+	check_eq(m["lines"].map(func(l): return l["value"]), [10.0, 60.0, 20.0, 40.0], "four distances inside a containing layer")
+	m = Snapping.measure(Rect2(0, 0, 50, 50), Rect2(100, 100, 50, 50))
+	check_eq(m["lines"].size(), 2, "diagonal neighbours get a distance on each axis")
+
+
 func _mouse(canvas: Control, pos: Vector2, pressed: bool, shift := false, double := false, ctrl := false, alt := false) -> void:
 	var ev := InputEventMouseButton.new()
 	ev.button_index = MOUSE_BUTTON_LEFT
@@ -1564,7 +1626,7 @@ func _test_ui() -> void:
 	x.text = "10*2+5"
 	x._commit_text()
 	check_eq(rect.position.x, 25.0, "fields accept expressions")
-	props._on_paint_toggle("stroke")
+	props._stroke_section.add_paint()
 	check(rect.stroke.a > 0.0, "adding a stroke")
 
 	# Save and reopen through the app state.
@@ -1658,17 +1720,17 @@ func _test_ui() -> void:
 	# Design panel: scale modes from the fill popover.
 	state.set_selection([rect.id])
 	await process_frame
-	check(props._fill_image_label.visible, "fill row shows Image")
-	props._open_fill_popover()
-	check_eq(props._fill_popover.get_kind(), PaintPopover.KIND_IMAGE, "popover opens on the image page")
+	check_eq(props._fill_section._row_controls[0].kind.text, "Image", "fill row shows Image")
+	props._fill_section.picker_requested.emit(props._fill_section, rect.image_paint_index(), Vector2(800, 100))
+	check(props._picker._image_page.visible, "picker opens on the image page")
 	props._on_image_mode_selected(ImagePaint.MODE_FIT)
 	check_eq(rect.image_mode, ImagePaint.MODE_FIT, "mode changed to fit")
 	props._on_image_rotate()
 	check_eq(rect.image_rotation, 90, "image rotated")
-	props._fill_popover.hide()
+	props._picker.hide()
 	_key(main, KEY_Z, true)
 	check_eq(rect.image_rotation, 0, "rotation undone")
-	props._on_paint_toggle("fill")
+	props._fill_section.remove_paint(rect.image_paint_index())
 	check(not rect.has_fill(), "removing the fill clears the image")
 	_key(main, KEY_Z, true)
 	check(rect.has_image_fill(), "fill removal undone")
@@ -1929,6 +1991,134 @@ func _test_ui_rotation(main: Control, canvas: CanvasView, state: AppState) -> vo
 func _click(canvas: Control, pos: Vector2, shift := false) -> void:
 	_mouse(canvas, pos, true, shift)
 	_mouse(canvas, pos, false, shift)
+
+
+func _test_snapping_ui() -> void:
+	_current = "smart guides UI"
+	print("• smart guides UI")
+	var main: Control = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	await process_frame
+	var sc: CanvasView = main.canvas
+	var ss: AppState = main.state
+	ss.add_new_nodes([_rect(0, 0, 100, 100), _rect(200, 3, 50, 50)], "Sample")
+	var anchor: DesignNode = ss.document.nodes[0]
+	var mover: DesignNode = ss.document.nodes[1]
+	ss.clear_selection()
+	var o := sc.world_to_screen(Vector2.ZERO)
+	_mouse(sc, o + Vector2(225, 28), true)
+	_move(sc, o + Vector2(215, 28))
+	_move(sc, o + Vector2(128, 28))
+	check_eq(mover.position, Vector2(100, 0), "dragging snaps to the other layer's edges")
+	check(sc.get_guides().size() >= 2, "guides show while snapped")
+	_mouse(sc, o + Vector2(128, 28), false)
+	check(sc.get_guides().is_empty(), "guides go away on release")
+	# Ctrl turns snapping off for the drag.
+	_mouse(sc, o + Vector2(125, 25), true)
+	var ev := InputEventMouseMotion.new()
+	ev.ctrl_pressed = true
+	for p in [o + Vector2(130, 25), o + Vector2(128, 27)]:
+		ev.position = p
+		sc._gui_input(ev)
+	check_eq(mover.position, Vector2(103, 2), "Ctrl drag does not snap")
+	_mouse(sc, o + Vector2(128, 27), false)
+	# Drawing snaps the start and end points.
+	ss.set_tool(AppState.Tool.RECT)
+	_drag(sc, o + Vector2(-3, 203), o + Vector2(98, 298))
+	var drawn: DesignNode = ss.document.nodes[2]
+	check_eq(drawn.get_bounds(), Rect2(0, 203, 100, 95), "drawing snaps to the left and right edges above")
+	# Resizing snaps the dragged edge.
+	ss.set_selection([drawn.id])
+	var right_edge := sc.world_to_screen(Vector2(100, 250))
+	_drag(sc, right_edge, right_edge + Vector2(55, 0))
+	check(is_equal_approx(drawn.get_bounds().end.x, 153.0), "the right edge snaps to the layer above (%s)" % drawn.get_bounds().end.x)
+	# Alt measures from the selection to the layer under the pointer.
+	ss.set_selection([mover.id])
+	sc._set_alt_held(true)
+	var hover := InputEventMouseMotion.new()
+	hover.alt_pressed = true
+	hover.position = o + Vector2(50, 50)
+	sc._gui_input(hover)
+	check(sc.get_measure_target() == anchor, "Alt over a layer measures to it")
+	sc._set_alt_held(false)
+	check(sc.get_measure_target() == null, "releasing Alt stops measuring")
+
+	# Inside a frame, children snap to the frame's edges and centre.
+	ss.set_tool(AppState.Tool.FRAME)
+	_drag(sc, o + Vector2(400, 0), o + Vector2(700, 300))
+	var frame: DesignNode = ss.document.get_node_by_id(ss.selection[0])
+	check(frame.is_frame(), "frame drawn")
+	ss.set_tool(AppState.Tool.RECT)
+	_drag(sc, o + Vector2(450, 50), o + Vector2(500, 100))
+	var child: DesignNode = ss.document.get_node_by_id(ss.selection[0])
+	check_eq(child.parent_id, frame.id, "rectangle drawn inside the frame")
+	_drag(sc, o + Vector2(475, 75), o + Vector2(548, 148))
+	check_eq(child.get_bounds().get_center(), frame.get_bounds().get_center(), "child snaps to the frame's centre")
+	sc._set_alt_held(true)
+	hover.position = o + Vector2(650, 250)
+	sc._gui_input(hover)
+	check(sc.get_measure_target() == frame, "Alt inside the parent frame measures to it")
+	sc._set_alt_held(false)
+
+	# Grouped layers do not snap to their own group.
+	ss.set_selection([anchor.id, mover.id])
+	ss.group_selected()
+	ss.set_selection([mover.id])
+	var snapper := sc._make_snapper([mover.id])
+	var group_node: DesignNode = ss.document.get_node_by_id(mover.parent_id)
+	check(group_node != null and group_node.is_group(), "layers grouped")
+	check(not snapper.targets.has(group_node.get_bounds()), "the group around a dragged layer is not a target")
+	check(snapper.targets.has(anchor.get_bounds()), "its sibling still is")
+
+	# The pen snaps to other layers and to its own points.
+	var pws: EditorWorkspace = main.new_tab()
+	await process_frame
+	await process_frame
+	var pc: CanvasView = pws.canvas
+	var ps: AppState = pws.state
+	ps.add_new_nodes([_rect(0, 0, 100, 100)], "Sample")
+	ps.clear_selection()
+	var po := pc.world_to_screen(Vector2.ZERO)
+	_key(main, KEY_P)
+	_tap(pc, po + Vector2(103, 200))
+	_hover(pc, po + Vector2(198, 102))
+	await process_frame
+	check_eq(pc.path_tools.hover_target(), Vector2(198, 100), "the pen preview snaps to the rectangle's bottom")
+	_tap(pc, po + Vector2(198, 102))
+	_tap(pc, po + Vector2(197, 297))
+	var pv: DesignNode = ps.document.nodes[1]
+	var placed := pv.get_path_world_points()
+	check_eq(placed[0], Vector2(100, 200), "first pen point snaps to the rectangle's right edge")
+	check_eq(placed[1], Vector2(198, 100), "second point snaps to the bottom edge")
+	check_eq(placed[2], Vector2(198, 297), "third point lines up with the second")
+	_key(main, KEY_ENTER)
+	check(ps.is_editing_path(), "editing the pen path")
+	# Dragging a point in point editing snaps it too, with guides.
+	var third := pc.world_to_screen(Vector2(198, 297))
+	_mouse(pc, third, true)
+	_move(pc, third + Vector2(-50, -50))
+	_move(pc, third + Vector2(-96, -3))
+	check(not pc.path_tools._guides.is_empty(), "guides while dragging a point")
+	_mouse(pc, third + Vector2(-96, -3), false)
+	check_eq(pv.get_path_world_points()[2], Vector2(100, 294), "the dragged point snaps to the right edge")
+	_key(main, KEY_ENTER)
+	main._select(0)
+	await process_frame
+
+	# Without pixel grid snapping, positions keep fractions.
+	check(_key(main, KEY_APOSTROPHE, true, true), "Ctrl+Shift+' handled")
+	check(not sc.snap_to_pixel_grid, "snap to pixel grid off")
+	main.run_command("toggle_snap_objects")
+	check(not sc.snap_to_objects, "snap to objects off")
+	sc.zoom_at(o, 2.0)
+	ss.set_selection([drawn.id])
+	var ap := sc.world_to_screen(drawn.get_bounds().get_center())
+	_drag(sc, ap, ap + Vector2(7, 0))
+	check_eq(drawn.position.x, 3.5, "half-pixel move without pixel snapping")
+	await process_frame
+	main.queue_free()
+	await process_frame
 
 
 func _test_containers_ui() -> void:
@@ -2219,6 +2409,290 @@ func _test_text_ui() -> void:
 	await process_frame
 
 
+func _test_style_runs() -> void:
+	var red := {"fill": "ff0000ff"}
+	var runs := TextStyles.splice([], 0, 0, 0, 5, {})
+	check_eq(runs, [], "plain text keeps no runs")
+	runs = TextStyles.apply([], 10, 2, 5, {"font_size": 20.0}, {"font_size": 12.0})
+	check_eq(runs, [{"n": 2}, {"n": 3, "font_size": 20.0}, {"n": 5}], "a styled range splits the runs")
+	check_eq(TextStyles.at(runs, 3), {"font_size": 20.0}, "style at an index")
+	check_eq(TextStyles.values(runs, 10, 0, 10, "font_size", 12.0), [12.0, 20.0], "values over a range")
+	check_eq(TextStyles.values(runs, 10, 2, 5, "font_size", 12.0), [20.0], "values inside the styled range")
+	var back := TextStyles.apply(runs, 10, 0, 10, {"font_size": 12.0}, {"font_size": 12.0})
+	check_eq(back, [], "setting the base value removes overrides")
+	var spliced := TextStyles.splice(runs, 10, 3, 4, 3, {"font_size": 20.0})
+	check_eq(spliced, [{"n": 2}, {"n": 5, "font_size": 20.0}, {"n": 5}], "typing inside a range extends it")
+	check_eq(TextStyles.splice(runs, 10, 0, 10, 0, {}), [], "deleting everything drops the runs")
+	var mixed := TextStyles.apply(runs, 10, 0, 3, red, {"fill": "000000ff"})
+	check_eq(TextStyles.without_keys(mixed, 10, ["fill"]), runs, "removing one key keeps the others")
+	check_eq(TextStyles.sanitize([{"n": 3, "font_weight": 700.0, "bogus": 1}], 5), [{"n": 5, "font_weight": 700}], "sanitize cleans keys and fills the length")
+	check_eq(TextStyles.sanitize("junk", 4), [], "bad runs are dropped")
+	check_eq(TextStyles.paragraph_range("ab\ncd\nef", 4, 4), Vector2i(3, 6), "paragraph range takes its line break")
+	check_eq(TextStyles.paragraph_range("ab\n", 3, 3), Vector2i(2, 3), "an empty last paragraph takes the break before it")
+	var cases := PackedStringArray(["upper", "upper", "upper", "title", "title", "title", "title", "lower", "lower"])
+	check_eq(TextStyles.apply_case("abc hello", cases), "ABC Hello", "letter case per character")
+
+
+func _test_mixed_text_model() -> void:
+	var t := _text("Hello world")
+	var plain_w := t.size.x
+	t.apply_dict(t.range_style_props(6, 11, {"font_weight": 700, "fill": "ff0000ff"}))
+	check(t.has_mixed_styles(), "a range has its own style")
+	check(t.size.x > plain_w, "bold range widens the text")
+	check_eq(t.text_style_values("font_weight"), [400, 700], "weights over the whole text")
+	check_eq(t.text_style_values("font_weight", 6, 11), [700], "weight of the range")
+	check_eq(t.text_style_values("font_weight", 8, 8), [700], "typing inside the range takes its style")
+	check_eq(t.text_style_values("font_weight", 0, 0), [400], "typing at the start takes the first style")
+	var layout := t.get_text_layout()
+	check_eq(layout.lines[0]["spans"].size(), 2, "two spans on the line")
+	check(layout.styles[layout.char_style[7]]["color"].is_equal_approx(Color.RED), "range colour resolved")
+
+	# Saving and undo snapshots keep the ranges.
+	var copy := DesignNode.from_dict(JSON.parse_string(JSON.stringify(t.to_dict())))
+	check_eq(copy.style_runs, t.style_runs, "runs survive a JSON round trip")
+	check_eq(copy.to_dict(), t.to_dict(), "styled text round trip")
+
+	# A layer-wide change replaces the ranges' own values.
+	t.apply_dict(t.whole_text_style_props({"font_weight": 300}))
+	check_eq(t.text_style_values("font_weight"), [300], "whole layer weight")
+	check_eq(t.text_style_values("fill"), ["000000ff", "ff0000ff"], "other keys keep their ranges")
+
+	# Bigger characters make their line taller.
+	var lines := _text("small\nBIG")
+	var h0 := lines.size.y
+	lines.apply_dict(lines.range_style_props(6, 9, {"font_size": 36.0}))
+	var l2 := lines.get_text_layout()
+	check(float(l2.lines[1]["height"]) > float(l2.lines[0]["height"]) * 2.5, "the line takes its tallest style")
+	check(lines.size.y > h0 * 1.9, "auto size grows with the tall line")
+	check(l2.caret_rect(8).size.y > l2.caret_rect(2).size.y * 2.5, "caret follows the size at the caret")
+	check_eq(l2.index_at(Vector2(1, float(l2.lines[1]["top"]) + 2.0)), 6, "clicks find lines of different height")
+
+	# Stepping sizes keeps each range's own size.
+	lines.apply_dict(lines.map_style_props(0, 9, "font_size", func(v): return float(v) + 2.0))
+	check_eq(lines.text_style_values("font_size"), [14.0, 38.0], "font size steps each range")
+	check_eq(lines.font_size, 14.0, "and the base size")
+
+
+func _test_text_details() -> void:
+	var u := _text("Under line", {"text_decoration": "underline"})
+	var ul: Dictionary = u.get_text_layout().lines[0]
+	check_eq(ul["decorations"].size(), 1, "underline drawn under the line")
+	var r: Rect2 = ul["decorations"][0][0]
+	check(r.position.y > float(ul["baseline"]) and r.size.x > u.size.x * 0.9, "underline sits below the baseline across the text")
+	u.apply_dict({"text_decoration": "strikethrough"})
+	var sr: Rect2 = u.get_text_layout().lines[0]["decorations"][0][0]
+	check(sr.position.y < float(u.get_text_layout().lines[0]["baseline"]), "strike line crosses the letters")
+	u.apply_dict({"text_decoration": "none"})
+	u.apply_dict(u.range_style_props(0, 5, {"text_decoration": "underline"}))
+	var part: Rect2 = u.get_text_layout().lines[0]["decorations"][0][0]
+	check(part.size.x < u.size.x * 0.6, "a range underlines only itself")
+
+	var c := _text("hello world", {"text_case": "upper"})
+	check_eq(c.get_text_layout().lines[0]["text"], "HELLO WORLD", "upper case display")
+	check_eq(c.text, "hello world", "the typed text is kept")
+	var w_upper := c.size.x
+	c.apply_dict({"text_case": "title"})
+	check_eq(c.get_text_layout().display, "Hello World", "title case")
+	check(c.size.x < w_upper, "case changes the width")
+
+	var p := _text("one\ntwo")
+	var h := p.size.y
+	p.apply_dict({"paragraph_spacing": 10.0})
+	check(is_equal_approx(p.size.y, h + 10.0), "paragraph spacing between paragraphs")
+	p.apply_dict({"paragraph_indent": 20.0})
+	check(is_equal_approx(float(p.get_text_layout().lines[1]["x"]), 20.0), "paragraph indent")
+
+	var list := _text("apples\npears\nplums")
+	list.apply_dict(list.range_style_props(0, 0, {"list_type": "number"}))
+	var ll := list.get_text_layout()
+	check_eq(ll.lines[0]["marker"]["text"], "1.", "first paragraph numbered")
+	check(ll.lines[1]["marker"].is_empty(), "list style applies per paragraph")
+	list.apply_dict(list.range_style_props(0, list.text.length(), {"list_type": "number"}))
+	ll = list.get_text_layout()
+	check_eq([ll.lines[0]["marker"]["text"], ll.lines[1]["marker"]["text"], ll.lines[2]["marker"]["text"]], ["1.", "2.", "3."], "numbers count up")
+	check(float(ll.lines[0]["x"]) > 0.0, "list items are indented")
+	check(float(ll.lines[0]["marker"]["x"]) < float(ll.lines[0]["x"]), "the marker sits before the text")
+	list.apply_dict(list.whole_text_style_props({"list_type": "bullet"}))
+	check_eq(list.get_text_layout().lines[2]["marker"]["text"], "•", "bulleted list")
+	var wrapped := _text("one two three four five six seven", {"text_resize": "fixed", "width": 90.0, "height": 200.0, "list_type": "bullet"})
+	var wl := wrapped.get_text_layout()
+	check(wl.lines.size() > 1 and wl.lines[1]["marker"].is_empty(), "wrapped lines of an item have no marker")
+	check(is_equal_approx(float(wl.lines[1]["x"]), float(wl.lines[0]["x"])), "wrapped lines keep the indent")
+	for line in wl.lines:
+		check(float(line["x"]) + float(line["width"]) <= 90.01, "indented lines fit the box")
+
+
+func _test_rich_text_session() -> void:
+	var s := _state()
+	var n := _text("hello world")
+	s.add_new_nodes([n], "Add")
+	n = s.document.get_node_by_id(n.id)
+	var session := TextEditSession.new(s, n.id, false)
+	session.select_range(6, 11)
+	session.apply_style({"font_weight": 700})
+	check_eq(n.text_style_values("font_weight", 6, 11), [700], "style applies to the selection")
+	check_eq(n.text_style_values("font_weight", 0, 5), [400], "the rest is unchanged")
+	check_eq(session.style_values("font_weight"), [700], "session reports the selection's style")
+	session.set_caret(11)
+	session.insert("!")
+	check_eq(n.text_style_values("font_weight", 11, 12), [700], "typing continues the style before the caret")
+	session.set_caret(5)
+	session.apply_style({"font_italic": true})
+	check(n.text_style_values("font_italic", 0, n.text.length()) == [false], "a caret change waits for typing")
+	check_eq(session.style_values("font_italic"), [true], "the panel shows the typing style")
+	session.insert("X")
+	check_eq(n.text_style_values("font_italic", 5, 6), [true], "typed text takes the typing style")
+	check_eq(n.text_style_values("font_italic", 6, 7), [false], "neighbours keep theirs")
+	session.undo()
+	check_eq(n.text, "hello world!", "undo typing")
+	session.undo()
+	session.undo()
+	check_eq(n.text, "hello world", "undo back to the start")
+	check_eq(n.text_style_values("font_weight"), [400], "undo restores styles")
+	session.redo()
+	check_eq(n.text_style_values("font_weight", 6, 11), [700], "redo restores styles")
+
+	# Lists: Enter continues the list, Enter on an empty item ends it,
+	# Backspace at the start of an item removes its marker.
+	session.select_all()
+	session.insert("first")
+	session.apply_style({"list_type": TextStyles.LIST_BULLET})
+	check_eq(n.list_type, "bullet", "list style on a caret applies to its paragraph")
+	var enter := InputEventKey.new()
+	enter.pressed = true
+	enter.keycode = KEY_ENTER
+	session.handle_key(enter)
+	session.insert("second")
+	check_eq(n.get_text_layout().lines[1]["marker"].get("text", ""), "•", "Enter continues the list")
+	session.handle_key(enter)
+	check_eq(n.get_text_layout().lines[2]["marker"].get("text", ""), "•", "a new empty item")
+	session.handle_key(enter)
+	check_eq(n.text, "first\nsecond\n", "Enter on an empty item does not add a line")
+	check(n.get_text_layout().lines[2]["marker"].is_empty(), "it ends the list")
+	session.set_caret(6)
+	var bs := InputEventKey.new()
+	bs.pressed = true
+	bs.keycode = KEY_BACKSPACE
+	session.handle_key(bs)
+	check_eq(n.text, "first\nsecond\n", "Backspace at an item start keeps the text")
+	check(n.get_text_layout().lines[1]["marker"].is_empty(), "and removes the marker")
+	session.finish()
+	s.undo_redo.undo()
+	check_eq(s.document.get_node_by_id(n.id).text, "hello world", "one undo step for text and styles")
+	check_eq(s.document.get_node_by_id(n.id).style_runs, [], "styles undone with it")
+	s.undo_redo.redo()
+	check_eq(s.document.get_node_by_id(n.id).text, "first\nsecond\n", "redo the edit")
+	s.free()
+
+
+func _test_styled_text_export() -> void:
+	var t := _text("AB", {"font_size": 40.0, "fill": "000000ff"})
+	t.apply_dict(t.range_style_props(1, 2, {"fill": "ff0000ff"}))
+	t.apply_dict({"text_decoration": "underline"})
+	var doc := _export_doc([t])
+	var svg := _render_svg(doc, t)
+	check(svg.to_upper().contains('FILL="#000000"') and svg.to_upper().contains('FILL="#FF0000"'), "one path per colour")
+	var img := _render_png(doc, t)
+	var reds := 0
+	var blacks := 0
+	for y in img.get_height():
+		for x in img.get_width():
+			var c := img.get_pixel(x, y)
+			if c.a > 0.9 and c.r > 0.8 and c.g < 0.2:
+				reds += 1
+			elif c.a > 0.9 and c.r < 0.2:
+				blacks += 1
+	check(reds > 20 and blacks > 20, "both colours rendered (%d red, %d black)" % [reds, blacks])
+	var plain := _text("AB", {"font_size": 40.0})
+	check(DesignExporter.node_to_svg(plain).begins_with("<path"), "single colour text stays one path")
+	var listed := _text("a\nb", {"list_type": "number", "font_size": 20.0})
+	var ldoc := _export_doc([listed])
+	check(_dark_pixels(_render_png(ldoc, listed)) > _dark_pixels(_render_png(_export_doc([_text("a\nb", {"font_size": 20.0})]), _text("a\nb", {"font_size": 20.0}))), "list markers export")
+
+
+func _test_rich_text_ui() -> void:
+	_current = "rich text UI"
+	print("• rich text UI")
+	var main: Control = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	await process_frame
+	var canvas: CanvasView = main.canvas
+	var state: AppState = main.state
+	var props: PropertiesPanel = main.properties
+	var t := _text("Hello world", {"font_size": 20.0})
+	state.add_new_nodes([t], "Add")
+	t = state.document.get_node_by_id(t.id)
+
+	# Select part of the text while editing and style it from the panel.
+	canvas.begin_text_edit(t.id)
+	canvas.text_session.select_range(0, 5)
+	await process_frame
+	var fs: NumberField = props._fields["font_size"]
+	fs.text = "32"
+	fs._commit_text()
+	check_eq(t.text_style_values("font_size", 0, 5), [32.0], "size field styles the selection")
+	check_eq(t.text_style_values("font_size", 5, 11), [20.0], "the rest keeps its size")
+	_key(main, KEY_U, true)
+	check_eq(t.text_style_values("text_decoration", 0, 5), ["underline"], "Ctrl+U underlines the selection")
+	_key(main, KEY_B, true)
+	check_eq(t.text_style_values("font_weight", 0, 5), [700], "Ctrl+B bolds the selection")
+	var fill_row: PaintSection.PaintRow = props._fill_section._row_controls[0]
+	fill_row.hex.text = "FF0000"
+	fill_row._commit_hex()
+	check_eq(t.text_style_values("fill", 0, 5), ["ff0000ff"], "fill colour for the selection")
+	check_eq(t.fill, Color.BLACK, "layer fill unchanged")
+	canvas.text_session.select_range(3, 8)
+	await process_frame
+	check(fs.text.to_lower().contains("mixed"), "mixed sizes show Mixed (%s)" % fs.text)
+	check_eq(props._style_button.text, "Mixed", "mixed styles show Mixed")
+	check_eq(props._fill_section._row_controls[0].hex.text, "Mixed", "mixed colours show Mixed")
+	_canvas_key(canvas, KEY_ESCAPE)
+	check(not canvas.is_editing_text(), "editing ended")
+
+	# With the layer selected the panel shows the whole text.
+	state.set_selection([t.id])
+	await process_frame
+	check(fs.text.to_lower().contains("mixed"), "layer with mixed sizes shows Mixed")
+	check_eq(props._family_button.text, "Inter", "same family shows its name")
+	fs.text = "16"
+	fs._commit_text()
+	check_eq(t.text_style_values("font_size"), [16.0], "a layer-wide size replaces the ranges")
+	check_eq(t.text_style_values("font_weight", 0, 5), [700], "other range styles stay")
+	_key(main, KEY_Z, true)
+	check_eq(t.text_style_values("font_size", 0, 5), [32.0], "undo brings the range sizes back")
+	_key(main, KEY_Z, true)
+	check_eq(t.style_runs, [], "undoing the edit removes all styles")
+	_key(main, KEY_Z, true, true)
+	check_eq(t.text_style_values("fill", 0, 5), ["ff0000ff"], "redo brings them back")
+
+	# Type settings: decoration, case, list and paragraph spacing.
+	props._segments["text_case"]["upper"].pressed.emit()
+	check_eq(t.text_case, "upper", "case buttons")
+	props._segments["list_type"]["number"].pressed.emit()
+	check_eq(t.text_style_values("list_type"), ["number"], "list buttons")
+	_key(main, KEY_8, true, true)
+	check_eq(t.text_style_values("list_type"), ["bullet"], "Ctrl+Shift+8 makes a bulleted list")
+	var ps: NumberField = props._fields["paragraph_spacing"]
+	ps.text = "12"
+	ps._commit_text()
+	check_eq(t.paragraph_spacing, 12.0, "paragraph spacing field")
+	props._open_type_settings()
+	check(props._type_settings.visible, "type settings open")
+	props._type_settings.hide()
+
+	# Text in a clipping frame is drawn without errors when it crosses the edge.
+	var frame := DesignNode.create(DesignNode.TYPE_FRAME)
+	frame.size = Vector2(40, 40)
+	state.add_new_nodes([frame], "Add frame")
+	state.document.set_node_props(t.id, {"parent_id": frame.id, "x": 10.0, "y": 10.0})
+	canvas.queue_redraw()
+	await process_frame
+	check(true, "drew text crossing a frame edge")
+	main.queue_free()
+	await process_frame
+
+
 func _test_path_ui() -> void:
 	_current = "pen, pencil and point editing"
 	print("• pen, pencil and point editing")
@@ -2461,9 +2935,13 @@ func _test_export_render() -> void:
 	check_eq(_render_png(doc, r, "2x").get_size(), Vector2i(80, 60), "2x PNG size")
 	check_eq(_render_png(doc, r, "20w").get_size(), Vector2i(20, 15), "width-constrained PNG size")
 
-	# Strokes are centred, so they grow the exported area.
+	# Inside strokes stay in the shape; centred ones grow the exported area.
 	r.stroke = Color("#0000ff")
 	r.stroke_width = 4
+	check_eq(DesignExporter.layer_target(doc, r)["bounds"], Rect2(10, 20, 40, 30), "inside stroke keeps the bounds")
+	r.stroke_align = Paint.STROKE_OUTSIDE
+	check_eq(DesignExporter.layer_target(doc, r)["bounds"], Rect2(6, 16, 48, 38), "outside stroke grows the bounds by its weight")
+	r.stroke_align = Paint.STROKE_CENTER
 	check_eq(DesignExporter.layer_target(doc, r)["bounds"], Rect2(8, 18, 44, 34), "stroke grows the bounds")
 	img = _render_png(doc, r)
 	check_eq(img.get_size(), Vector2i(44, 34), "stroked PNG size")
@@ -2570,7 +3048,7 @@ func _test_export_layer_types() -> void:
 	vec.apply_dict(DesignNode.path_props(PackedVector2Array([Vector2(0, 0), Vector2(40, 0)]), PackedVector2Array([Vector2.ZERO, Vector2(-10, 20)]), PackedVector2Array([Vector2(10, 20), Vector2.ZERO]), false))
 	var vdoc := _export_doc([vec])
 	var vsvg := _render_svg(vdoc, vec)
-	check(vsvg.contains(" C") and vsvg.contains('stroke-linecap="round"'), "SVG path has the curve (%s)" % vsvg)
+	check(vsvg.contains(" C") and vsvg.contains('stroke-width="4"'), "SVG path has the curve (%s)" % vsvg)
 	check(_dark_pixels(_render_png(vdoc, vec)) > 20, "vector stroke rasterizes")
 
 	# Text goes out as outlines.
@@ -2711,434 +3189,207 @@ func _test_export_ui() -> void:
 	await process_frame
 
 
-# --- Boolean operations and editable paths ----------------------------------
+# --- Effects ----------------------------------------------------------------
 
-func _sq(x: float, y: float, w: float, h: float) -> Array:
-	return [ShapePaths.rect_path(Rect2(x, y, w, h), 0.0)]
+func _test_effects_model() -> void:
+	var shadow := DesignEffect.create(DesignEffect.DROP_SHADOW)
+	check_eq(shadow["y"], 4.0, "drop shadow defaults to 4 px down")
+	check_eq(shadow["blur"], 4.0, "drop shadow defaults to a blur of 4")
+	check_eq(shadow["color"], "00000040", "drop shadow defaults to 25% black")
+	check_eq(DesignEffect.create(DesignEffect.LAYER_BLUR).keys().size(), 3, "blurs only carry type, visible and blur")
 
+	check(DesignEffect.normalize({"type": "glow"}).is_empty(), "unknown effect types are dropped")
+	check(DesignEffect.normalize("nonsense").is_empty(), "non-dictionaries are dropped")
+	var cleaned := DesignEffect.normalize({"type": DesignEffect.INNER_SHADOW, "blur": -5, "x": "3", "show_behind": true})
+	check_eq(cleaned["blur"], 0.0, "negative blur clamps to 0")
+	check_eq(cleaned["x"], 3.0, "numeric strings are read")
+	check_eq(cleaned["show_behind"], false, "only drop shadows can show behind")
 
-func _circle_paths(c: Vector2, r: float) -> Array:
-	return [ShapePaths.ellipse_path(Rect2(c - Vector2(r, r), Vector2(r, r) * 2.0))]
+	var converted := DesignEffect.change_type(DesignEffect.normalize({"type": DesignEffect.DROP_SHADOW, "x": 7, "blur": 9, "visible": false}), DesignEffect.INNER_SHADOW)
+	check_eq(converted["type"], DesignEffect.INNER_SHADOW, "type changed")
+	check_eq(converted["x"], 7.0, "shadow values kept when switching shadow kinds")
+	check_eq(converted["visible"], false, "visibility kept when switching")
+	var blur := DesignEffect.change_type(converted, DesignEffect.BACKGROUND_BLUR)
+	check_eq(blur["blur"], 9.0, "blur kept when switching to a blur")
+	check(not blur.has("x"), "blurs drop shadow values")
 
+	var hidden := DesignEffect.create()
+	hidden["visible"] = false
+	check(DesignEffect.active([hidden, DesignEffect.normalize({"type": DesignEffect.LAYER_BLUR, "blur": 0})]).is_empty(), "hidden effects and zero blurs are inactive")
+	var b := DesignEffect.visual_bounds([DesignEffect.normalize({"type": DesignEffect.DROP_SHADOW, "x": 10, "y": 0, "blur": 0, "spread": 5})], Rect2(0, 0, 100, 100))
+	check_eq(b, Rect2(0, -5, 115, 110), "drop shadow bounds include offset and spread")
 
-## Area covered by convex fill pieces.
-func _fill_area(polys: Array) -> float:
-	var total := 0.0
-	for p in polys:
-		var s := 0.0
-		for i in p.size():
-			s += p[i].cross(p[(i + 1) % p.size()])
-		total += absf(s) * 0.5
-	return total
+	var r := _rect(0, 0, 50, 50)
+	r.effects = [DesignEffect.create(DesignEffect.DROP_SHADOW), DesignEffect.create(DesignEffect.BACKGROUND_BLUR)]
+	var d := r.to_dict()
+	d["effects"][0]["x"] = 99.0
+	check_eq(r.effects[0]["x"], 0.0, "to_dict copies effects")
+	var copy := DesignNode.from_dict(r.to_dict())
+	check_eq(copy.effects, r.effects, "effects round-trip through a dictionary")
+	check_eq(r.clone_with_new_id().effects.size(), 2, "duplicates keep effects")
 
-
-func _signed_area(pts: PackedVector2Array) -> float:
-	var s := 0.0
-	for i in pts.size():
-		s += pts[i].cross(pts[(i + 1) % pts.size()])
-	return s * 0.5
-
-
-func _region_area(result: Dictionary) -> float:
-	return _fill_area(PathBoolean.fill_polygons(result["rings"]))
-
-
-func _test_path_boolean() -> void:
-	var a := _sq(0, 0, 100, 100)
-	var b := _sq(50, 50, 100, 100)
-	check_near(_region_area(PathBoolean.combine([a, b], "union")), 17500.0, "union area")
-	check_near(_region_area(PathBoolean.combine([a, b], "subtract")), 7500.0, "subtract area")
-	check_near(_region_area(PathBoolean.combine([a, b], "intersect")), 2500.0, "intersect area")
-	check_near(_region_area(PathBoolean.combine([a, b], "exclude")), 15000.0, "exclude area")
-	var union := PathBoolean.combine([a, b], "union")
-	check_eq(union["paths"].size(), 1, "overlapping squares unite into one outline")
-	check_eq(union["paths"][0]["points"].size(), 8, "the union has eight corners")
-	var inter := PathBoolean.combine([a, b], "intersect")
-	check_eq(PathBoolean.paths_bounds(inter["paths"]), Rect2(50, 50, 50, 50), "intersection bounds")
-	check(PathBoolean.combine([a, _sq(300, 0, 10, 10)], "intersect")["paths"].is_empty(), "shapes that do not overlap intersect to nothing")
-	var side := PathBoolean.combine([a, _sq(100, 0, 100, 100)], "union")
-	check_eq(side["paths"].size(), 1, "squares sharing an edge merge")
-	check_eq(side["paths"][0]["points"].size(), 4, "the shared edge and its corners disappear")
-	check(PathBoolean.combine([a, _sq(0, 0, 100, 100)], "exclude")["paths"].is_empty(), "a shape excluding itself leaves nothing")
-	check_eq(PathBoolean.combine([a, _sq(0, 0, 100, 100)], "union")["paths"][0]["points"].size(), 4, "identical shapes unite into one")
-	# Curves survive: two circles unite into arcs with handles, not a polygon.
-	var circles := PathBoolean.combine([_circle_paths(Vector2(50, 50), 50), _circle_paths(Vector2(110, 50), 50)], "union")
-	check_eq(circles["paths"].size(), 1, "two circles unite into one outline")
-	var pts: PackedVector2Array = circles["paths"][0]["points"]
-	check(pts.size() <= 10, "circle union keeps a handful of curve points (%d)" % pts.size())
-	var curved := 0
-	for h in circles["paths"][0]["outs"]:
-		if h != Vector2.ZERO:
-			curved += 1
-	check(curved >= pts.size() - 2, "circle union points carry handles")
-	var expected := 2.0 * PI * 2500.0 - (2.0 * 2500.0 * acos(0.6) - 30.0 * 80.0)
-	check_near(_region_area(circles), expected, "circle union area", 40.0)
-	check_near(PathBoolean.paths_bounds(circles["paths"]), Rect2(0, 0, 160, 100), "circle union bounds follow the curves", 0.2)
-	# A hole: the cut-out runs the other way round from the outline.
-	var holed := PathBoolean.combine([_sq(0, 0, 100, 100), _circle_paths(Vector2(50, 50), 25)], "subtract")
-	check_eq(holed["paths"].size(), 2, "subtracting from the middle leaves an outline and a hole")
-	check(signf(_signed_area(holed["rings"][0])) != signf(_signed_area(holed["rings"][1])), "hole and outline wind opposite ways")
-	check_near(_region_area(holed), 10000.0 - PI * 625.0, "area with the hole", 15.0)
-	check(not PathBoolean.rings_contain(holed["rings"], Vector2(50, 50)), "the hole is empty")
-	check(PathBoolean.rings_contain(holed["rings"], Vector2(5, 5)), "the rest is filled")
-	# More than two operands: subtract takes everything in front from the back one.
-	var three := PathBoolean.combine([_sq(0, 0, 300, 100), _sq(0, 0, 100, 100), _sq(200, 0, 100, 100)], "subtract")
-	check_near(_region_area(three), 10000.0, "subtract with two cutters")
-	var xor3 := PathBoolean.combine([_sq(0, 0, 100, 100), _sq(0, 0, 100, 100), _sq(0, 0, 100, 100)], "exclude")
-	check_near(_region_area(xor3), 10000.0, "exclude keeps areas covered an odd number of times")
-	# Union of one operand tidies a self-crossing outline (a bow tie).
-	var bow := [PathBoolean.make_subpath(PackedVector2Array([Vector2(0, 0), Vector2(100, 100), Vector2(100, 0), Vector2(0, 100)]))]
-	check_eq(PathBoolean.combine([bow], "union")["paths"].size(), 2, "a bow tie splits into two triangles")
-	check_near(_region_area(PathBoolean.combine([bow], "union")), 5000.0, "bow tie area")
-	var svg := PathBoolean.to_svg_path(holed["paths"], func(v): return str(snappedf(v, 0.01)))
-	check(svg.count("M") == 2 and svg.count("Z") == 2 and svg.contains("C"), "SVG path data has both rings with curves")
-	# Speed: two circles are combined well within a frame.
-	var t0 := Time.get_ticks_usec()
-	for i in 5:
-		PathBoolean.combine([_circle_paths(Vector2(50, 50), 50), _circle_paths(Vector2(80 + i, 60), 50)], "subtract")
-	check((Time.get_ticks_usec() - t0) / 5.0 < 30000.0, "combining two circles takes under 30 ms")
-
-
-func _test_shape_paths() -> void:
-	var r := _rect(10, 20, 100, 50)
-	var rp: Array = ShapePaths.local_paths(r)
-	check_eq(rp[0]["points"].size(), 4, "a sharp rectangle is four corners")
-	r.corner_radius = 10.0
-	rp = ShapePaths.local_paths(r)
-	check_eq(rp[0]["points"].size(), 8, "rounded corners add arc points")
-	check_near(PathBoolean.paths_bounds(rp), Rect2(10, 20, 100, 50), "rounded rectangle keeps its box")
-	check_near(_region_area(PathBoolean.combine([rp], "union")), 5000.0 - (4.0 - PI) * 100.0, "rounded rectangle area", 5.0)
-	r.corner_radius = 100.0
-	check_eq(ShapePaths.local_paths(r)[0]["points"].size(), 6, "a pill has no repeated points")
-	var e := _node(DesignNode.TYPE_ELLIPSE, 0, 0, 200, 100)
-	var ep: Array = ShapePaths.local_paths(e)
-	check_eq(ep[0]["points"].size(), 4, "an ellipse is four arcs")
-	check_near(_region_area(PathBoolean.combine([ep], "union")), PI * 100.0 * 50.0, "ellipse area", 20.0)
-	var star := _node(DesignNode.TYPE_STAR, 0, 0, 100, 100)
-	check_eq(ShapePaths.local_paths(star)[0]["points"].size(), 10, "a star has ten corners")
-	star.corner_radius = 4.0
-	check_eq(ShapePaths.local_paths(star)[0]["points"].size(), 20, "rounding gives each corner two points")
-	var rounded := DesignNode.round_corners(star.get_vertices(), 4.0)
-	var star_box := Rect2(rounded[0], Vector2.ZERO)
-	for q in rounded:
-		star_box = star_box.expand(q)
-	check_near(PathBoolean.paths_bounds(ShapePaths.local_paths(star)), star_box, "rounded star matches its drawn outline", 0.1)
-	var turned := _rect(0, 0, 100, 50)
-	turned.rotation = 90.0
-	var wp: Array = ShapePaths.world_paths(turned)
-	check_near(PathBoolean.paths_bounds(wp), turned.get_bounds(), "rotated outline lands where it is drawn")
-	var line := _node(DesignNode.TYPE_LINE, 0, 0, 100, 0)
-	var lp: Array = ShapePaths.local_paths(line)
-	check(lp.size() == 1 and not lp[0]["closed"], "a line is an open path")
-	var t := _text("Hi", {"font_size": 40.0})
-	var tp: Array = ShapePaths.local_paths(t)
-	check(tp.size() >= 2, "text gives glyph outlines (%d)" % tp.size())
-	check(t.get_rect().grow(4.0).encloses(PathBoolean.paths_bounds(tp)), "glyph outlines sit inside the text box")
-
-
-func _test_multi_path_vector() -> void:
-	var outer := ShapePaths.rect_path(Rect2(0, 0, 100, 100), 0.0)
-	var hole: Array = PathBoolean.combine([_sq(0, 0, 100, 100), _sq(25, 25, 50, 50)], "subtract")["paths"]
-	var v := DesignNode.create(DesignNode.TYPE_VECTOR)
-	v.fill = Color.RED
-	v.apply_dict(DesignNode.path_set_props(hole), false)
-	check(v.has_subpaths(), "a vector can hold two sub-paths")
-	check_eq(v.get_subpath_ranges().size(), 2, "two ranges")
-	check_eq(v.get_rect(), Rect2(0, 0, 100, 100), "box fits all sub-paths")
-	check(v.hit_test(Vector2(10, 10), 0.0), "filled ring is hit")
-	check(not v.hit_test(Vector2(50, 50), 0.0), "the hole is not hit")
-	var copy := DesignNode.from_dict(JSON.parse_string(JSON.stringify(v.to_dict())))
-	check_eq(copy.path_subpaths, v.path_subpaths, "sub-paths survive saving")
-	check_eq(copy.get_segment_pairs().size(), 8, "segments stay inside their sub-path")
-	check_eq(copy.path_neighbors(4), [7, 5], "neighbours wrap within a sub-path")
-	check_eq(copy.path_neighbors(0), [3, 1], "and in the first one")
-	# Resizing scales every sub-path.
-	v.apply_dict({"width": 200.0}, false)
-	var boxes := v.get_path_set().map(func(sp): return PathBoolean.paths_bounds([sp]))
-	check(boxes.has(Rect2(50, 25, 100, 50)) and boxes.has(Rect2(0, 0, 200, 100)), "resize scales every sub-path (%s)" % [boxes])
-	# A stale sub-path list (wrong count) falls back to one path.
-	var bad := v.to_dict()
-	bad["subpaths"] = [[3, true], [3, true]]
-	check(DesignNode.from_dict(bad).path_subpaths.is_empty(), "a sub-path list that does not add up is dropped")
-	# Deleting points works per sub-path.
-	var s := _state()
-	var w := DesignNode.create(DesignNode.TYPE_VECTOR)
-	w.apply_dict(DesignNode.path_set_props(hole), false)
-	w = _add(s, [w])[0]
-	s.enter_path_edit(w.id)
-	var inner_range: Array = w.get_subpath_ranges()[0]
-	for rr in w.get_subpath_ranges():
-		if PathBoolean.paths_bounds([w.get_path_set()[w.get_subpath_ranges().find(rr)]]).size.x < 100.0:
-			inner_range = rr
-	s.set_point_selection([inner_range[0], inner_range[0] + 1, inner_range[0] + 2])
-	s.delete_points()
-	check(not w.has_subpaths(), "a sub-path left with one point goes away")
-	check_eq(w.path_points.size(), 4, "the outer square stays")
-	s.undo_redo.undo()
-	check(w.has_subpaths() and w.path_points.size() == 8, "undo brings the hole back")
-	s.queue_free()
-	var _unused := outer
-
-
-func _two_rects(s: AppState) -> Array:
-	var back := _rect(0, 0, 100, 100)
-	back.fill = Color.RED
-	var front := _rect(50, 50, 100, 100)
-	front.fill = Color.BLUE
-	s.add_new_nodes([back, front], "Add")
-	s.set_selection([back.id, front.id])
-	return [s.document.get_node_by_id(back.id), s.document.get_node_by_id(front.id)]
-
-
-## Adds `nodes` through the undo history and returns the document's copies.
-func _add(s: AppState, nodes: Array) -> Array:
-	s.add_new_nodes(nodes, "Add")
-	return nodes.map(func(n): return s.document.get_node_by_id(n.id))
-
-
-func _test_boolean_groups() -> void:
-	var s := _state()
-	var doc := s.document
-	var pair := _two_rects(s)
-	var back: DesignNode = pair[0]
-	var front: DesignNode = pair[1]
-	check(s.can_boolean(), "two layers can be combined")
-	s.boolean_selected("union")
-	check_eq(s.selection.size(), 1, "the boolean group is selected")
-	var b := doc.get_node_by_id(s.selection[0])
-	check_eq(b.type, DesignNode.TYPE_BOOLEAN, "union makes a boolean group")
-	check_eq(b.name, "Union", "named after the operation")
-	check_eq(b.boolean_op, "union", "operation stored")
-	check_eq(b.fill, Color.BLUE, "union takes the frontmost layer's paint")
-	check_eq(back.parent_id, b.id, "back layer moved inside")
-	check_eq(front.parent_id, b.id, "front layer moved inside")
-	check_eq(doc.get_order(), [b.id, back.id, front.id], "children keep their order after the group")
-	check_eq(b.get_rect(), Rect2(0, 0, 150, 150), "box fits the union")
-	check(not b.has_own_rotation(), "boolean groups turn their children, like groups")
-	check_eq(doc.node_at(Vector2(10, 10), 0.0), back, "clicks reach the children for deep picking")
-	check_eq(s.pick_at(Vector2(10, 10), 0.0), b, "a click picks the whole boolean group")
-	check_eq(s.selected_boolean_op(), "union", "the selected group's operation")
-	# Changing the operation of a selected boolean group.
-	s.boolean_selected("subtract")
-	check_eq(b.boolean_op, "subtract", "picking another operation changes it")
-	check_eq(b.name, "Subtract", "the default name follows")
-	check_eq(b.get_rect(), Rect2(0, 0, 100, 100), "box fits what is left")
-	check(doc.node_at(Vector2(75, 75), 0.0) == null, "the cut-away part is not clickable")
-	check(doc.node_at(Vector2(125, 125), 0.0) == null, "nor is the cutter outside the result")
-	check_eq(s.pick_at(Vector2(25, 25), 0.0), b, "the rest still is")
-	s.undo_redo.undo()
-	check_eq(b.boolean_op, "union", "undo restores the operation")
-	check_eq(b.get_rect(), Rect2(0, 0, 150, 150), "and the box")
-	s.undo_redo.redo()
-	# Children stay editable: moving one updates the result live.
-	s.set_props([front.id], {"x": 100.0, "y": 0.0}, "Move")
-	check_eq(b.get_rect(), Rect2(0, 0, 100, 100), "moving the cutter away keeps the back square")
-	check_near(_fill_area(doc.get_boolean_result(b)["fills"]), 10000.0, "nothing is cut any more")
-	s.set_props([front.id], {"x": 50.0, "y": 0.0}, "Move")
-	check_near(_fill_area(doc.get_boolean_result(b)["fills"]), 5000.0, "cutter moved back in cuts half")
-	s.set_props([front.id], {"visible": false}, "Hide")
-	check_near(_fill_area(doc.get_boolean_result(b)["fills"]), 10000.0, "hidden children do not count")
-	s.set_props([front.id], {"visible": true}, "Show")
-	# Moving the group moves its children.
-	s.set_selection([b.id])
-	s.nudge_selected(Vector2(10, 0))
-	check_eq(back.position, Vector2(10, 0), "children move with the group")
-	check_eq(b.position, Vector2(10, 0), "the group follows")
-	# Resizing scales the children like a group.
-	var before := s.snapshot_subtrees([b.id])
-	var box := b.get_rect()
-	var after := AppState.resize_subtrees(before, [b.id], box, Rect2(box.position, box.size * 2.0))
-	s.commit_props("Resize", before, after)
-	check_eq(back.size, Vector2(200, 200), "resizing scales the children")
-	check_eq(b.get_rect().size, box.size * 2.0, "and the result")
-	s.undo_redo.undo()
-	s.undo_redo.undo()
-	# Save and load.
-	var data: Dictionary = JSON.parse_string(JSON.stringify(doc.to_dict()))
-	var loaded := DesignDocument.new()
-	check_eq(loaded.load_dict(data), OK, "a document with a boolean group loads")
-	var lb := loaded.get_node_by_id(b.id)
-	check(lb != null and lb.is_boolean() and lb.boolean_op == "subtract", "boolean group saved with its operation")
-	check_eq(lb.get_rect(), b.get_rect(), "loaded group fits its result")
-	# Copy and paste a boolean group.
-	s.set_selection([b.id])
-	s.copy_selected()
-	s.paste()
-	var pasted := doc.get_node_by_id(s.selection[0])
-	check(pasted.is_boolean() and doc.get_children(pasted.id).size() == 2, "pasting brings the children along")
-	check_near(_fill_area(doc.get_boolean_result(pasted)["fills"]), 5000.0, "the pasted copy combines the same way")
-	s.delete_selected()
-	# Ungrouping gives the children back.
-	s.set_selection([b.id])
-	s.ungroup_selected()
-	check(not doc.has_node_id(b.id), "ungroup removes the boolean group")
-	check(back.parent_id == "" and front.parent_id == "", "children are released")
-	s.undo_redo.undo()
-	check(doc.has_node_id(b.id) and back.parent_id == b.id, "undo restores the boolean group")
-	# Deleting all children removes the group.
-	s.delete_nodes([back.id, front.id])
-	check(not doc.has_node_id(b.id), "an empty boolean group goes away")
-	s.undo_redo.undo()
-	# One layer is not enough to combine.
-	s.set_selection([back.id])
-	check(not s.can_boolean(), "a single shape cannot be combined")
-	var count := doc.get_node_count()
-	s.boolean_selected("union")
-	check_eq(doc.get_node_count(), count, "nothing happens with one layer")
-	# Subtract takes the backmost layer's paint; intersect the frontmost.
-	var s2 := _state()
-	var p2 := _two_rects(s2)
-	s2.boolean_selected("subtract")
-	check_eq(s2.document.get_node_by_id(s2.selection[0]).fill, Color.RED, "subtract takes the backmost paint")
-	s2.undo_redo.undo()
-	check(s2.document.get_node_count() == 2 and p2[0].parent_id == "", "undo removes the boolean group")
-	s2.set_selection([p2[0].id, p2[1].id])
-	s2.boolean_selected("intersect")
-	var ib := s2.document.get_node_by_id(s2.selection[0])
-	check_eq(ib.get_rect(), Rect2(50, 50, 50, 50), "intersect fits the overlap")
-	# Nested: a boolean group inside another, and rotated children.
-	var circle := _node(DesignNode.TYPE_ELLIPSE, 60, 60, 30, 30)
-	circle = _add(s2, [circle])[0]
-	s2.set_selection([ib.id, circle.id])
-	s2.boolean_selected("exclude")
-	var outer := s2.document.get_node_by_id(s2.selection[0])
-	check_eq(ib.parent_id, outer.id, "boolean groups nest")
-	check_near(_fill_area(s2.document.get_boolean_result(outer)["fills"]), 2500.0 - PI * 225.0, "nested result uses the inner result", 5.0)
-	s.queue_free()
-	s2.queue_free()
-
-
-func _test_flatten() -> void:
-	var s := _state()
-	var doc := s.document
-	# One rotated rectangle becomes a vector that looks the same.
-	var r := _rect(0, 0, 100, 50)
-	r.corner_radius = 8.0
-	r.rotation = 30.0
-	r.name = "Card"
-	r.fill = Color.GREEN
-	r = _add(s, [r])[0]
-	var drawn := r.get_bounds()
-	s.flatten_selected()
-	check_eq(r.type, DesignNode.TYPE_VECTOR, "flatten turns a shape into a vector in place")
-	check_eq(r.name, "Card", "name kept")
-	check_near(r.rotation, 30.0, "rotation kept")
-	check_eq(r.fill, Color.GREEN, "paint kept")
-	check_eq(r.path_points.size(), 8, "rounded corners become arcs")
-	check_near(r.get_bounds(), drawn, "the vector covers the same area", 0.05)
-	s.undo_redo.undo()
-	check_eq(r.type, DesignNode.TYPE_RECT, "undo brings the rectangle back")
-	check_near(r.corner_radius, 8.0, "with its radius")
-	# Point editing a shape converts it first.
-	check(s.edit_points(r.id), "edit points on a rectangle")
-	check(r.is_vector() and s.editing_path_id == r.id, "it is a vector being edited")
-	s.exit_path_edit()
-	s.undo_redo.undo()
-	check_eq(r.type, DesignNode.TYPE_RECT, "converting for point editing is one undo step")
-	# A boolean group flattens into its result.
-	var pair := _two_rects(s)
-	s.boolean_selected("subtract")
-	var b := doc.get_node_by_id(s.selection[0])
-	s.flatten_selected()
-	check_eq(b.type, DesignNode.TYPE_VECTOR, "flatten turns a boolean group into a vector")
-	check(not doc.has_node_id(pair[0].id) and not doc.has_node_id(pair[1].id), "its children are gone")
-	check_eq(b.get_rect(), Rect2(0, 0, 100, 100), "the vector covers the result")
-	check_eq(b.fill, Color.RED, "with the group's paint")
-	check(b.hit_test(Vector2(20, 20), 0.0) and not b.hit_test(Vector2(75, 75), 0.0), "and its shape")
-	s.undo_redo.undo()
-	check(b.is_boolean() and doc.has_node_id(pair[0].id), "undo brings the boolean group back")
-	# Several layers merge into one vector in place of the frontmost.
-	var c1 := _node(DesignNode.TYPE_ELLIPSE, 300, 0, 100, 100)
-	var c2 := _node(DesignNode.TYPE_ELLIPSE, 500, 0, 100, 100)
-	var added := _add(s, [c1, c2])
-	c1 = added[0]
-	c2 = added[1]
-	s.set_selection([c1.id, c2.id])
-	s.flatten_selected()
-	check_eq(s.selection, [c2.id], "the frontmost layer becomes the vector")
-	check(not doc.has_node_id(c1.id), "the others are merged into it")
-	check(c2.has_subpaths(), "separate shapes stay separate sub-paths")
-	check_eq(c2.get_rect(), Rect2(300, 0, 300, 100), "covering both")
-	# Text flattens into glyph outlines.
-	var t := _text("Ok", {"font_size": 40.0})
-	t = _add(s, [t])[0]
-	s.flatten_selected()
-	check(t.is_vector() and t.has_subpaths(), "text flattens into glyph outlines")
-	check(t.fill.a > 0.0 and t.stroke.a == 0.0, "glyphs are filled, not stroked")
-	s.queue_free()
-
-
-func _test_boolean_export() -> void:
 	var doc := DesignDocument.new()
-	var back := _rect(0, 0, 40, 40)
-	var hole := _node(DesignNode.TYPE_ELLIPSE, 10, 10, 20, 20)
-	var b := DesignNode.create_boolean("subtract")
-	b.fill = Color.BLACK
-	doc.add_node(b)
-	back.parent_id = b.id
-	hole.parent_id = b.id
-	doc.add_node(back)
-	doc.add_node(hole)
-	check_eq(b.get_rect(), Rect2(0, 0, 40, 40), "group fits its result")
-	var svg := _render_svg(doc, b)
-	check(svg.contains("<path") and svg.count("M") >= 2, "SVG writes the result as one path with its hole")
-	check(not svg.contains("<ellipse"), "children are not written themselves")
-	var img := _render_png(doc, b)
-	check_eq(img.get_size(), Vector2i(40, 40), "PNG has the result's size")
-	check(img.get_pixel(3, 3).a > 0.9, "the ring is painted")
-	check(img.get_pixel(20, 20).a < 0.1, "the hole is transparent")
-	var v := DesignNode.create(DesignNode.TYPE_VECTOR)
-	v.apply_dict(DesignNode.path_set_props(doc.get_paths(b)), false)
-	v.fill = Color.BLACK
-	var doc2 := _export_doc([v])
-	var img2 := _render_png(doc2, v)
-	check(img2.get_pixel(3, 3).a > 0.9 and img2.get_pixel(20, 20).a < 0.1, "a flattened vector exports with its hole")
-	# The page export includes boolean groups.
-	var page := DesignExporter.page_target(doc)
-	check_near(page["bounds"], Rect2(0, 0, 40, 40), "page bounds include the boolean group")
+	doc.add_node(r)
+	var path := OS.get_cache_dir().path_join("effects_test.gdesign")
+	check_eq(doc.save_to_file(path), OK, "document with effects saves")
+	var loaded := DesignDocument.new()
+	check_eq(loaded.load_from_file(path), OK, "document with effects loads")
+	check_eq(loaded.nodes[0].effects, r.effects, "effects survive save and load")
+	DirAccess.remove_absolute(path)
+
+	var old := DesignNode.from_dict({"type": "rect", "id": "a"})
+	check(old.effects.is_empty(), "files without effects load with none")
 
 
-func _test_boolean_ui() -> void:
-	_current = "boolean UI"
-	print("• boolean UI")
+func _test_effects_ui() -> void:
+	_current = "effects UI"
+	print("• effects UI")
 	var main: Control = load("res://main.tscn").instantiate()
 	root.add_child(main)
 	await process_frame
 	await process_frame
 	var canvas: CanvasView = main.canvas
 	var state: AppState = main.state
-	var pair := _two_rects(state)
+	var a := _rect(0, 0, 100, 80)
+	var b := _rect(200, 0, 100, 80)
+	state.add_new_nodes([a, b], "Add")
+	a = state.document.get_node_by_id(a.id)
+	b = state.document.get_node_by_id(b.id)
+	state.set_selection([a.id])
 	await process_frame
-	check(main.properties._boolean_box.visible, "the design panel shows the boolean button for two layers")
-	check(_key(main, KEY_S, false, true, true), "Alt+Shift+S is a shortcut")
-	var b := state.document.get_node_by_id(state.selection[0])
-	check(b.is_boolean() and b.boolean_op == "subtract", "Alt+Shift+S subtracts")
+	var section: EffectsSection = main.properties.effects_section
+	check(section.is_visible_in_tree(), "effects section shown for a selection")
+	check_eq(section._rows.get_child_count(), 0, "no effect rows yet")
+
+	section._add_button.pressed.emit()
+	check_eq(a.effects.size(), 1, "+ adds an effect")
+	check_eq(a.effects[0]["type"], DesignEffect.DROP_SHADOW, "the first effect is a drop shadow")
 	await process_frame
+	check_eq(section._rows.get_child_count(), 1, "a row per effect")
+	section.add_effect()
+	section.set_effect_type(0, DesignEffect.LAYER_BLUR)
+	check_eq(a.effects[0]["type"], DesignEffect.LAYER_BLUR, "new effects go on top and change type")
+	check_eq(a.effects[1]["type"], DesignEffect.DROP_SHADOW, "older effect moves down")
+
+	section.toggle_visible(1)
+	check(not a.effects[1]["visible"], "eye hides an effect")
+	_key(main, KEY_Z, true)
+	check(a.effects[1]["visible"], "hiding an effect undoes")
+	_key(main, KEY_Z, true, true)
+	check(not a.effects[1]["visible"], "and redoes")
+	section.toggle_visible(1)
+
+	# Settings popover.
+	await process_frame
+	section.open_settings(1)
+	await process_frame
+	var pop: EffectPopover = section._popover
+	check(pop.visible, "settings button opens the popover")
+	check(pop._shadow_box.visible and pop._behind.visible, "drop shadow settings show position and show-behind")
+	var x: NumberField = pop._fields["x"]
+	x.text = "12"
+	x._commit_text()
+	check_eq(a.effects[1]["x"], 12.0, "typing X moves the shadow")
+	var blur_field: NumberField = pop._fields["blur"]
+	blur_field.scrub_started.emit()
+	blur_field.value_scrubbed.emit(10.0)
+	check_eq(a.effects[1]["blur"], 10.0, "scrubbing blur updates live")
+	blur_field.value_committed.emit(20.0)
+	check_eq(a.effects[1]["blur"], 20.0, "scrub end commits")
+	_key(main, KEY_Z, true)
+	check_eq(a.effects[1]["blur"], 4.0, "a whole scrub undoes in one step")
+	pop._fields["opacity"].text = "50"
+	pop._fields["opacity"]._commit_text()
+	check_eq(a.effects[1]["color"], "00000080", "opacity sets the shadow colour's alpha")
+	pop._hex.text = "ff0000"
+	pop._on_hex()
+	check_eq(a.effects[1]["color"], "ff000080", "hex keeps the opacity")
+	pop._behind.button_pressed = true
+	check(a.effects[1]["show_behind"], "show behind transparent areas toggles")
+	section.open_settings(0)
+	await process_frame
+	check(not pop._shadow_box.visible, "blur settings hide shadow values")
+
+	# Canvas renders the effect chains.
 	canvas.queue_redraw()
-	await process_frame # draws the boolean group
-	check(_key(main, KEY_U, false, true, true), "Alt+Shift+U is a shortcut")
-	check_eq(b.boolean_op, "union", "Alt+Shift+U changes it to union")
-	main.properties._boolean_menu.index_pressed.emit(2)
-	check_eq(b.boolean_op, "intersect", "the design panel menu picks intersect")
-	check(_key(main, KEY_E, true), "Ctrl+E is a shortcut")
-	check(b.is_vector() and not state.document.has_node_id(pair[0].id), "Ctrl+E flattens the boolean group")
 	await process_frame
-	# Double-clicking a selected ellipse turns it into a path and edits it.
-	var e := _node(DesignNode.TYPE_ELLIPSE, 300, 0, 100, 100)
-	e = _add(state, [e])[0]
 	await process_frame
-	var center := canvas.world_to_screen(Vector2(350, 50))
-	_tap(canvas, center)
-	_tap(canvas, center, true)
-	check(e.is_vector(), "double-clicking an ellipse makes it a vector")
-	check_eq(state.editing_path_id, e.id, "and starts point editing")
-	check_eq(e.path_points.size(), 4, "with four points")
-	_canvas_key(canvas, KEY_ESCAPE)
+	check(canvas.effects._entries.has(a.id), "canvas builds an effect chain for the layer")
+	check(not canvas.effects._entries.has(b.id), "layers without effects get no chain")
+
+	# Multi-selection.
+	state.set_selection([a.id, b.id])
 	await process_frame
-	# Enter on a star does the same.
-	var star := _node(DesignNode.TYPE_STAR, 500, 0, 100, 100)
-	star = _add(state, [star])[0]
-	check(_key(main, KEY_ENTER), "Enter on a star")
-	check(star.is_vector() and state.editing_path_id == star.id, "Enter edits a star's points")
+	check(not pop.visible, "changing the selection closes the popover")
+	check(section._mixed_label.visible, "different effects show as mixed")
+	section.add_effect()
+	check_eq(a.effects.size(), 1, "+ replaces mixed effects")
+	check_eq(a.effects, b.effects, "both layers get the same effects")
+	section.set_values(0, {"y": 8.0})
+	check(a.effects[0]["y"] == 8.0 and b.effects[0]["y"] == 8.0, "edits apply to every selected layer")
+	section.remove_effect(0)
+	check(a.effects.is_empty() and b.effects.is_empty(), "minus removes the effect from both")
+	_key(main, KEY_Z, true)
+	check_eq(b.effects.size(), 1, "removal undoes")
+
+	# Hidden layers and deleted layers drop their chains.
+	state.delete_nodes([a.id])
+	canvas.queue_redraw()
+	await process_frame
+	await process_frame
+	check(not canvas.effects._entries.has(a.id), "deleted layers free their effect chain")
 	main.queue_free()
 	await process_frame
+
+
+func _test_effects_export() -> void:
+	var doc := DesignDocument.new()
+	var card := _rect(0, 0, 100, 100)
+	card.fill = Color.WHITE
+	card.effects = [DesignEffect.normalize({"type": DesignEffect.DROP_SHADOW, "y": 10, "blur": 8, "color": "#00000080"})]
+	doc.add_node(card)
+	var target := DesignExporter.layer_target(doc, card)
+	var b: Rect2 = target["bounds"]
+	check(b.end.y > 100.0 + 10.0 and b.position.x < 0.0, "export bounds include the shadow (%s)" % b)
+	var svg := DesignExporter.to_svg(target)
+	check(svg.contains("feGaussianBlur"), "SVG has a blur filter for the shadow")
+	check(svg.contains("<mask"), "SVG masks the shadow out behind the layer")
+	var img := DesignExporter.render_image(target, 1.0)
+	var below := img.get_pixel(int(50 - b.position.x), int(108 - b.position.y))
+	check(below.a > 0.2, "PNG shows the shadow under the layer (alpha %s)" % below.a)
+	var inside := img.get_pixel(int(50 - b.position.x), int(50 - b.position.y))
+	check(inside.is_equal_approx(Color.WHITE), "the layer itself is drawn on top")
+
+	card.effects[0]["visible"] = false
+	var plain := DesignExporter.layer_target(doc, card)
+	check_eq(plain["bounds"], Rect2(0, 0, 100, 100), "hidden effects add nothing")
+	check(not DesignExporter.to_svg(plain).contains("filter"), "hidden effects are left out of the SVG")
+
+	# Every effect kind on a page, with ids kept unique.
+	card.effects = [
+		DesignEffect.normalize({"type": DesignEffect.INNER_SHADOW, "spread": 3}),
+		DesignEffect.normalize({"type": DesignEffect.DROP_SHADOW, "spread": -4}),
+		DesignEffect.normalize({"type": DesignEffect.DROP_SHADOW, "spread": 4, "show_behind": true}),
+	]
+	var glass := _rect(50, 50, 100, 100)
+	glass.fill = Color(1, 1, 1, 0.3)
+	glass.effects = [DesignEffect.normalize({"type": DesignEffect.BACKGROUND_BLUR, "blur": 10})]
+	doc.add_node(glass)
+	var blurred := _rect(200, 0, 50, 50)
+	blurred.effects = [DesignEffect.normalize({"type": DesignEffect.LAYER_BLUR, "blur": 6})]
+	doc.add_node(blurred)
+	var page_svg := DesignExporter.to_svg(DesignExporter.page_target(doc))
+	var re := RegEx.new()
+	re.compile('id="([^"]+)"')
+	var ids := {}
+	var dupes := 0
+	for m in re.search_all(page_svg):
+		if ids.has(m.get_string(1)):
+			dupes += 1
+		ids[m.get_string(1)] = true
+	check_eq(dupes, 0, "SVG ids are unique")
+	check(Image.new().load_svg_from_string(page_svg) == OK, "page with every effect rasterizes")
+	var page_img := DesignExporter.render_image(DesignExporter.page_target(doc), 1.0)
+	check(page_img != null, "page PNG renders")
+	# Background blur repaints the card under the glass.
+	check(page_svg.count('fill="#FFFFFF"') > 3, "background blur repaints what is underneath")

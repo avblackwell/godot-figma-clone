@@ -9,6 +9,7 @@ extends RefCounted
 ## SVG once, in node_to_svg(), and say how far it reaches in render_bounds().
 ## A closed shape that provides DesignNode.get_outline() is already covered by
 ## the generic path fallback.
+## Layer effects are written by EffectSvg with plain blur filters and masks.
 ##
 ## An export setting is a dictionary: {"scale": "2x", "suffix": "@2x",
 ## "format": "PNG"}. Scale is "<n>x" (multiplier), "<n>w" (fixed width in
@@ -154,10 +155,25 @@ static func page_target(document: DesignDocument, settings: Array = []) -> Dicti
 	}
 
 
-## The area a layer paints, including strokes and (for groups and frames that
-## do not clip) its children, in document coordinates.
+## The area a layer paints, including strokes, effects and (for groups and
+## frames that do not clip) its children, in document coordinates.
 static func render_bounds(node: DesignNode, child_map := {}) -> Rect2:
-	var half := node.stroke_width * 0.5 if node.stroke.a > 0.0 and node.stroke_width > 0.0 else 0.0
+	var own := _paint_bounds(node, child_map)
+	if DesignEffect.active(node.effects).is_empty():
+		return own
+	var turn := node.get_transform() if node.has_own_rotation() else Transform2D.IDENTITY
+	return DesignEffect.visual_bounds(node.effects, own, turn)
+
+
+static func _paint_bounds(node: DesignNode, child_map := {}) -> Rect2:
+	var half := node.stroke_width * 0.5 if node.has_visible_stroke() else 0.0
+	# Inside strokes stay within the shape and outside ones reach a full
+	# stroke weight beyond it (lines and open paths are always centred).
+	var closed := node.type != DesignNode.TYPE_LINE and not (node.is_vector() and not node.path_closed)
+	if closed and node.stroke_align == Paint.STROKE_INSIDE:
+		half = 0.0
+	elif closed and node.stroke_align == Paint.STROKE_OUTSIDE:
+		half *= 2.0
 	match node.type:
 		DesignNode.TYPE_GROUP:
 			var kids := content_bounds(child_map.get(node.id, []), child_map)
@@ -286,7 +302,8 @@ static func _svg_document(target: Dictionary, view: Rect2, out_size: Vector2, ba
 	var shifted := not view.position.is_zero_approx()
 	if shifted:
 		lines.append('<g transform="translate(%s %s)">' % [_num(-view.position.x), _num(-view.position.y)])
-	var ctx := {"clip": 0, "document": target.get("document"), "images": {}}
+	var ctx := {"clip": 0, "document": target.get("document"), "images": {}, "scale": out_size.x / maxf(view.size.x, 0.001),
+		"roots": target["roots"], "child_map": target["child_map"], "background": background}
 	for node in target["roots"]:
 		_emit_tree(node, target["child_map"], lines, ctx)
 	if shifted:
@@ -298,8 +315,27 @@ static func _svg_document(target: Dictionary, view: Rect2, out_size: Vector2, ba
 ## Writes a layer and its children. Groups become <g>, frames draw their fill,
 ## then their (optionally clipped) children, then their stroke on top.
 static func _emit_tree(node: DesignNode, child_map: Dictionary, out: PackedStringArray, ctx: Dictionary) -> void:
-	if not node.visible:
+	if not node.visible or ctx.get("stopped", false):
 		return
+	# A background blur repaints what lies under its layer: stop there.
+	if ctx.get("stop_id", "") == node.id:
+		ctx["stopped"] = true
+		return
+	# The layer's blend mode covers its effects too.
+	var blend := PaintSvg.blend_style(node.blend_mode)
+	if blend != "":
+		out.append("<g%s>" % blend)
+	var effects := DesignEffect.active(node.effects)
+	if not effects.is_empty():
+		EffectSvg.write(node, effects, out, ctx, func(lines: PackedStringArray, c: Dictionary): _emit_tree_content(node, child_map, lines, c))
+	else:
+		_emit_tree_content(node, child_map, out, ctx)
+	if blend != "":
+		out.append("</g>")
+
+
+## Writes a layer and its children, without effects.
+static func _emit_tree_content(node: DesignNode, child_map: Dictionary, out: PackedStringArray, ctx: Dictionary) -> void:
 	# A boolean group is written as its result; its children only shape it.
 	if not node.is_container() or node.is_boolean():
 		var el := node_to_svg(node, ctx)
@@ -323,7 +359,7 @@ static func _emit_tree(node: DesignNode, child_map: Dictionary, out: PackedStrin
 		_emit_tree(child, child_map, out, ctx)
 	if clipped:
 		out.append("</g>")
-	if node.is_frame():
+	if node.is_frame() and not ctx.get("stopped", false):
 		var stroke := _shape_svg(node, ctx, false, true, false)
 		if stroke != "":
 			out.append(stroke)
@@ -338,7 +374,7 @@ static func _emit_tree(node: DesignNode, child_map: Dictionary, out: PackedStrin
 static func node_to_svg(node: DesignNode, ctx := {}) -> String:
 	match node.type:
 		DesignNode.TYPE_LINE:
-			return _line_svg(node)
+			return _line_svg(node, ctx)
 		DesignNode.TYPE_TEXT:
 			return _text_svg(node)
 		DesignNode.TYPE_GROUP:
@@ -346,26 +382,68 @@ static func node_to_svg(node: DesignNode, ctx := {}) -> String:
 	return _shape_svg(node, ctx, true, true, true)
 
 
-## A closed shape with its fill (colour or image) and stroke. Opacity is left
-## out for frames, whose opacity wraps their children too.
+## A closed shape with its fills (bottom to top) and strokes. Opacity is
+## left out for frames, whose opacity wraps their children too. A shape with
+## one solid fill and one centred solid stroke is a single element.
 static func _shape_svg(node: DesignNode, ctx: Dictionary, with_fill: bool, with_stroke: bool, with_opacity: bool) -> String:
 	var geom := _geometry(node, ctx)
 	if geom == "":
 		return ""
-	var xf := _transform_attr(node)
-	var extra := ""
-	if node.is_vector() and node.stroke.a > 0.0 and node.stroke_width > 0.0:
-		extra = ' stroke-linecap="round" stroke-linejoin="round"'
-	if with_fill and node.fill_image != "" and node.fill.a > 0.0:
-		var image := _image_fill_svg(node, ctx, geom, with_opacity)
-		var stroke := _paint_attrs(node, false, with_stroke, with_opacity)
-		if stroke == "":
-			return image
-		return image + "\n" + geom + stroke + extra + xf + "/>"
-	var paint := _paint_attrs(node, with_fill, with_stroke, with_opacity)
-	if paint == "":
+	var fills := node.fills.filter(func(p): return Paint.is_visible(p) and float(p.get("opacity", 1.0)) > 0.0) if with_fill else []
+	var strokes := node.strokes.filter(func(p): return Paint.is_visible(p) and float(p.get("opacity", 1.0)) > 0.0) if with_stroke and node.stroke_width > 0.0 else []
+	if fills.is_empty() and strokes.is_empty():
 		return ""
-	return geom + paint + extra + xf + "/>"
+	var xf := _transform_attr(node)
+	var opacity := _opacity_attr("opacity", node.opacity) if with_opacity else ""
+	var open := node.is_vector() and not node.path_closed
+	var align := Paint.STROKE_CENTER if open else node.stroke_align
+	var simple := fills.size() <= 1 and strokes.size() <= 1 \
+		and fills.all(func(p): return p["type"] == Paint.SOLID and not Paint.needs_blending(p.get("blend", Paint.BLEND_NORMAL))) \
+		and strokes.all(func(p): return p["type"] == Paint.SOLID and not Paint.needs_blending(p.get("blend", Paint.BLEND_NORMAL))) \
+		and (strokes.is_empty() or align == Paint.STROKE_CENTER)
+	var u2s := node.get_transform().affine_inverse() * Paint.unit_to_world(node)
+	var r := node.get_rect()
+	var defs := PackedStringArray()
+	if simple:
+		var attrs := ""
+		if not fills.is_empty():
+			attrs += PaintSvg.paint_attrs(fills[0], "fill", u2s, r, ctx, defs)
+		if not strokes.is_empty():
+			attrs += PaintSvg.paint_attrs(strokes[0], "stroke", u2s, r, ctx, defs) + ' stroke-width="%s"' % _num(node.stroke_width)
+		return geom + attrs + opacity + xf + "/>"
+	var out := PackedStringArray()
+	out.append("<g%s%s>" % [xf, opacity])
+	for paint in fills:
+		var blend := PaintSvg.blend_style(paint.get("blend", Paint.BLEND_NORMAL))
+		if Paint.is_image(paint):
+			out.append(_image_fill_svg(node, paint, ctx, geom, blend))
+		else:
+			out.append(PaintSvg.painted(geom, paint, "fill", u2s, r, ctx, out))
+	if not strokes.is_empty():
+		var w := node.stroke_width
+		var width := w if align == Paint.STROKE_CENTER else w * 2.0
+		var close := ""
+		# Inside strokes are a double-width stroke clipped to the shape,
+		# outside ones a double-width stroke with the shape masked out.
+		if align == Paint.STROKE_INSIDE:
+			var clip_id := _next_id(ctx, "clip")
+			out.append('<clipPath id="%s">%s/></clipPath>' % [clip_id, geom])
+			out.append('<g clip-path="url(#%s)">' % clip_id)
+			close = "</g>"
+		elif align == Paint.STROKE_OUTSIDE:
+			var mask_id := _next_id(ctx, "mask")
+			var m := r.grow(w * 2.0 + 1.0)
+			out.append('<mask id="%s" maskUnits="userSpaceOnUse" x="%s" y="%s" width="%s" height="%s"><rect x="%s" y="%s" width="%s" height="%s" fill="#FFFFFF"/>%s fill="#000000"/></mask>' % [
+				mask_id, _num(m.position.x), _num(m.position.y), _num(m.size.x), _num(m.size.y),
+				_num(m.position.x), _num(m.position.y), _num(m.size.x), _num(m.size.y), geom])
+			out.append('<g mask="url(#%s)">' % mask_id)
+			close = "</g>"
+		for paint in strokes:
+			out.append(PaintSvg.painted(geom + ' fill="none"', paint, "stroke", u2s, r.grow(w), ctx, out, ' stroke-width="%s"' % _num(width)))
+		if close != "":
+			out.append(close)
+	out.append("</g>")
+	return "\n".join(out)
 
 
 ## The unrotated shape as an unclosed SVG element (no paint, no transform),
@@ -420,47 +498,54 @@ static func _geometry(node: DesignNode, ctx := {}) -> String:
 	return '<path d="%sZ"' % " ".join(parts)
 
 
-## A line with its caps: the shaft and open caps are stroked, closed caps are
-## filled with the stroke colour.
-static func _line_svg(node: DesignNode) -> String:
-	if node.stroke.a <= 0.0 or node.stroke_width <= 0.0:
+## A line with its caps, once per stroke paint: the shaft and open caps
+## are stroked, closed caps are filled with the paint.
+static func _line_svg(node: DesignNode, ctx: Dictionary) -> String:
+	var strokes := node.strokes.filter(func(p): return Paint.is_visible(p) and float(p.get("opacity", 1.0)) > 0.0)
+	if strokes.is_empty() or node.stroke_width <= 0.0:
 		return ""
-	var paint := _paint_attrs(node, false, true, false)
+	var u2s := Paint.unit_to_world(node)
+	var area := render_bounds(node)
 	var has_caps := node.start_cap != DesignNode.CAP_NONE or node.end_cap != DesignNode.CAP_NONE
-	if not has_caps:
+	var width := ' stroke-width="%s"' % _num(node.stroke_width)
+	if not has_caps and strokes.size() == 1 and strokes[0]["type"] == Paint.SOLID and not Paint.needs_blending(strokes[0].get("blend", Paint.BLEND_NORMAL)):
 		var a := node.position
 		var b := node.get_end()
-		return '<line x1="%s" y1="%s" x2="%s" y2="%s"%s%s/>' % [_num(a.x), _num(a.y), _num(b.x), _num(b.y), paint, _opacity_attr("opacity", node.opacity)]
+		var paint := PaintSvg.paint_attrs(strokes[0], "stroke", u2s, area, ctx, PackedStringArray())
+		return '<line x1="%s" y1="%s" x2="%s" y2="%s"%s%s%s/>' % [_num(a.x), _num(a.y), _num(b.x), _num(b.y), paint, width, _opacity_attr("opacity", node.opacity)]
 	var geo := node.get_line_geometry()
 	var out := PackedStringArray()
 	out.append("<g%s>" % _opacity_attr("opacity", node.opacity))
 	var shaft: PackedVector2Array = geo["shaft"]
-	out.append('<line x1="%s" y1="%s" x2="%s" y2="%s"%s/>' % [_num(shaft[0].x), _num(shaft[0].y), _num(shaft[1].x), _num(shaft[1].y), paint])
-	for line in geo["strokes"]:
-		out.append('<polyline points="%s"%s stroke-linejoin="round"/>' % [_points(line), paint])
-	for poly in geo["fills"]:
-		out.append('<polygon points="%s" fill="%s"%s/>' % [_points(poly), _hex(node.stroke), _opacity_attr("fill-opacity", node.stroke.a)])
+	for p in strokes:
+		out.append(PaintSvg.painted('<line x1="%s" y1="%s" x2="%s" y2="%s"' % [_num(shaft[0].x), _num(shaft[0].y), _num(shaft[1].x), _num(shaft[1].y)], p, "stroke", u2s, area, ctx, out, width))
+		for line in geo["strokes"]:
+			out.append(PaintSvg.painted('<polyline points="%s"' % _points(line), p, "stroke", u2s, area, ctx, out, width + ' stroke-linejoin="round"'))
+		for poly in geo["fills"]:
+			out.append(PaintSvg.painted('<polygon points="%s"' % _points(poly), p, "fill", u2s, area, ctx, out))
 	out.append("</g>")
 	return "\n".join(out)
 
 
-## An image fill: the image (or a tile pattern) clipped to the shape, laid
-## out in the layer's unrotated box and turned with the layer.
-static func _image_fill_svg(node: DesignNode, ctx: Dictionary, geom: String, with_opacity: bool) -> String:
-	var alpha := node.fill.a * (node.opacity if with_opacity else 1.0)
+## An image paint: the image (or a tile pattern) clipped to the shape, laid
+## out in the layer's unrotated box (the caller turns it with the layer).
+static func _image_fill_svg(node: DesignNode, paint: Dictionary, ctx: Dictionary, geom: String, blend: String) -> String:
+	var alpha := clampf(float(paint.get("opacity", 1.0)), 0.0, 1.0)
 	var doc: DesignDocument = ctx.get("document")
-	var href := _image_href(doc, node.fill_image, ctx)
+	var key := str(paint.get("image", ""))
+	var href := _image_href(doc, key, ctx)
 	if href == "":
 		# Missing image: a neutral placeholder, as on the canvas.
-		return geom + ' fill="#D9D9D9"%s%s/>' % [_opacity_attr("fill-opacity", alpha), _transform_attr(node)]
-	var shown := ImagePaint.image_rect(node.get_rect(), doc.get_image_size(node.fill_image), node.image_mode, node.image_rotation, node.image_scale, node.image_crop)
+		return geom + ' fill="#D9D9D9"%s%s/>' % [_opacity_attr("fill-opacity", alpha), blend]
+	var mode := str(paint.get("mode", ImagePaint.MODE_FILL))
+	var rotation := int(paint.get("rotation", 0))
+	var shown := ImagePaint.image_rect(node.get_rect(), doc.get_image_size(key), mode, rotation, float(paint.get("scale", 1.0)), Paint.get_crop(paint))
 	var clip_id := _next_id(ctx, "clip")
 	var out := PackedStringArray()
 	out.append('<clipPath id="%s">%s/></clipPath>' % [clip_id, geom])
-	out.append('<g%s>' % _transform_attr(node))
-	out.append('<g clip-path="url(#%s)"%s>' % [clip_id, _opacity_attr("opacity", alpha)])
-	var rot := posmod(node.image_rotation, 360)
-	if node.image_mode == ImagePaint.MODE_TILE:
+	out.append('<g clip-path="url(#%s)"%s%s>' % [clip_id, _opacity_attr("opacity", alpha), blend])
+	var rot := posmod(rotation, 360)
+	if mode == ImagePaint.MODE_TILE:
 		var pattern_id := _next_id(ctx, "tile")
 		out.append('<pattern id="%s" patternUnits="userSpaceOnUse" x="%s" y="%s" width="%s" height="%s">%s</pattern>' % [
 			pattern_id, _num(shown.position.x), _num(shown.position.y), _num(shown.size.x), _num(shown.size.y),
@@ -469,7 +554,6 @@ static func _image_fill_svg(node: DesignNode, ctx: Dictionary, geom: String, wit
 		out.append('<rect x="%s" y="%s" width="%s" height="%s" fill="url(#%s)"/>' % [_num(r.position.x), _num(r.position.y), _num(r.size.x), _num(r.size.y), pattern_id])
 	else:
 		out.append(_image_element(href, shown, rot))
-	out.append("</g>")
 	out.append("</g>")
 	return "\n".join(out)
 
@@ -523,31 +607,66 @@ static func _points(pts: PackedVector2Array) -> String:
 
 ## Text as glyph outlines, so it looks the same everywhere (including Godot's
 ## own SVG rasterizer, which does not draw <text>). Glyphs are placed exactly
-## where the text layout puts them on the canvas.
+## where the text layout puts them on the canvas. Each colour used in the
+## text becomes one path holding its glyphs, underlines, strike lines and
+## list markers.
 static func _text_svg(node: DesignNode) -> String:
-	if node.text == "" or node.fill.a <= 0.0:
+	if node.text == "":
 		return ""
 	var layout := node.get_text_layout()
 	var ts := TextServerManager.get_primary_interface()
-	var d := PackedStringArray()
+	## colour html -> PackedStringArray of path data, in first-use order.
+	var paths := {}
 	for line in layout.lines:
 		var t: String = line["text"]
-		if t.strip_edges() == "":
-			continue
 		var origin := node.position + Vector2(float(line["x"]), float(line["baseline"]))
 		var carets: PackedFloat32Array = line["carets"]
-		var per_char: bool = layout.letter_spacing != 0.0 or line["justify"] or t.contains("\t")
-		if not per_char:
-			_glyph_path(ts, layout.font, t, origin, layout.scale, d)
-			continue
-		for i in t.length():
-			var c := t[i]
-			if c != " " and c != "\t":
-				_glyph_path(ts, layout.font, c, origin + Vector2(carets[i], 0.0), layout.scale, d)
-	if d.is_empty():
+		for span in layout.draw_spans(line):
+			var st: Dictionary = layout.styles[span[2]]
+			var d: Variant = _color_path(paths, st["color"])
+			if d == null:
+				continue
+			var a: int = span[0]
+			var b: int = span[1]
+			if not layout.needs_per_char(line, span[2]):
+				_glyph_path(ts, st["font"], t.substr(a, b - a), origin + Vector2(carets[a], 0.0), st["scale"], d)
+				continue
+			for i in range(a, b):
+				var c := t[i]
+				if c != " " and c != "\t":
+					_glyph_path(ts, st["font"], c, origin + Vector2(carets[i], 0.0), st["scale"], d)
+		for deco in line["decorations"]:
+			var d: Variant = _color_path(paths, layout.styles[deco[1]]["color"])
+			if d != null:
+				var r: Rect2 = deco[0]
+				r.position += node.position
+				d.append("M%s %sH%sV%sH%sZ" % [_num(r.position.x), _num(r.position.y), _num(r.end.x), _num(r.end.y), _num(r.position.x)])
+		var marker: Dictionary = line["marker"]
+		if not marker.is_empty():
+			var st: Dictionary = layout.styles[marker["style"]]
+			var d: Variant = _color_path(paths, st["color"])
+			if d != null:
+				_glyph_path(ts, st["font"], marker["text"], node.position + Vector2(float(marker["x"]), float(line["baseline"])), st["scale"], d)
+	var used := paths.keys().filter(func(c): return not paths[c].is_empty())
+	if used.is_empty():
 		return ""
-	return '<path d="%s" fill="%s"%s%s%s/>' % [" ".join(d), _hex(node.fill), _opacity_attr("fill-opacity", node.fill.a),
-		_opacity_attr("opacity", node.opacity), _transform_attr(node)]
+	var els := PackedStringArray()
+	for html in used:
+		var c := Color.html(html)
+		els.append('<path d="%s" fill="%s"%s' % [" ".join(paths[html]), _hex(c), _opacity_attr("fill-opacity", c.a)])
+	if els.size() == 1:
+		return els[0] + "%s%s/>" % [_opacity_attr("opacity", node.opacity), _transform_attr(node)]
+	return "<g%s%s>\n%s\n</g>" % [_opacity_attr("opacity", node.opacity), _transform_attr(node), "/>\n".join(els) + "/>"]
+
+
+## The path data list for a colour (null for a transparent one).
+static func _color_path(paths: Dictionary, c: Color) -> Variant:
+	if c.a <= 0.0:
+		return null
+	var key := c.to_html(true)
+	if not paths.has(key):
+		paths[key] = PackedStringArray()
+	return paths[key]
 
 
 ## Appends the outlines of `text` shaped with `font` at FontLibrary.REF_SIZE,
@@ -620,17 +739,6 @@ static func _contours_to_path(points: PackedVector3Array, ends: PackedInt32Array
 					cmd += " Q%s %s %s %s" % [_num(p.x), _num(p.y), _num(e.x), _num(e.y)]
 					i += 1
 		d.append(cmd + " Z")
-
-
-static func _paint_attrs(node: DesignNode, with_fill := true, with_stroke := true, with_opacity := true) -> String:
-	var out := ""
-	if with_fill and node.fill.a > 0.0:
-		out += ' fill="%s"%s' % [_hex(node.fill), _opacity_attr("fill-opacity", node.fill.a)]
-	if with_stroke and node.stroke.a > 0.0 and node.stroke_width > 0.0:
-		out += ' stroke="%s"%s stroke-width="%s"' % [_hex(node.stroke), _opacity_attr("stroke-opacity", node.stroke.a), _num(node.stroke_width)]
-	if with_opacity and out != "":
-		out += _opacity_attr("opacity", node.opacity)
-	return out
 
 
 ## The layer's rotation and flips, or "" when it has none.

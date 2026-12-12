@@ -32,6 +32,10 @@ const ROTATE_REACH := 16.0
 const ROTATE_SNAP := 15.0
 const FRAME_LABEL_SIZE := 11
 const FRAME_LABEL_GAP := 4.0
+## How close (screen pixels) an edge, centre or point must come to another
+## layer's before it snaps.
+const SNAP_DISTANCE := 5.0
+const GUIDE_COLOR := Color("#f2493a")
 
 enum Drag { NONE, PAN, MOVE, RESIZE, ROTATE, MARQUEE, CREATE, CREATE_TEXT, TEXT_SELECT, PATH, PLACE, CROP_MOVE, CROP_SCALE }
 
@@ -60,6 +64,11 @@ var show_pixel_grid := true:
 	set(v):
 		show_pixel_grid = v
 		_view_updated()
+## Round positions and sizes to whole pixels while moving, resizing and drawing.
+var snap_to_pixel_grid := true
+## Snap to other layers' edges and centres and to equal spacing, with guides.
+## Holding Ctrl while dragging turns it off for that drag.
+var snap_to_objects := true
 
 var _drag := Drag.NONE
 var _drag_active := false
@@ -73,6 +82,10 @@ var _roots := []
 var _structure_before := {}
 ## Frame that dragged layers would move into (outlined while dragging).
 var _drop_target_id := ""
+## While dragging over an auto layout frame: the frame and where in its flow
+## the dragged layers would go.
+var _flow_target_id := ""
+var _flow_index := -1
 ## A press on a top-level frame's background: selects the frame if released
 ## without dragging, otherwise draws a marquee inside it.
 var _click_select_id := ""
@@ -92,7 +105,23 @@ var _marquee_base := []
 var _marquee_rect := Rect2()
 var _hover_id := ""
 var _space_held := false
+## Shadows and blurs (none on proxies).
+var effects: EffectsRenderer
+## Set on the hidden copies of the canvas that EffectsRenderer draws layers
+## with: {"id": layer} draws one layer and its children, {"stop_id": layer}
+## draws the page up to that layer (for background blur).
+var proxy := {}
 var _centered := false
+var _snapper: Snapping
+## Selection bounds on the page when a resize started (_start_bounds is the
+## layer's own box for a rotated layer).
+var _start_page_bounds := Rect2()
+## Alignment guides and equal-spacing hints for the drag in progress, in the
+## shapes Snapping.guides_for_rect() and Snapping.spacing_hints() return.
+var _guides := []
+var _spacing := []
+var _alt_held := false
+var _hover_pos := Vector2(-1, -1)
 ## The text layer being edited on the canvas, if any.
 var text_session: TextEditSession
 var _caret_on := true
@@ -102,11 +131,23 @@ var _last_double_click := -10000
 var _mouse_screen := Vector2(-1, -1)
 ## Layer whose image fill is being cropped on the canvas, or "".
 var _crop_id := ""
+## Where layer drawing goes: a CanvasContent surface while it draws the
+## document, this control otherwise (overlays).
+var _ci: CanvasItem = self
+var _content: CanvasContent
+var _gradient: GradientHandles
 var _crop_shown := Rect2()
 
 
 func setup(p_state: AppState) -> void:
 	state = p_state
+	_content = CanvasContent.new(self)
+	_gradient = GradientHandles.new(self)
+	state.paint_focus_changed.connect(queue_redraw)
+	effects = EffectsRenderer.new()
+	effects.name = "Effects"
+	add_child(effects)
+	effects.setup(self)
 	state.document.changed.connect(queue_redraw)
 	state.document.current_page_changed.connect(_restore_page_view)
 	state.selection_changed.connect(queue_redraw)
@@ -145,6 +186,22 @@ func _notification(what: int) -> void:
 			if _hover_id != "" or (state and state.tool == AppState.Tool.IMAGE):
 				_hover_id = ""
 				queue_redraw()
+		NOTIFICATION_APPLICATION_FOCUS_OUT:
+			# Alt+Tab away never delivers the Alt release.
+			_set_alt_held(false)
+
+
+## Alt shows distances from the selection to the layer under the pointer.
+## Watched here rather than in _gui_input so it works without canvas focus.
+func _input(event: InputEvent) -> void:
+	if event is InputEventKey and (event as InputEventKey).keycode == KEY_ALT and is_visible_in_tree():
+		_set_alt_held(event.pressed)
+
+
+func _set_alt_held(held: bool) -> void:
+	if _alt_held != held:
+		_alt_held = held
+		queue_redraw()
 
 
 func is_dragging() -> bool:
@@ -251,6 +308,10 @@ func _view_updated() -> void:
 # --- Input ------------------------------------------------------------------
 
 func _gui_input(event: InputEvent) -> void:
+	if _drag == Drag.NONE and _gradient.handle_input(event):
+		queue_redraw()
+		accept_event()
+		return
 	if event is InputEventMouseButton:
 		_on_mouse_button(event)
 		accept_event()
@@ -365,7 +426,7 @@ func _pick(screen: Vector2, deep := false) -> DesignNode:
 
 func _on_left_press(mb: InputEventMouseButton) -> void:
 	if AppState.is_shape_tool(state.tool):
-		_begin_create(mb.position)
+		_begin_create(mb.position, not mb.ctrl_pressed)
 		return
 	if state.tool == AppState.Tool.IMAGE:
 		_begin(Drag.PLACE, mb.position)
@@ -454,16 +515,26 @@ func _begin_move(mb: InputEventMouseButton) -> void:
 	_roots = state.get_editable_ids()
 	_before = state.snapshot_subtrees(_roots)
 	_structure_before = state.capture()
+	_float_roots()
+
+
+## Dragged children of auto layout frames keep their place in the flow while
+## they follow the pointer.
+func _float_roots() -> void:
+	state.document.layout_floating = {}
+	for id in _roots:
+		state.document.layout_floating[id] = true
 
 
 ## Top-level frames with children act like artboards: clicking their empty
 ## background does not grab them.
 func _is_see_through_frame(node: DesignNode) -> bool:
-	return node.is_frame() and node.parent_id == "" and not state.document.get_children(node.id).is_empty()
+	return node.is_frame() and not node.is_instance() and node.parent_id == "" and not state.document.get_children(node.id).is_empty()
 
 
 func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 	var pos := mm.position
+	_set_alt_held(mm.alt_pressed)
 	_mouse_screen = pos
 	if state.tool == AppState.Tool.IMAGE:
 		queue_redraw()
@@ -485,20 +556,29 @@ func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 		_drag_active = true
 		if _drag == Drag.MOVE and _duplicating:
 			_start_duplicate_drag()
+		if _drag == Drag.MOVE:
+			_start_bounds = state.get_selection_bounds()
+		if _drag == Drag.CREATE_TEXT:
+			_snapper = _make_snapper([])
+		if _drag == Drag.MOVE or _drag == Drag.RESIZE:
+			_start_page_bounds = state.get_selection_bounds()
+			_snapper = _make_snapper(_before.keys())
 	var world := screen_to_world(pos)
+	var snap := not mm.ctrl_pressed
 	match _drag:
 		Drag.MOVE:
-			_drag_move(world, mm.shift_pressed)
+			_drag_move(world, mm.shift_pressed, snap)
 		Drag.RESIZE:
-			_drag_resize(world, mm.shift_pressed, mm.alt_pressed)
+			_drag_resize(world, mm.shift_pressed, mm.alt_pressed, snap, snap)
 		Drag.ROTATE:
 			_drag_rotate(world, mm.shift_pressed)
 		Drag.MARQUEE:
 			_drag_marquee(pos)
 		Drag.CREATE:
-			_drag_create(world, mm.shift_pressed, mm.alt_pressed)
+			_drag_create(world, mm.shift_pressed, mm.alt_pressed, snap)
 		Drag.CREATE_TEXT:
-			var p := world.round()
+			var p := _snap_point(world, snap)
+			_show_point_guides(p, snap)
 			_text_rect = Rect2(_press_world.round(), p - _press_world.round()).abs()
 		Drag.TEXT_SELECT:
 			if text_session and text_session.get_node():
@@ -518,10 +598,13 @@ func _finish_drag() -> void:
 	_drag_active = false
 	match kind:
 		Drag.MOVE:
+			state.document.layout_floating = {}
 			if was_active:
 				_reparent_dragged()
+				state.document.relayout_all()
 				state.commit_structure("Duplicate" if _duplicating else "Move", _structure_before)
-				state.set_selection(_roots)
+				if not _roots.is_empty():
+					state.set_selection(_roots)
 		Drag.RESIZE:
 			if was_active:
 				state.commit_props("Resize", _before, state.snapshot(_before.keys()), true)
@@ -544,12 +627,83 @@ func _finish_drag() -> void:
 	_roots = []
 	_structure_before = {}
 	_drop_target_id = ""
+	_flow_target_id = ""
+	_flow_index = -1
+	state.document.layout_floating = {}
 	_click_select_id = ""
 	_handle = -1
 	_duplicating = false
 	_marquee_rect = Rect2()
+	_snapper = null
+	_guides = []
+	_spacing = []
 	_update_cursor()
 	queue_redraw()
+
+
+# --- Snapping ---------------------------------------------------------------
+
+## A snapper whose targets are the visible layers near the view (frames,
+## their children and everything else on the page), except `exclude` (the
+## layers being edited, with their children). Null when snapping to objects
+## is off.
+func _make_snapper(exclude: Array) -> Snapping:
+	if not snap_to_objects:
+		return null
+	var margin := SNAP_DISTANCE / zoom
+	var view := Rect2(screen_to_world(Vector2.ZERO), size / zoom).grow(margin)
+	# Groups around the edited layers refit as they change, so they cannot be
+	# targets either. Parent frames stay put and are good targets.
+	var skip := {}
+	for id in exclude:
+		skip[id] = true
+		for a in state.document.get_ancestors(id):
+			if a.is_group():
+				skip[a.id] = true
+	var targets := []
+	for node in state.document.nodes:
+		if skip.has(node.id) or not state.document.is_effectively_visible(node):
+			continue
+		var b := node.get_bounds()
+		if view.intersects(b, true):
+			targets.append(b)
+	return Snapping.new(targets, margin, 0.5 if snap_to_pixel_grid else 0.01)
+
+
+## A snapper for single points (the pen and point editing): the usual layer
+## targets except `exclude`, plus `points` (document coordinates), such as
+## the other points of the path being drawn. Null when snapping is off.
+func make_point_snapper(exclude: Array, points: PackedVector2Array) -> Snapping:
+	var base := _make_snapper(exclude)
+	if base == null:
+		return null
+	var targets := base.targets.duplicate()
+	for p in points:
+		targets.append(Rect2(p, Vector2.ZERO))
+	return Snapping.new(targets, base.threshold, base.epsilon)
+
+
+func _px(p: Vector2) -> Vector2:
+	return p.round() if snap_to_pixel_grid else p
+
+
+func _snap_point(world: Vector2, snap: bool, snap_x := true, snap_y := true) -> Vector2:
+	if snap and _snapper:
+		world = _snapper.snap_point(world, snap_x, snap_y)
+	return _px(world)
+
+
+func _show_point_guides(p: Vector2, snap: bool) -> void:
+	_guides = _snapper.guides_for_point(p) if snap and _snapper else []
+	_spacing = []
+
+
+func get_guides() -> Array:
+	return _guides
+
+
+func get_spacing_hints() -> Array:
+	return _spacing
 
 
 # --- Move / duplicate -------------------------------------------------------
@@ -559,22 +713,62 @@ func _start_duplicate_drag() -> void:
 	_roots = state.insert_copies(_roots, Vector2.ZERO)
 	_before = state.snapshot_subtrees(_roots)
 	state.set_selection(_roots)
+	_float_roots()
 
 
-func _drag_move(world: Vector2, constrain: bool) -> void:
+func _drag_move(world: Vector2, constrain: bool, snap := true) -> void:
 	var delta := world - _press_world
 	if constrain:
 		if absf(delta.x) > absf(delta.y):
 			delta.y = 0.0
 		else:
 			delta.x = 0.0
+	snap = snap and _snapper != null
+	if snap:
+		var moved := Rect2(_start_bounds.position + delta, _start_bounds.size)
+		delta += _snapper.snap_move(moved, not (constrain and delta.x == 0.0), not (constrain and delta.y == 0.0))
 	# Keep whole-pixel positions for the dragged layers.
-	if not _roots.is_empty() and _before.has(_roots[0]):
+	if snap_to_pixel_grid and not _roots.is_empty() and _before.has(_roots[0]):
 		var first := Vector2(float(_before[_roots[0]]["x"]), float(_before[_roots[0]]["y"]))
 		delta = (first + delta).round() - first
 	state.apply_live(AppState.move_subtrees(_before, _roots, delta))
 	var target := _drop_target(world)
 	_drop_target_id = target.id if target else ""
+	_guides = []
+	_spacing = []
+	if snap:
+		var bounds := state.get_selection_bounds()
+		_guides = _snapper.guides_for_rect(bounds)
+		for axis in 2:
+			_spacing.append_array(_snapper.spacing_hints(bounds, axis))
+	_update_flow_drop(target, world)
+
+
+## Over an auto layout frame, works out where in its flow the dragged layers
+## go. Over their own frame they take that place right away, so the other
+## children make room as the pointer moves.
+func _update_flow_drop(target: DesignNode, world: Vector2) -> void:
+	_flow_target_id = ""
+	_flow_index = -1
+	if target == null or not target.has_auto_layout():
+		return
+	var dragged := {}
+	for id in _roots:
+		dragged[id] = true
+	_flow_target_id = target.id
+	_flow_index = state.flow_index_at(target, world, dragged)
+	var own := _roots.all(func(id):
+		var node := state.document.get_node_by_id(id)
+		return node != null and node.parent_id == target.id and state.document.is_in_flow(node))
+	if not own:
+		return
+	var flow := state.document.get_flow_children(target).map(func(n): return n.id)
+	var others := flow.filter(func(id): return not dragged.has(id))
+	var current := flow.find(_roots[0])
+	var count_before := flow.slice(0, maxi(current, 0)).filter(func(id): return not dragged.has(id)).size()
+	if count_before != _flow_index:
+		state.move_into_flow_live(_roots, target.id, _flow_index)
+	_flow_target_id = target.id if not others.is_empty() else ""
 
 
 ## The frame the dragged layers would land in, or null for the page. Layers
@@ -596,6 +790,9 @@ func _reparent_dragged() -> void:
 		return parent == null or not parent.is_group())
 	if moving.is_empty():
 		return
+	if target and target.has_auto_layout():
+		state.move_into_flow_live(moving, target_id, state.flow_index_at(target, screen_to_world(_last_screen), {}))
+		return
 	for id in moving:
 		state.document.set_node_props(id, {"parent_id": target_id})
 	# Adopted layers go to the front of their new container.
@@ -610,26 +807,35 @@ func _reparent_dragged() -> void:
 
 # --- Resize -----------------------------------------------------------------
 
-func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool) -> void:
-	var p := world.round()
+## Ctrl/Cmd (snap and use_constraints false) resizes without snapping and,
+## for frames, without applying their children's constraints.
+func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool, snap := true, use_constraints := true) -> void:
+	var is_line := _handle == HANDLE_LINE_START or _handle == HANDLE_LINE_END
+	var p: Vector2
 	var framed := _start_xf != Transform2D.IDENTITY
 	if framed:
-		# Work in the layer's own box; rounding only makes sense on the page.
-		p = _start_xf.affine_inverse() * world
-		if _is_axis_aligned(_start_xf):
-			p = p.round()
-	if _handle == HANDLE_LINE_START or _handle == HANDLE_LINE_END:
+		# Work in the layer's own box; rounding and snapping only make sense
+		# when that box still lines up with the page.
+		var aligned := _is_axis_aligned(_start_xf)
+		var w := _snapper.snap_point(world) if snap and aligned and _snapper else world
+		p = _start_xf.affine_inverse() * w
+		if aligned:
+			p = _px(p)
+	else:
+		p = _snap_point(world, snap, is_line or _handle in [0, 2, 3, 4, 6, 7], is_line or _handle in [0, 1, 2, 4, 5, 6])
+	if is_line:
 		var id: String = _before.keys()[0]
 		var d: Dictionary = _before[id]
 		var start := Vector2(float(d["x"]), float(d["y"]))
 		var end := start + Vector2(float(d["width"]), float(d["height"]))
 		var anchor := end if _handle == HANDLE_LINE_START else start
 		if keep_aspect:
-			p = _snap_angle(anchor, p)
+			p = _px(_snap_angle(anchor, p))
 		if _handle == HANDLE_LINE_START:
 			state.document.set_node_props(id, {"x": p.x, "y": p.y, "width": end.x - p.x, "height": end.y - p.y})
 		else:
 			state.document.set_node_props(id, {"width": p.x - start.x, "height": p.y - start.y})
+		_show_point_guides(p, snap)
 		return
 
 	var ob := _start_bounds
@@ -692,9 +898,21 @@ func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool) -> void:
 		var id: String = _roots[0]
 		var center := _start_xf * new_bounds.get_center()
 		var corner := center - new_bounds.size * 0.5
-		state.apply_live(AppState.transform_subtrees(_before, {id: {"x": corner.x, "y": corner.y, "width": new_bounds.size.x, "height": new_bounds.size.y}}))
-		return
-	state.apply_live(AppState.resize_subtrees(_before, _roots, ob, new_bounds))
+		state.apply_live(AppState.transform_subtrees(_before, {id: {"x": corner.x, "y": corner.y, "width": new_bounds.size.x, "height": new_bounds.size.y}}, use_constraints))
+	else:
+		state.apply_live(AppState.resize_subtrees(_before, _roots, ob, new_bounds, use_constraints))
+	_guides = []
+	_spacing = []
+	if snap and _snapper and (not framed or _is_axis_aligned(_start_xf)):
+		# Guides only for the edges this drag moved, on the page.
+		var now := state.get_selection_bounds()
+		var parts := [[], []]
+		for axis in 2:
+			if absf(now.position[axis] - _start_page_bounds.position[axis]) > 0.001:
+				parts[axis].append(Snapping.START)
+			if absf(now.end[axis] - _start_page_bounds.end[axis]) > 0.001:
+				parts[axis].append(Snapping.END)
+		_guides = _snapper.guides_for_rect(now, parts[0], parts[1])
 
 
 static func _is_axis_aligned(xf: Transform2D) -> bool:
@@ -737,7 +955,7 @@ static func _snap_angle(anchor: Vector2, p: Vector2) -> Vector2:
 	if rel == Vector2.ZERO:
 		return p
 	var a := snappedf(rel.angle(), PI / 4.0)
-	return (anchor + Vector2.from_angle(a) * rel.length()).round()
+	return anchor + Vector2.from_angle(a) * rel.length()
 
 
 ## The box the handles sit on: {"rect": box, "xf": box to document}.
@@ -866,11 +1084,12 @@ func _drag_marquee(pos: Vector2) -> void:
 
 # --- Create -----------------------------------------------------------------
 
-func _begin_create(screen: Vector2) -> void:
+func _begin_create(screen: Vector2, snap := true) -> void:
 	_structure_before = state.capture()
+	_snapper = _make_snapper([])
 	var node := AppState.create_node_for_tool(state.tool)
 	node.name = state.document.next_name(node.type, AppState.tool_label(state.tool) if state.tool == AppState.Tool.ARROW else "")
-	node.position = screen_to_world(screen).round()
+	node.position = _snap_point(screen_to_world(screen), snap)
 	node.size = Vector2.ZERO
 	# Shapes and frames drawn inside a frame go into it, in front.
 	var parent := state.frame_at(node.position)
@@ -887,15 +1106,16 @@ func _begin_create(screen: Vector2) -> void:
 	_press_world = node.position
 
 
-func _drag_create(world: Vector2, constrain: bool, from_center: bool) -> void:
+func _drag_create(world: Vector2, constrain: bool, from_center: bool, snap := true) -> void:
 	var node := state.document.get_node_by_id(_creating_id)
 	if node == null:
 		return
-	var p := world.round()
+	var p := _snap_point(world, snap)
 	var start := _press_world
 	if node.type == DesignNode.TYPE_LINE:
 		if constrain:
-			p = _snap_angle(start, p)
+			p = _px(_snap_angle(start, p))
+		_show_point_guides(p, snap)
 		if from_center:
 			var half := p - start
 			state.document.set_node_props(node.id, {"x": start.x - half.x, "y": start.y - half.y, "width": half.x * 2.0, "height": half.y * 2.0})
@@ -906,6 +1126,7 @@ func _drag_create(world: Vector2, constrain: bool, from_center: bool) -> void:
 	if constrain:
 		var m := maxf(absf(d.x), absf(d.y))
 		d = Vector2(_sign1(d.x) * m, _sign1(d.y) * m)
+	_show_point_guides(start + d, snap)
 	var r := Rect2(start - d.abs(), d.abs() * 2.0) if from_center else Rect2(start, d).abs()
 	state.document.set_node_props(node.id, {"x": r.position.x, "y": r.position.y, "width": r.size.x, "height": r.size.y})
 
@@ -942,6 +1163,7 @@ func begin_text_edit(id: String, select_all := false, new_layer := false) -> voi
 	end_text_edit()
 	state.set_selection([id])
 	text_session = TextEditSession.new(state, id, new_layer)
+	state.text_session = text_session
 	text_session.changed.connect(_on_text_session_changed)
 	if select_all:
 		text_session.select_all()
@@ -957,8 +1179,10 @@ func end_text_edit() -> void:
 		return
 	var session := text_session
 	text_session = null
+	state.text_session = null
 	_blink.stop()
 	session.finish()
+	state.text_edit_changed.emit()
 	if state.document.has_node_id(session.node_id):
 		state.set_selection([session.node_id])
 	_update_cursor()
@@ -969,7 +1193,9 @@ func end_text_edit() -> void:
 func _drop_session() -> void:
 	if text_session:
 		text_session = null
+		state.text_session = null
 		_blink.stop()
+		state.text_edit_changed.emit()
 		queue_redraw()
 
 
@@ -980,6 +1206,7 @@ func _on_selection_changed() -> void:
 
 
 func _on_text_session_changed() -> void:
+	state.text_edit_changed.emit()
 	_caret_on = true
 	if is_inside_tree():
 		_blink.start()
@@ -1067,11 +1294,24 @@ func _adopt_enclosed(frame: DesignNode) -> void:
 
 # --- Frame labels -----------------------------------------------------------
 
+## Components, instances and the layers inside them are outlined in the
+## component colour.
+func _outline_color(node: DesignNode) -> Color:
+	if node.is_component() or node.is_instance() or state.document.is_inside_instance(node.id):
+		return UiTheme.COMPONENT
+	return ACCENT
+
+
+## Width of the icon in front of a component's or instance's name label.
+func _label_icon_width(frame: DesignNode) -> float:
+	return FRAME_LABEL_SIZE + 3.0 if frame.is_component() or frame.is_instance() else 0.0
+
+
 ## Name labels above top-level frames, in screen space.
 func _frame_label_rect(frame: DesignNode) -> Rect2:
 	var font := get_theme_default_font()
 	var r := _bounds_to_screen(frame.get_bounds())
-	var text_w := font.get_string_size(frame.name, HORIZONTAL_ALIGNMENT_LEFT, -1, FRAME_LABEL_SIZE).x
+	var text_w := font.get_string_size(frame.name, HORIZONTAL_ALIGNMENT_LEFT, -1, FRAME_LABEL_SIZE).x + _label_icon_width(frame)
 	var h := font.get_height(FRAME_LABEL_SIZE)
 	var w := minf(text_w, maxf(r.size.x, 24.0))
 	return Rect2(Vector2(r.position.x, r.position.y - FRAME_LABEL_GAP - h), Vector2(w, h))
@@ -1091,6 +1331,7 @@ func _frame_label_at(screen: Vector2) -> DesignNode:
 # --- Hover and cursor -------------------------------------------------------
 
 func _update_hover(pos: Vector2) -> void:
+	_hover_pos = pos
 	var id := ""
 	if state.tool == AppState.Tool.MOVE and not _space_held and text_session == null and not state.is_editing_path():
 		var node := _pick(pos)
@@ -1170,33 +1411,87 @@ func _use_rotate_cursor(angle: float) -> CursorShape:
 
 # --- Drawing ----------------------------------------------------------------
 
+## Turns this canvas into a hidden renderer for EffectsRenderer.
+func make_proxy(p_state: AppState) -> void:
+	state = p_state
+	_centered = true
+
+
 func _draw() -> void:
 	if state == null:
 		return
-	draw_rect(Rect2(Vector2.ZERO, size), state.document.background)
-	var child_map := state.document.get_child_map()
-	if outline_mode:
-		for node in state.document.nodes:
-			if node.fits_children() or not state.document.is_effectively_visible(node):
-				continue
-			if node.type == DesignNode.TYPE_TEXT:
-				# Text stays readable in outline mode, in plain black.
-				_draw_text(node, 1.0, Color(0, 0, 0, 0.85))
-			else:
-				_draw_outline(node, Color(0, 0, 0, 0.85), 1.0)
-	else:
-		draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
-		for node in child_map[""]:
-			_draw_tree(node, child_map, 1.0, PackedVector2Array())
-		if _crop_id != "":
-			_draw_crop_ghost()
-		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-	_draw_frame_labels(child_map[""])
+	if not proxy.is_empty():
+		_draw_proxy()
+		return
+	# The background and layers are drawn by CanvasContent's surfaces, which
+	# sit behind this control; everything drawn here is overlay.
+	_content.update()
+	_draw_frame_labels(state.document.get_child_map()[""])
 	if show_pixel_grid and zoom >= PIXEL_GRID_MIN_ZOOM:
 		_draw_pixel_grid()
 	_draw_overlay()
+	_gradient.draw()
 	if show_rulers:
 		_draw_rulers()
+
+
+## A proxy draws one layer without its effects ("id"), or everything
+## painted before a layer ("stop_id", the backdrop of a background blur).
+## Proxies draw blend modes as Normal.
+func _draw_proxy() -> void:
+	var child_map := state.document.get_child_map()
+	draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
+	if proxy.has("stop_id"):
+		draw_rect(Rect2(screen_to_world(Vector2.ZERO), size / zoom), state.document.background)
+		var stop_id := str(proxy["stop_id"])
+		for op in CanvasContent.collect(state.document, false, effects):
+			if _is_within(op["node"], stop_id):
+				break
+			_draw_op(op)
+	else:
+		var node := state.document.get_node_by_id(str(proxy.get("id", "")))
+		if node and node.visible:
+			_draw_tree_content(node, child_map, 1.0, PackedVector2Array())
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+## True if `node` is the layer `id` or inside it.
+func _is_within(node: DesignNode, id: String) -> bool:
+	var n := node
+	while n:
+		if n.id == id:
+			return true
+		n = state.document.get_node_by_id(n.parent_id) if n.parent_id != "" else null
+	return false
+
+
+## Draws a layer and its children right away onto the current target,
+## with effects. Used by EffectsRenderer and proxies.
+func _draw_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
+	var ops := []
+	CanvasContent.collect_tree(node, child_map, alpha, clip, Paint.BLEND_NORMAL, ops, effects)
+	for op in ops:
+		_draw_op(op)
+
+
+## Draws a layer and its children without the layer's own effects.
+func _draw_tree_content(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
+	var ops := []
+	CanvasContent.collect_tree(node, child_map, alpha, clip, Paint.BLEND_NORMAL, ops, effects, false)
+	for op in ops:
+		_draw_op(op)
+
+
+func _draw_op(op: Dictionary) -> void:
+	match op["part"]:
+		"fills":
+			_draw_fill(op["node"], op["alpha"], op["clip"], op["index"])
+		"strokes":
+			_draw_stroke(op["node"], op["alpha"], op["clip"])
+		"text":
+			_draw_text(op["node"], op["alpha"], Color(0, 0, 0, 0), op["clip"])
+		"effects":
+			effects.draw_layer(op["node"], op["child_map"], op["alpha"], op["clip"])
 
 
 func _draw_pixel_grid() -> void:
@@ -1210,180 +1505,49 @@ func _draw_pixel_grid() -> void:
 		draw_line(Vector2(0, sy), Vector2(size.x, sy), GRID_COLOR, 1.0)
 
 
-## Draws a layer and its children. `alpha` is the opacity inherited from
-## containers; `clip` (empty for none) is the area that clipping frames
-## around this layer leave visible.
-func _draw_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
-	if not node.visible:
-		return
-	var a := alpha * clampf(node.opacity, 0.0, 1.0)
-	if node.is_group():
-		for child in child_map.get(node.id, []):
-			_draw_tree(child, child_map, a, clip)
-		return
-	if node.is_boolean():
-		# The children only shape the result; they are not drawn themselves.
-		var result := state.document.get_boolean_result(node)
-		_draw_region(node, result["rings"], result["fills"], a, clip)
-		return
-	if node.is_vector():
-		_draw_vector(node, a, clip)
-		return
-	if node.type == DesignNode.TYPE_TEXT:
-		_draw_text(node, a, Color(0, 0, 0, 0), clip)
-		return
-	if not node.is_frame():
-		_draw_fill(node, a, clip)
-		_draw_stroke(node, a, clip)
-		return
-	_draw_fill(node, a, clip)
-	var inner := clip
-	if node.clip_content:
-		var outline := node.get_outline()
-		if clip.is_empty():
-			inner = outline
-		else:
-			var parts := Geometry2D.intersect_polygons(outline, clip)
-			if parts.is_empty():
-				inner = PackedVector2Array()
-				_draw_stroke(node, a, clip)
-				return
-			inner = parts[0]
-	for child in child_map.get(node.id, []):
-		_draw_tree(child, child_map, a, inner)
-	# Frame strokes sit on top of the frame's contents.
-	_draw_stroke(node, a, clip)
+## Draws operations made by CanvasContent.collect() onto `ci` (a content
+## surface). `last` is true for the topmost surface, which also shows the
+## crop ghost while an image is being cropped.
+func draw_ops(ci: CanvasItem, ops: Array, last: bool) -> void:
+	_ci = ci
+	if outline_mode:
+		for op in ops:
+			var node: DesignNode = op["node"]
+			if node.type == DesignNode.TYPE_TEXT:
+				# Text stays readable in outline mode, in plain black.
+				_draw_text(node, 1.0, Color(0, 0, 0, 0.85))
+			else:
+				_draw_outline(node, Color(0, 0, 0, 0.85), 1.0)
+	else:
+		ci.draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
+		for op in ops:
+			_draw_op(op)
+		if last and _crop_id != "":
+			_draw_crop_ghost()
+		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	_ci = self
 
 
-func _draw_fill(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
-	if node.type == DesignNode.TYPE_LINE or not node.has_fill():
-		return
-	var b := node.get_rect()
-	if b.size.x <= 0.0 or b.size.y <= 0.0:
-		return
-	var pts := node.get_outline()
-	if pts.size() < 3:
-		return
-	var fill_color := _fade(node.fill, alpha)
-	var has_stroke := node.stroke.a > 0.0 and node.stroke_width > 0.0
-	var polys: Array = [pts] if clip.is_empty() else Geometry2D.intersect_polygons(pts, clip)
-	for poly in polys:
-		if poly.size() < 3 or Geometry2D.is_polygon_clockwise(poly) != Geometry2D.is_polygon_clockwise(pts):
-			continue
-		if node.has_image_fill():
-			_draw_image_fill(node, poly, alpha)
-			continue
-		draw_colored_polygon(poly, fill_color)
-		if not has_stroke and fill_color.a >= 0.99:
-			# Polygons are not antialiased; a hairline of the fill smooths the edge.
-			draw_polyline(_closed(poly), fill_color, 1.0 / zoom, true)
-
-
-func _draw_stroke(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
-	if node.stroke.a <= 0.0 or node.stroke_width <= 0.0:
-		return
-	var color := _fade(node.stroke, alpha)
-	if node.type == DesignNode.TYPE_LINE:
-		_draw_line_node(node, color, clip)
-		return
-	var b := node.get_bounds()
-	if b.size.x <= 0.0 or b.size.y <= 0.0:
-		return
-	var pts := node.get_outline()
-	if pts.size() < 3:
-		return
-	var line := _closed(pts)
-	# Strokes are centred on the outline.
-	var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
-	for piece in pieces:
-		if piece.size() >= 2:
-			draw_polyline(piece, color, node.stroke_width, true)
-
-
-func _draw_frame_labels(roots: Array) -> void:
-	var font := get_theme_default_font()
-	for node in roots:
-		if not node.is_frame() or not node.visible:
-			continue
-		var r := _frame_label_rect(node)
-		var selected := state.is_selected(node.id)
-		var color := ACCENT if selected or node.id == _hover_id else UiTheme.TEXT_SECONDARY
-		draw_string(font, r.position + Vector2(0, font.get_ascent(FRAME_LABEL_SIZE)), node.name, HORIZONTAL_ALIGNMENT_LEFT, r.size.x, FRAME_LABEL_SIZE, color, TextServer.JUSTIFICATION_NONE)
-
-
-## Paints an area given as rings (outlines that do not cross) and convex
-## fill pieces, with the layer's fill and a stroke along every ring.
-func _draw_region(node: DesignNode, rings: Array, fills: Array, alpha: float, clip: PackedVector2Array, stroke_rings := true) -> void:
-	var has_stroke := node.stroke.a > 0.0 and node.stroke_width > 0.0
-	if node.has_fill():
-		var fill_color := _fade(node.fill, alpha)
-		for poly: PackedVector2Array in fills:
+## The polygons a layer's fills cover, clipped to `clip` (empty for none).
+## Open and self-crossing vector paths fill as design tools fill them.
+func _fill_polygons(node: DesignNode, clip: PackedVector2Array) -> Array:
+	var out := []
+	var region := _region_of(node)
+	if not region.is_empty():
+		# Boolean results and multi-path vectors come as convex pieces.
+		for poly: PackedVector2Array in region["fills"]:
 			var parts: Array = [poly] if clip.is_empty() else Geometry2D.intersect_polygons(poly, clip)
 			for part: PackedVector2Array in parts:
-				if part.size() < 3:
-					continue
-				if node.has_image_fill():
-					_draw_image_fill(node, part, alpha)
-				else:
-					draw_colored_polygon(part, fill_color)
-		if not has_stroke and fill_color.a >= 0.99 and not node.has_image_fill():
-			# Polygons are not antialiased; a hairline of the fill smooths the edge.
-			for ring: PackedVector2Array in rings:
-				var pieces: Array = [_closed(ring)] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(_closed(ring), clip)
-				for piece: PackedVector2Array in pieces:
-					if piece.size() >= 2:
-						draw_polyline(piece, fill_color, 1.0 / zoom, true)
-	if has_stroke and stroke_rings:
-		var color := _fade(node.stroke, alpha)
-		for ring: PackedVector2Array in rings:
-			var pieces: Array = [_closed(ring)] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(_closed(ring), clip)
-			for piece: PackedVector2Array in pieces:
-				if piece.size() >= 2:
-					draw_polyline(piece, color, node.stroke_width, true)
-
-
-## A vector layer with several sub-paths: the area they enclose together
-## (non-zero rule), stroked along each sub-path.
-func _draw_multi_vector(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
-	var xf := node.get_transform()
-	var region := node.get_path_region()
-	var rings := []
-	for ring in region["rings"]:
-		rings.append(xf * ring)
-	var fills := []
-	for poly in region["fills"]:
-		fills.append(xf * poly)
-	_draw_region(node, rings, fills, alpha, clip, false)
-	if node.stroke.a <= 0.0 or node.stroke_width <= 0.0:
-		return
-	var color := _fade(node.stroke, alpha)
-	var ranges := node.get_subpath_ranges()
-	var lines := node.get_path_polylines()
-	for k in lines.size():
-		var line: PackedVector2Array = xf * lines[k]
-		if line.size() < 2:
-			continue
-		if ranges[k][2]:
-			line = _closed(line)
-		var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
-		for piece: PackedVector2Array in pieces:
-			if piece.size() >= 2:
-				draw_polyline(piece, color, node.stroke_width, true)
-
-
-func _draw_vector(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
-	if node.has_subpaths():
-		_draw_multi_vector(node, alpha, clip)
-		return
-	var xf := node.get_transform()
-	var pts := xf * node.get_path_polyline()
-	if pts.size() < 2:
-		return
-	if node.has_fill() and pts.size() >= 3:
-		# Open paths fill as if closed, like other design tools. Clipping a
-		# self-intersecting outline against nothing splits it into simple
-		# polygons that can be triangulated; ones inside another are holes.
-		var fill_color := _fade(node.fill, alpha)
+				if part.size() >= 3:
+					out.append(part)
+		return out
+	if node.is_vector():
+		var pts := node.get_transform() * node.get_path_polyline()
+		if pts.size() < 3:
+			return out
+		# Clipping a self-intersecting outline against nothing splits it into
+		# simple polygons that can be triangulated; ones inside another are
+		# holes.
 		var polys: Array = [pts]
 		if Geometry2D.triangulate_polygon(pts).is_empty():
 			polys = Geometry2D.merge_polygons(pts, PackedVector2Array())
@@ -1397,88 +1561,295 @@ func _draw_vector(node: DesignNode, alpha: float, clip: PackedVector2Array) -> v
 			var parts: Array = [poly] if clip.is_empty() else Geometry2D.intersect_polygons(poly, clip)
 			for part: PackedVector2Array in parts:
 				if part.size() >= 3 and not Geometry2D.triangulate_polygon(part).is_empty():
-					if node.has_image_fill():
-						_draw_image_fill(node, part, alpha)
-					else:
-						draw_colored_polygon(part, fill_color)
-	if node.stroke.a > 0.0 and node.stroke_width > 0.0:
-		var color := _fade(node.stroke, alpha)
-		var line := _closed(pts) if node.path_closed else pts
-		var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
-		for piece: PackedVector2Array in pieces:
-			if piece.size() >= 2:
-				draw_polyline(piece, color, node.stroke_width, true)
-		if clip.is_empty() and node.stroke_width * zoom > 2.0:
-			# Round joins at vertices and round caps at the ends.
-			for p in xf * node.get_path_world_points():
-				draw_circle(p, node.stroke_width * 0.5, color, true, -1.0, true)
+					out.append(part)
+		return out
+	var b := node.get_rect()
+	if b.size.x <= 0.0 or b.size.y <= 0.0:
+		return out
+	var outline := node.get_outline()
+	if outline.size() < 3:
+		return out
+	var polys: Array = [outline] if clip.is_empty() else Geometry2D.intersect_polygons(outline, clip)
+	for poly: PackedVector2Array in polys:
+		if poly.size() >= 3 and Geometry2D.is_polygon_clockwise(poly) == Geometry2D.is_polygon_clockwise(outline):
+			out.append(poly)
+	return out
+
+
+## The area of a boolean group or a vector layer with several sub-paths, in
+## document coordinates: {"rings", "fills"} (see PathBoolean), or {} for
+## other layers.
+func _region_of(node: DesignNode) -> Dictionary:
+	if node.is_boolean():
+		return state.document.get_boolean_result(node)
+	if node.is_vector() and node.has_subpaths():
+		var region := node.get_path_region()
+		var xf := node.get_transform()
+		if xf == Transform2D.IDENTITY:
+			return region
+		return {"rings": region["rings"].map(func(r): return xf * r), "fills": region["fills"].map(func(f): return xf * f)}
+	return {}
+
+
+## Draws a layer's fills (or only fill `index`), bottom to top.
+func _draw_fill(node: DesignNode, alpha: float, clip: PackedVector2Array, index := -1) -> void:
+	if node.type == DesignNode.TYPE_LINE or node.type == DesignNode.TYPE_TEXT or not node.has_fill():
+		return
+	var polys := _fill_polygons(node, clip)
+	if polys.is_empty():
+		return
+	var u2w := Paint.unit_to_world(node)
+	var smooth := not node.has_visible_stroke()
+	for i in node.fills.size():
+		if index >= 0 and i != index:
+			continue
+		var paint: Dictionary = node.fills[i]
+		if not Paint.is_visible(paint):
+			continue
+		# Polygons are not antialiased; a hairline of the top fill smooths the edge.
+		var hairline := 1.0 / zoom if smooth and i == node.fills.size() - 1 else 0.0
+		var region := _region_of(node)
+		if not region.is_empty():
+			# Convex pieces: a hairline round each would show their seams, so
+			# it goes round the outline instead.
+			if hairline > 0.0 and paint.get("type") == Paint.SOLID:
+				var c := Paint.first_color(paint)
+				c.a *= float(paint.get("opacity", 1.0)) * alpha
+				if c.a >= 0.99:
+					for ring: PackedVector2Array in region["rings"]:
+						var line := ring.duplicate()
+						line.append(ring[0])
+						var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
+						for piece: PackedVector2Array in pieces:
+							_ci.draw_polyline(piece, c, hairline, true)
+			hairline = 0.0
+		for poly in polys:
+			if Paint.is_image(paint):
+				PaintRenderer.draw_image(_ci, paint, poly, node, state.document, alpha)
+			else:
+				PaintRenderer.draw_fill(_ci, paint, poly, u2w, alpha, hairline)
+
+
+## Draws a layer's strokes at its stroke position. Lines draw their caps
+## with the stroke paints too.
+func _draw_stroke(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
+	if not node.has_visible_stroke():
+		return
+	var u2w := Paint.unit_to_world(node)
+	var w := node.stroke_width
+	var bands := []
+	var cap_fills := []
+	if node.type == DesignNode.TYPE_LINE:
+		var geo := node.get_line_geometry()
+		for line: PackedVector2Array in [geo["shaft"]] + geo["strokes"]:
+			bands.append([PaintRenderer.stroke_band(line, false, Paint.STROKE_CENTER, w), false])
+		cap_fills = geo["fills"]
+	elif node.is_boolean():
+		# Every outline of the result is stroked. Holes run the other way, so
+		# inside and outside swap for them.
+		for ring: PackedVector2Array in state.document.get_boolean_result(node)["rings"]:
+			var align := node.stroke_align
+			if Geometry2D.is_polygon_clockwise(ring):
+				align = {Paint.STROKE_INSIDE: Paint.STROKE_OUTSIDE, Paint.STROKE_OUTSIDE: Paint.STROKE_INSIDE}.get(align, align)
+			bands.append([PaintRenderer.stroke_band(ring, true, align, w), true])
+	elif node.is_vector() and node.has_subpaths():
+		var xf := node.get_transform()
+		var ranges := node.get_subpath_ranges()
+		var lines := node.get_path_polylines()
+		for k in lines.size():
+			var line: PackedVector2Array = xf * lines[k]
+			if line.size() >= 2:
+				bands.append([PaintRenderer.stroke_band(line, ranges[k][2], node.stroke_align, w), ranges[k][2]])
+	elif node.is_vector():
+		var pts := node.get_transform() * node.get_path_polyline()
+		if pts.size() < 2:
+			return
+		bands.append([PaintRenderer.stroke_band(pts, node.path_closed, node.stroke_align, w), node.path_closed])
+	else:
+		var b := node.get_rect()
+		if b.size.x <= 0.0 or b.size.y <= 0.0:
+			return
+		var pts := node.get_outline()
+		if pts.size() < 3:
+			return
+		bands.append([PaintRenderer.stroke_band(pts, true, node.stroke_align, w), true])
+	for paint in node.strokes:
+		if not Paint.is_visible(paint):
+			continue
+		for band in bands:
+			PaintRenderer.draw_band(_ci, paint, band[0], band[1], u2w, alpha, 1.0 / zoom, clip)
+		for pts: PackedVector2Array in cap_fills:
+			var parts: Array = [pts] if clip.is_empty() else Geometry2D.intersect_polygons(pts, clip)
+			for part: PackedVector2Array in parts:
+				if part.size() >= 3:
+					PaintRenderer.draw_fill(_ci, paint, part, u2w, alpha, 1.0 / zoom)
+
+
+func _draw_frame_labels(roots: Array) -> void:
+	var font := get_theme_default_font()
+	for node in roots:
+		if not node.is_frame() or not node.visible:
+			continue
+		var r := _frame_label_rect(node)
+		var selected := state.is_selected(node.id)
+		var color := ACCENT if selected or node.id == _hover_id else UiTheme.TEXT_SECONDARY
+		var icon_w := _label_icon_width(node)
+		if icon_w > 0.0:
+			color = UiTheme.COMPONENT
+			Icons.draw(self, node.get_icon(), Rect2(r.position + Vector2(0, (r.size.y - FRAME_LABEL_SIZE) * 0.5), Vector2(FRAME_LABEL_SIZE, FRAME_LABEL_SIZE)), color)
+		draw_string(font, r.position + Vector2(icon_w, font.get_ascent(FRAME_LABEL_SIZE)), node.name, HORIZONTAL_ALIGNMENT_LEFT, maxf(r.size.x - icon_w, 1.0), FRAME_LABEL_SIZE, color, TextServer.JUSTIFICATION_NONE)
+
+
 ## Text is drawn in screen space at a font size close to its size on screen
 ## (FontLibrary.render_size), with a small scale making up the rest, so it is
 ## sharp at any zoom while glyphs land exactly where the layout puts them.
-## Inside a clipping frame, lines entirely outside the visible area are
-## skipped (lines that cross its edge are drawn whole for now).
+## Each run of one style is drawn with its own font, size and colour, then
+## underlines, strike lines and list markers. Inside a clipping frame, lines
+## entirely outside the visible area are skipped and lines that cross its
+## edge are cut glyph by glyph (for unrotated text in an unrotated frame;
+## otherwise they are drawn whole).
 func _draw_text(node: DesignNode, alpha: float, override := Color(0, 0, 0, 0), clip := PackedVector2Array()) -> void:
-	var color := override if override.a > 0.0 else _fade(node.fill, alpha)
-	if color.a <= 0.0 or node.text == "":
+	if node.text == "":
 		return
 	var layout := node.get_text_layout()
-	var screen_size := node.font_size * zoom
-	if screen_size < 0.5:
-		return
-	var raster := FontLibrary.render_size(screen_size)
-	# Document units -> drawing units: one doc unit is `zoom` screen pixels,
-	# and drawing units are screen pixels divided by `correction`.
-	var correction := screen_size / raster
-	var k := zoom / correction
-	# Drawing units -> screen: scale into document units, place the box,
-	# apply the layer's rotation and flips, then the view.
 	var view := Transform2D(0.0, Vector2(zoom, zoom), 0.0, pan)
-	var local := Transform2D(0.0, Vector2.ONE * (correction / zoom), 0.0, node.position)
-	draw_set_transform_matrix(view * node.get_transform() * local)
+	var to_doc := view * node.get_transform()
 	var clip_rect := Rect2()
+	var clip_known := false
 	if not clip.is_empty() and not node.is_transformed():
 		clip_rect = Rect2(clip[0], Vector2.ZERO)
 		for pt in clip:
 			clip_rect = clip_rect.expand(pt)
+		# Only an axis-aligned frame is cut exactly; a turned one is
+		# approximated by skipping lines outside its bounds.
+		clip_known = absf(_polygon_area(clip)) >= clip_rect.get_area() * 0.85
+	var raster_cache := {}
 	for line in layout.lines:
-		var t: String = line["text"]
-		if t.strip_edges() == "":
-			continue
-		if clip_rect.has_area():
-			var line_rect := Rect2(node.position + Vector2(float(line["x"]), float(line["top"])), Vector2(float(line["width"]), layout.line_height))
+		var line_rect := Rect2(node.position + Vector2(float(line["x"]) - float(line["indent"]), float(line["top"])),
+			Vector2(float(line["width"]) + float(line["indent"]), float(line["height"])))
+		var cut := Rect2()
+		if not clip.is_empty() and not node.is_transformed():
 			if not clip_rect.intersects(line_rect):
 				continue
-		var origin := Vector2(float(line["x"]), float(line["baseline"])) * k
+			if clip_known and not clip_rect.encloses(line_rect):
+				cut = clip_rect
+		var origin_y := float(line["baseline"])
 		var carets: PackedFloat32Array = line["carets"]
-		var per_char: bool = layout.letter_spacing != 0.0 or line["justify"] or t.contains("\t")
-		if not per_char:
-			draw_string(layout.font, origin, t, HORIZONTAL_ALIGNMENT_LEFT, -1, raster, color)
+		var t: String = line["text"]
+		for span in layout.draw_spans(line):
+			var st: Dictionary = layout.styles[span[2]]
+			var color := override if override.a > 0.0 else _fade(st["color"], alpha)
+			if color.a <= 0.0:
+				continue
+			var r := _text_raster(st, raster_cache)
+			if r.is_empty():
+				continue
+			var k: float = r["k"]
+			_ci.draw_set_transform_matrix(to_doc * Transform2D(0.0, Vector2.ONE / k, 0.0, node.position))
+			var dcut := Rect2((cut.position - node.position) * k, cut.size * k) if cut.has_area() else Rect2()
+			var f: Font = st["font"]
+			var a: int = span[0]
+			var b: int = span[1]
+			if not layout.needs_per_char(line, span[2]):
+				var at := Vector2(float(line["x"]) + carets[a], origin_y) * k
+				_draw_text_run(f, at, t.substr(a, b - a), r["raster"], color, dcut)
+				continue
+			for i in range(a, b):
+				var c := t[i]
+				if c != " " and c != "\t":
+					_draw_text_run(f, Vector2(float(line["x"]) + carets[i], origin_y) * k, c, r["raster"], color, dcut)
+		# Underlines, strike lines and the list marker.
+		var decorations: Array = line["decorations"]
+		var marker: Dictionary = line["marker"]
+		if decorations.is_empty() and marker.is_empty():
 			continue
-		for i in t.length():
-			var c := t[i]
-			if c != " " and c != "\t":
-				draw_char(layout.font, origin + Vector2(carets[i] * k, 0.0), c, raster, color)
+		_ci.draw_set_transform_matrix(to_doc)
+		for deco in decorations:
+			var st: Dictionary = layout.styles[deco[1]]
+			var color := override if override.a > 0.0 else _fade(st["color"], alpha)
+			var rect: Rect2 = deco[0]
+			rect.position += node.position
+			if cut.has_area():
+				rect = rect.intersection(cut)
+			if color.a > 0.0 and rect.has_area():
+				_ci.draw_rect(rect, color)
+		if not marker.is_empty():
+			var st: Dictionary = layout.styles[marker["style"]]
+			var color := override if override.a > 0.0 else _fade(st["color"], alpha)
+			var r := _text_raster(st, raster_cache)
+			if color.a > 0.0 and not r.is_empty():
+				var k: float = r["k"]
+				_ci.draw_set_transform_matrix(to_doc * Transform2D(0.0, Vector2.ONE / k, 0.0, node.position))
+				var dcut := Rect2((cut.position - node.position) * k, cut.size * k) if cut.has_area() else Rect2()
+				_draw_text_run(st["font"], Vector2(float(marker["x"]), origin_y) * k, marker["text"], r["raster"], color, dcut)
 	if outline_mode:
-		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+		_ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 	else:
-		draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
+		_ci.draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
 
 
-## A line with its start and end caps (see DesignNode.get_line_geometry).
-func _draw_line_node(node: DesignNode, color: Color, clip: PackedVector2Array) -> void:
-	var geo := node.get_line_geometry()
-	var lines: Array = [geo["shaft"]] + geo["strokes"]
-	for line: PackedVector2Array in lines:
-		var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
-		for piece: PackedVector2Array in pieces:
-			if piece.size() >= 2:
-				draw_polyline(piece, color, node.stroke_width, true)
-	for pts: PackedVector2Array in geo["fills"]:
-		var parts: Array = [pts] if clip.is_empty() else Geometry2D.intersect_polygons(pts, clip)
-		for part: PackedVector2Array in parts:
-			if part.size() >= 3:
-				draw_colored_polygon(part, color)
-				draw_polyline(_closed(part), color, 1.0 / zoom, true)
+## Raster size for a text style at the current zoom, and `k`, the number of
+## drawing units per document unit. Empty when the text is too small to see.
+func _text_raster(st: Dictionary, cache: Dictionary) -> Dictionary:
+	var fs: float = st["size"]
+	if cache.has(fs):
+		return cache[fs]
+	var screen_size := fs * zoom
+	var out := {}
+	if screen_size >= 0.5:
+		var raster := FontLibrary.render_size(screen_size)
+		# Document units -> drawing units: one doc unit is `zoom` screen
+		# pixels, and drawing units are screen pixels divided by the
+		# correction (screen size / raster size).
+		out = {"raster": raster, "k": zoom / (screen_size / raster)}
+	cache[fs] = out
+	return out
+
+
+## Draws `s` with its baseline starting at `at` (drawing units). With a
+## `cut` rectangle, only the parts of glyphs inside it are drawn.
+func _draw_text_run(f: Font, at: Vector2, s: String, raster: int, color: Color, cut: Rect2) -> void:
+	if not cut.has_area():
+		_ci.draw_string(f, at, s, HORIZONTAL_ALIGNMENT_LEFT, -1, raster, color)
+		return
+	var width := f.get_string_size(s, HORIZONTAL_ALIGNMENT_LEFT, -1, raster).x
+	var box := Rect2(at.x, at.y - f.get_ascent(raster), width, f.get_height(raster))
+	if cut.encloses(box):
+		_ci.draw_string(f, at, s, HORIZONTAL_ALIGNMENT_LEFT, -1, raster, color)
+		return
+	if not cut.intersects(box):
+		return
+	var ts := TextServerManager.get_primary_interface()
+	var shaped := ts.create_shaped_text()
+	ts.shaped_text_add_string(shaped, s, f.get_rids(), raster)
+	var pen := at
+	var size := Vector2i(raster, 0)
+	for g in ts.shaped_text_get_glyphs(shaped):
+		var rid: RID = g["font_rid"]
+		var index: int = g["index"]
+		for rep in int(g.get("repeat", 1)):
+			if rid.is_valid():
+				ts.font_render_glyph(rid, size, index)
+				if ts.font_get_glyph_texture_idx(rid, size, index) >= 0:
+					var tex := ts.font_get_glyph_texture_rid(rid, size, index)
+					var uv := ts.font_get_glyph_uv_rect(rid, size, index)
+					var dest := Rect2(pen + Vector2(g["offset"]) + ts.font_get_glyph_offset(rid, size, index), ts.font_get_glyph_size(rid, size, index))
+					var part := dest.intersection(cut)
+					if part.has_area() and dest.has_area():
+						var src := Rect2(uv.position + (part.position - dest.position) / dest.size * uv.size, part.size / dest.size * uv.size)
+						RenderingServer.canvas_item_add_texture_rect_region(_ci.get_canvas_item(), part, tex, src, color)
+			pen.x += float(g["advance"])
+	ts.free_rid(shaped)
+
+
+static func _polygon_area(pts: PackedVector2Array) -> float:
+	var area := 0.0
+	for i in pts.size():
+		var a := pts[i]
+		var b := pts[(i + 1) % pts.size()]
+		area += a.x * b.y - b.x * a.y
+	return area * 0.5
+
 
 
 static func _fade(c: Color, alpha: float) -> Color:
@@ -1499,18 +1870,23 @@ func _draw_overlay() -> void:
 	if path_tools.is_active():
 		path_tools.draw_overlay()
 		return
-	if _hover_id != "" and _drag == Drag.NONE and not state.is_selected(_hover_id):
+	var measured := get_measure_target()
+	if measured:
+		_draw_outline(measured, GUIDE_COLOR, 1.0)
+	elif _hover_id != "" and _drag == Drag.NONE and not state.is_selected(_hover_id):
 		var hovered := state.document.get_node_by_id(_hover_id)
 		if hovered and hovered.visible:
-			_draw_outline(hovered, ACCENT, 2.0)
+			_draw_outline(hovered, _outline_color(hovered), 2.0)
 	var moving := (_drag == Drag.MOVE or _drag == Drag.ROTATE) and _drag_active
 	if _drag == Drag.MOVE and _drag_active and _drop_target_id != "":
 		var target := state.document.get_node_by_id(_drop_target_id)
 		if target:
 			_draw_outline(target, ACCENT, 1.0)
+	if _drag == Drag.MOVE and _drag_active and _flow_target_id != "":
+		_draw_flow_indicator()
 	for node in state.get_selected_nodes():
 		if node.visible:
-			_draw_outline(node, ACCENT, 1.0)
+			_draw_outline(node, _outline_color(node), 1.0)
 	var ids := state.get_editable_ids()
 	if not ids.is_empty() and _crop_id == "":
 		var bounds := state.get_selection_bounds()
@@ -1534,10 +1910,152 @@ func _draw_overlay() -> void:
 	if _drag == Drag.MARQUEE and _drag_active:
 		draw_rect(_marquee_rect, Color(ACCENT, 0.08))
 		draw_rect(_marquee_rect, ACCENT, false, 1.0)
+	if _drag_active:
+		_draw_guides()
+	if measured:
+		_draw_measure(state.get_selection_bounds(false), measured.get_bounds())
 	if _crop_id != "":
 		_draw_crop_overlay()
 	if state.tool == AppState.Tool.IMAGE and not state.pending_images.is_empty() and _drag == Drag.NONE:
 		_draw_place_preview()
+
+
+## A bar across the auto layout frame where dragged layers will land.
+func _draw_flow_indicator() -> void:
+	var frame := state.document.get_node_by_id(_flow_target_id)
+	if frame == null:
+		return
+	var dragged := {}
+	for id in _roots:
+		dragged[id] = true
+	var others := state.document.get_flow_children(frame).filter(func(n): return not dragged.has(n.id))
+	var a := 0 if frame.is_horizontal_layout() else 1
+	var c := 1 - a
+	var at: float
+	var span: Rect2
+	if others.is_empty():
+		span = frame.get_rect()
+		at = span.position[a] + (frame.padding_left if a == 0 else frame.padding_top)
+	elif _flow_index < others.size():
+		span = others[_flow_index].get_bounds()
+		var prev_end: float = others[_flow_index - 1].get_bounds().end[a] if _flow_index > 0 else span.position[a] - frame.layout_gap
+		at = (prev_end + span.position[a]) * 0.5 if prev_end <= span.position[a] else span.position[a]
+	else:
+		span = others[others.size() - 1].get_bounds()
+		at = span.end[a] + frame.layout_gap * 0.5
+	var p0 := Vector2.ZERO
+	var p1 := Vector2.ZERO
+	p0[a] = at
+	p1[a] = at
+	p0[c] = span.position[c]
+	p1[c] = span.end[c]
+	draw_line(world_to_screen(p0), world_to_screen(p1), ACCENT, 2.0)
+
+
+# --- Smart guides -----------------------------------------------------------
+
+## While Alt is held with a selection: the layer under the pointer to measure
+## to, or else the frame the pointer is in (so distances to a parent frame's
+## edges show anywhere inside it). Null when not measuring.
+func get_measure_target() -> DesignNode:
+	if not _alt_held or _drag != Drag.NONE or state.selection.is_empty() or state.tool != AppState.Tool.MOVE:
+		return null
+	var node: DesignNode = null
+	if _hover_id != "" and not state.is_selected(_hover_id):
+		node = state.document.get_node_by_id(_hover_id)
+	if node == null:
+		var skip := {}
+		for id in state.selection:
+			skip[id] = true
+		node = state.frame_at(screen_to_world(_hover_pos), skip)
+	if node == null or state.is_selected(node.id) or not state.document.is_effectively_visible(node):
+		return null
+	return node
+
+## A screen coordinate in the middle of a device pixel, so 1 px lines are crisp.
+static func _crisp(v: float) -> float:
+	return floorf(v) + 0.5
+
+
+func _draw_guides() -> void:
+	draw_guide_lines(_guides)
+	for h in _spacing:
+		_draw_gap(h)
+
+
+## Draws alignment guides in the shape Snapping.guides_for_rect() returns.
+## The pen and point editing draw theirs through this too.
+func draw_guide_lines(guides: Array) -> void:
+	for g in guides:
+		var axis: int = g["axis"]
+		var a := Vector2.ZERO
+		var b := Vector2.ZERO
+		a[axis] = g["value"]
+		b[axis] = g["value"]
+		a[1 - axis] = g["from"]
+		b[1 - axis] = g["to"]
+		a = world_to_screen(a)
+		b = world_to_screen(b)
+		a[axis] = _crisp(a[axis])
+		b[axis] = _crisp(b[axis])
+		draw_line(a, b, GUIDE_COLOR, 1.0)
+		for m in g["marks"]:
+			var p := world_to_screen(m)
+			p[axis] = a[axis]
+			_draw_cross(p)
+
+
+func _draw_cross(p: Vector2) -> void:
+	var r := 3.0
+	draw_line(p + Vector2(-r, -r), p + Vector2(r, r), GUIDE_COLOR, 1.0, true)
+	draw_line(p + Vector2(-r, r), p + Vector2(r, -r), GUIDE_COLOR, 1.0, true)
+
+
+## An equal-spacing hint: the gap shaded, a line across it with end ticks and
+## its size in a label.
+func _draw_gap(h: Dictionary) -> void:
+	var axis: int = h["axis"]
+	var a := Vector2.ZERO
+	var b := Vector2.ZERO
+	a[axis] = h["from"]
+	b[axis] = h["to"]
+	a[1 - axis] = h["at"]
+	b[1 - axis] = h["at"]
+	a = world_to_screen(a)
+	b = world_to_screen(b)
+	a[1 - axis] = _crisp(a[1 - axis])
+	b[1 - axis] = _crisp(b[1 - axis])
+	var tick := Vector2.ZERO
+	tick[1 - axis] = 4.0
+	draw_line(a, b, GUIDE_COLOR, 1.0)
+	draw_line(a - tick, a + tick, GUIDE_COLOR, 1.0)
+	draw_line(b - tick, b + tick, GUIDE_COLOR, 1.0)
+	_draw_pill((a + b) * 0.5, NumberField.format_number(float(h["value"]), 1), GUIDE_COLOR)
+
+
+## Alt over another layer: distances from the selection to it.
+func _draw_measure(sel: Rect2, other: Rect2) -> void:
+	var m := Snapping.measure(sel, other)
+	for e in m["extensions"]:
+		draw_dashed_line(world_to_screen(e[0]), world_to_screen(e[1]), GUIDE_COLOR, 1.0, 4.0)
+	for line in m["lines"]:
+		var a := world_to_screen(line["from"])
+		var b := world_to_screen(line["to"])
+		var axis := 0 if absf(b.x - a.x) >= absf(b.y - a.y) else 1
+		a[1 - axis] = _crisp(a[1 - axis])
+		b[1 - axis] = _crisp(b[1 - axis])
+		draw_line(a, b, GUIDE_COLOR, 1.0)
+		_draw_pill((a + b) * 0.5, NumberField.format_number(float(line["value"]), 1), GUIDE_COLOR)
+
+
+func _draw_pill(center: Vector2, text: String, color: Color) -> void:
+	var font := get_theme_default_font()
+	var fs := 11
+	var text_size := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs)
+	var box_size := text_size + Vector2(8, 4)
+	var box := Rect2((center - box_size * 0.5).round(), box_size)
+	draw_style_box(UiTheme.box(color, 3, 0, 0), box)
+	draw_string(font, box.position + Vector2(4, 2 + font.get_ascent(fs)), text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Color.WHITE)
 
 
 func _draw_text_session() -> void:
@@ -1559,7 +2077,8 @@ func _draw_text_session() -> void:
 			to_screen.call(r.end), to_screen.call(Vector2(r.position.x, r.end.y))]), TEXT_SELECTION)
 	if _caret_on and not text_session.has_selection():
 		var c := layout.caret_rect(text_session.caret)
-		var caret_color := Color(node.fill, 1.0) if node.fill.a > 0.0 else UiTheme.TEXT
+		var caret_fill: Color = layout.styles[layout.style_at_caret(text_session.caret)]["color"]
+		var caret_color := Color(caret_fill, 1.0) if caret_fill.a > 0.0 else UiTheme.TEXT
 		var top: Vector2 = to_screen.call(c.position)
 		var bottom: Vector2 = to_screen.call(c.position + Vector2(0, c.size.y))
 		if not node.is_transformed():
@@ -1581,19 +2100,19 @@ func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
 			for k in polys.size():
 				lines.append(_closed(xf * polys[k]) if ranges[k][2] else xf * polys[k])
 		if lines.is_empty():
-			draw_rect(_bounds_to_screen(node.get_bounds()), color, false, width)
+			_ci.draw_rect(_bounds_to_screen(node.get_bounds()), color, false, width)
 		for line: PackedVector2Array in lines:
 			var screen_pts := PackedVector2Array()
 			for p in line:
 				screen_pts.append(world_to_screen(p))
 			if screen_pts.size() >= 2:
-				draw_polyline(screen_pts, color, width, true)
+				_ci.draw_polyline(screen_pts, color, width, true)
 		return
 	if node.is_container():
-		draw_rect(_bounds_to_screen(node.get_bounds()), color, false, width)
+		_ci.draw_rect(_bounds_to_screen(node.get_bounds()), color, false, width)
 		return
 	if node.type == DesignNode.TYPE_LINE:
-		draw_line(world_to_screen(node.position), world_to_screen(node.get_end()), color, width, true)
+		_ci.draw_line(world_to_screen(node.position), world_to_screen(node.get_end()), color, width, true)
 		return
 	var pts := node.get_outline()
 	if pts.size() < 2:
@@ -1603,7 +2122,7 @@ func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
 		screen_pts.append(world_to_screen(p))
 	if not (node.is_vector() and not node.path_closed):
 		screen_pts.append(screen_pts[0])
-	draw_polyline(screen_pts, color, width, true)
+	_ci.draw_polyline(screen_pts, color, width, true)
 
 
 func _rotation_text() -> String:
@@ -1685,26 +2204,6 @@ func _draw_rulers() -> void:
 
 # --- Images -----------------------------------------------------------------
 
-func _draw_image_fill(node: DesignNode, outline: PackedVector2Array, alpha: float) -> void:
-	var doc := state.document
-	var tile := node.image_mode == ImagePaint.MODE_TILE
-	var tex := doc.get_image_texture(node.fill_image, tile)
-	var paint_alpha := node.fill.a * alpha
-	if tex == null:
-		# Missing image: a neutral placeholder so the layer stays visible.
-		draw_colored_polygon(outline, Color(0.85, 0.85, 0.85, paint_alpha))
-		return
-	# The image is laid out in the layer's own unrotated box, then turned and
-	# flipped with the layer.
-	var xf := node.get_transform()
-	var local := xf.affine_inverse() * outline
-	var shown := _image_shown_rect(node)
-	var colors := PackedColorArray([Color(1, 1, 1, paint_alpha)])
-	for part in ImagePaint.fill_polygons(local, shown, node.image_mode, node.image_rotation):
-		draw_polygon(xf * part[0], colors, part[1], tex)
-
-
-## Where the node's whole image sits, in the layer's unrotated box space.
 func _image_shown_rect(node: DesignNode) -> Rect2:
 	var isz := state.document.get_image_size(node.fill_image)
 	return ImagePaint.image_rect(node.get_rect(), isz, node.image_mode, node.image_rotation, node.image_scale, node.image_crop)
@@ -1722,6 +2221,19 @@ func _layer_rect_to_screen(node: DesignNode, r: Rect2) -> PackedVector2Array:
 ## A screen point in the layer's unrotated box space.
 func _screen_to_layer(node: DesignNode, screen: Vector2) -> Vector2:
 	return node.get_transform().affine_inverse() * screen_to_world(screen)
+
+
+# --- Dropping components from the Assets panel --------------------------------
+
+func _can_drop_data(_at_position: Vector2, data: Variant) -> bool:
+	return data is Dictionary and data.get("type") == "design_component"
+
+
+func _drop_data(at_position: Vector2, data: Variant) -> void:
+	var world := screen_to_world(at_position).round()
+	var frame := state.frame_at(world)
+	state.create_instance(str(data.get("id", "")), world, frame.id if frame else "")
+	grab_focus()
 
 
 ## Screen position for dropping or pasting: the pointer if it is over the
@@ -1925,7 +2437,7 @@ func _draw_crop_ghost() -> void:
 	var uvs := PackedVector2Array()
 	for p in quad:
 		uvs.append(ImagePaint.uv_at(p, r, node.image_rotation))
-	draw_polygon(node.get_transform() * quad, PackedColorArray([Color(1, 1, 1, CROP_GHOST_ALPHA)]), uvs, tex)
+	_ci.draw_polygon(node.get_transform() * quad, PackedColorArray([Color(1, 1, 1, CROP_GHOST_ALPHA)]), uvs, tex)
 	var a := clampf(node.opacity, 0.0, 1.0)
 	_draw_fill(node, a, PackedVector2Array())
 	_draw_stroke(node, a, PackedVector2Array())

@@ -1,0 +1,262 @@
+class_name CanvasContent
+extends RefCounted
+## Draws the document for a CanvasView, behind the canvas's own overlays.
+##
+## Layers that use the Normal (or Pass through) blend mode are drawn
+## together on one surface. A layer, fill or stroke with any other blend mode
+## gets a surface of its own with a blend shader, preceded by a copy of
+## everything drawn so far, which the shader blends against. The surfaces are
+## children of the canvas drawn behind it, so selection outlines, handles and
+## rulers, which the canvas draws itself, stay on top.
+
+const BLEND_SHADER := """
+shader_type canvas_item;
+uniform int mode = 2;
+uniform sampler2D screen_tex : hint_screen_texture, filter_nearest;
+
+float lum(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }
+vec3 clip_color(vec3 c) {
+	float l = lum(c);
+	float n = min(min(c.r, c.g), c.b);
+	float x = max(max(c.r, c.g), c.b);
+	if (n < 0.0) { c = l + (c - l) * l / max(l - n, 1e-5); }
+	if (x > 1.0) { c = l + (c - l) * (1.0 - l) / max(x - l, 1e-5); }
+	return c;
+}
+vec3 set_lum(vec3 c, float l) { return clip_color(c + (l - lum(c))); }
+float sat(vec3 c) { return max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b); }
+vec3 set_sat(vec3 c, float s) {
+	float mx = max(max(c.r, c.g), c.b);
+	float mn = min(min(c.r, c.g), c.b);
+	return mx > mn ? (c - mn) * s / (mx - mn) : vec3(0.0);
+}
+float burn(float b, float s) {
+	if (b >= 1.0) { return 1.0; }
+	if (s <= 0.0) { return 0.0; }
+	return 1.0 - min(1.0, (1.0 - b) / s);
+}
+float dodge(float b, float s) {
+	if (b <= 0.0) { return 0.0; }
+	if (s >= 1.0) { return 1.0; }
+	return min(1.0, b / (1.0 - s));
+}
+float hard(float b, float s) {
+	return s <= 0.5 ? b * 2.0 * s : b + (2.0 * s - 1.0) - b * (2.0 * s - 1.0);
+}
+float soft(float b, float s) {
+	if (s <= 0.5) { return b - (1.0 - 2.0 * s) * b * (1.0 - b); }
+	float d = b <= 0.25 ? ((16.0 * b - 12.0) * b + 4.0) * b : sqrt(b);
+	return b + (2.0 * s - 1.0) * (d - b);
+}
+vec3 blend(vec3 b, vec3 s) {
+	switch (mode) {
+		case 1: return min(b, s);
+		case 2: return b * s;
+		case 3: return max(vec3(0.0), b + s - 1.0);
+		case 4: return vec3(burn(b.r, s.r), burn(b.g, s.g), burn(b.b, s.b));
+		case 5: return max(b, s);
+		case 6: return b + s - b * s;
+		case 7: return min(vec3(1.0), b + s);
+		case 8: return vec3(dodge(b.r, s.r), dodge(b.g, s.g), dodge(b.b, s.b));
+		case 9: return vec3(hard(s.r, b.r), hard(s.g, b.g), hard(s.b, b.b));
+		case 10: return vec3(soft(b.r, s.r), soft(b.g, s.g), soft(b.b, s.b));
+		case 11: return vec3(hard(b.r, s.r), hard(b.g, s.g), hard(b.b, s.b));
+		case 12: return abs(b - s);
+		case 13: return b + s - 2.0 * b * s;
+		case 14: return set_lum(set_sat(s, sat(b)), lum(b));
+		case 15: return set_lum(set_sat(b, sat(s)), lum(b));
+		case 16: return set_lum(s, lum(b));
+		case 17: return set_lum(b, lum(s));
+	}
+	return s;
+}
+void fragment() {
+	vec4 src = COLOR;
+	vec3 back = texture(screen_tex, SCREEN_UV).rgb;
+	COLOR = vec4(clamp(blend(back, src.rgb), 0.0, 1.0), src.a);
+}
+"""
+
+static var _shader: Shader
+static var _materials := {}
+
+var canvas: CanvasView
+var _surfaces: Array[Control] = []
+var _copies: Array[Node] = []
+var _signature := ""
+var _plan: Array = []
+
+
+func _init(p_canvas: CanvasView) -> void:
+	canvas = p_canvas
+
+
+static func blend_material(blend: String) -> ShaderMaterial:
+	if not Paint.needs_blending(blend):
+		return null
+	if _materials.has(blend):
+		return _materials[blend]
+	if _shader == null:
+		_shader = Shader.new()
+		_shader.code = BLEND_SHADER
+	var m := ShaderMaterial.new()
+	m.shader = _shader
+	m.set_shader_parameter("mode", Paint.BLEND_IDS[blend])
+	_materials[blend] = m
+	return m
+
+
+## Flattens the current page into draw operations, back to front, the way
+## layers paint: frames before their children (clipped to the frame when it
+## clips content) and frame strokes after them. Each operation is
+## {"node", "part": "fills" | "strokes" | "text" | "outline", "index": the
+## fill to draw or -1 for all, "alpha": opacity inherited from containers,
+## "clip": polygon to clip to or empty, "blend": blend mode to draw with}.
+## With `effects`, a layer that has effects becomes one "effects" operation
+## (which also carries "child_map") that EffectsRenderer draws whole.
+static func collect(document: DesignDocument, outline_mode := false, effects: EffectsRenderer = null) -> Array:
+	var ops := []
+	if outline_mode:
+		for node in document.nodes:
+			if not node.fits_children() and document.is_effectively_visible(node):
+				ops.append(_op(node, "outline", -1, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL))
+		return ops
+	var child_map := document.get_child_map()
+	for node in child_map.get("", []):
+		collect_tree(node, child_map, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL, ops, effects)
+	return ops
+
+
+static func _op(node: DesignNode, part: String, index: int, alpha: float, clip: PackedVector2Array, blend: String) -> Dictionary:
+	return {"node": node, "part": part, "index": index, "alpha": alpha, "clip": clip, "blend": blend}
+
+
+## A container with a blend mode other than Pass through blends its
+## contents with that mode, one layer at a time (close to blending the
+## composited group, and exact for a single child).
+## Pass own_effects = false to draw `node` itself without its effects (its
+## children keep theirs).
+static func collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array, inherited: String, ops: Array, effects: EffectsRenderer = null, own_effects := true) -> void:
+	if not node.visible:
+		return
+	var blend := node.blend_mode if Paint.needs_blending(node.blend_mode) else inherited
+	if own_effects and effects and effects.handles(node):
+		var op := _op(node, "effects", -1, alpha, clip, blend)
+		op["child_map"] = child_map
+		ops.append(op)
+		return
+	var a := alpha * clampf(node.opacity, 0.0, 1.0)
+	if node.is_group():
+		for child in child_map.get(node.id, []):
+			collect_tree(child, child_map, a, clip, blend, ops, effects)
+		return
+	if node.type == DesignNode.TYPE_TEXT:
+		ops.append(_op(node, "text", -1, a, clip, blend))
+		return
+	_collect_fills(node, a, clip, blend, ops)
+	if not node.is_frame():
+		if node.has_visible_stroke():
+			ops.append(_op(node, "strokes", -1, a, clip, blend))
+		return
+	var inner := clip
+	if node.clip_content:
+		var outline := node.get_outline()
+		if clip.is_empty():
+			inner = outline
+		else:
+			var parts := Geometry2D.intersect_polygons(outline, clip)
+			inner = parts[0] if not parts.is_empty() else PackedVector2Array()
+	if not (node.clip_content and inner.is_empty()):
+		for child in child_map.get(node.id, []):
+			collect_tree(child, child_map, a, inner, blend, ops, effects)
+	# Frame strokes sit on top of the frame's contents.
+	if node.has_visible_stroke():
+		ops.append(_op(node, "strokes", -1, a, clip, blend))
+
+
+static func _collect_fills(node: DesignNode, alpha: float, clip: PackedVector2Array, blend: String, ops: Array) -> void:
+	if node.type == DesignNode.TYPE_LINE or not node.has_fill():
+		return
+	var split := Paint.needs_blending(blend) or node.fills.any(func(p): return Paint.is_visible(p) and Paint.needs_blending(p.get("blend", "")))
+	if not split:
+		ops.append(_op(node, "fills", -1, alpha, clip, blend))
+		return
+	for i in node.fills.size():
+		var paint: Dictionary = node.fills[i]
+		if Paint.is_visible(paint):
+			var b: String = paint.get("blend", Paint.BLEND_NORMAL)
+			ops.append(_op(node, "fills", i, alpha, clip, b if Paint.needs_blending(b) else blend))
+
+
+## Groups operations into surfaces: [{"blend": String, "items": [op...]}].
+## Runs of normal operations share a surface; each blended operation gets
+## one of its own, since it blends against everything drawn before it.
+static func plan(ops: Array) -> Array:
+	var out := [{"blend": Paint.BLEND_NORMAL, "items": []}]
+	for op in ops:
+		var blend: String = op["blend"] if Paint.needs_blending(op["blend"]) else Paint.BLEND_NORMAL
+		var last: Dictionary = out[out.size() - 1]
+		if last["blend"] != blend or Paint.needs_blending(blend):
+			out.append({"blend": blend, "items": [op]})
+		else:
+			last["items"].append(op)
+	return out
+
+
+## Re-plans the surfaces and asks each one to redraw. Called from the
+## canvas's own _draw().
+func update() -> void:
+	_plan = plan(collect(canvas.state.document, canvas.outline_mode, canvas.effects))
+	canvas.effects.begin_frame()
+	var signature := ""
+	for seg in _plan:
+		signature += seg["blend"] + ","
+	if signature != _signature:
+		_rebuild()
+		_signature = signature
+	for s in _surfaces:
+		s.size = canvas.size
+		s.queue_redraw()
+
+
+func get_surface_count() -> int:
+	return _surfaces.size()
+
+
+func _rebuild() -> void:
+	for s in _surfaces:
+		s.queue_free()
+	for c in _copies:
+		c.queue_free()
+	_surfaces.clear()
+	_copies.clear()
+	for i in _plan.size():
+		var blend: String = _plan[i]["blend"]
+		if Paint.needs_blending(blend):
+			var copy := BackBufferCopy.new()
+			copy.copy_mode = BackBufferCopy.COPY_MODE_VIEWPORT
+			copy.show_behind_parent = true
+			canvas.add_child(copy, false, Node.INTERNAL_MODE_FRONT)
+			canvas.move_child(copy, -1)
+			_copies.append(copy)
+		var surface := Control.new()
+		surface.name = "ContentSurface%d" % i
+		surface.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		surface.show_behind_parent = true
+		surface.material = blend_material(blend)
+		surface.draw.connect(_draw_surface.bind(surface, i))
+		canvas.add_child(surface, false, Node.INTERNAL_MODE_FRONT)
+		canvas.move_child(surface, -1)
+		_surfaces.append(surface)
+
+
+func _draw_surface(surface: Control, index: int) -> void:
+	if index >= _plan.size():
+		return
+	if index == 0:
+		surface.draw_rect(Rect2(Vector2.ZERO, canvas.size), canvas.state.document.background)
+	var last := index == _plan.size() - 1
+	canvas.draw_ops(surface, _plan[index]["items"], last)
+	if last:
+		# Effect chains not drawn this frame are freed once every surface drew.
+		canvas.effects.end_frame()

@@ -15,6 +15,7 @@ var state: AppState
 var canvas: CanvasView
 var layers: LayersPanel
 var pages: PagesPanel
+var assets: AssetsPanel
 var properties: PropertiesPanel
 ## Runs a command by name (set by the window, which also handles app-level
 ## commands such as opening files and switching tabs).
@@ -28,6 +29,8 @@ var _rail: Control
 var _rail_sep: Control
 var _rail_layers: ToolbarButton
 var _rail_find: ToolbarButton
+var _rail_assets: ToolbarButton
+var _file_sections: Array = []
 var _left_panel: Control
 var _left_sep: Control
 var _left_splitter: PanelSplitter
@@ -144,6 +147,10 @@ func run_command(command: String) -> void:
 			state.boolean_selected(command.trim_prefix("boolean_"))
 		"flatten":
 			state.flatten_selected()
+		"add_auto_layout":
+			state.add_auto_layout()
+		"remove_auto_layout":
+			state.remove_auto_layout()
 		"select_children":
 			var picked := state.get_selected_nodes()
 			if picked.size() == 1 and picked[0].type == DesignNode.TYPE_TEXT:
@@ -156,6 +163,18 @@ func run_command(command: String) -> void:
 			state.set_tool(AppState.Tool.FRAME)
 		"find":
 			_show_left("find")
+		"assets":
+			_show_left("assets")
+		"create_component":
+			state.create_component()
+		"create_multiple_components":
+			state.create_multiple_components()
+		"detach_instance":
+			state.detach_selected()
+		"reset_overrides":
+			state.reset_selected_overrides()
+		"go_to_main":
+			go_to_main_component()
 		"zoom_in":
 			canvas.zoom_in()
 		"zoom_out":
@@ -178,6 +197,12 @@ func run_command(command: String) -> void:
 			_update_view_menu()
 		"toggle_pixel_grid":
 			canvas.show_pixel_grid = not canvas.show_pixel_grid
+			_update_view_menu()
+		"toggle_snap_pixel":
+			canvas.snap_to_pixel_grid = not canvas.snap_to_pixel_grid
+			_update_view_menu()
+		"toggle_snap_objects":
+			canvas.snap_to_objects = not canvas.snap_to_objects
 			_update_view_menu()
 		"toggle_minimize":
 			set_minimized(not minimized)
@@ -234,6 +259,14 @@ func run_command(command: String) -> void:
 			properties.toggle_bold()
 		"text_italic":
 			properties.toggle_italic()
+		"text_underline":
+			properties.toggle_decoration(TextStyles.DECORATION_UNDERLINE)
+		"text_strikethrough":
+			properties.toggle_decoration(TextStyles.DECORATION_STRIKETHROUGH)
+		"text_bullet_list":
+			properties.toggle_list(TextStyles.LIST_BULLET)
+		"text_number_list":
+			properties.toggle_list(TextStyles.LIST_NUMBER)
 		"text_bigger":
 			properties.step_font_size(1)
 		"text_smaller":
@@ -305,6 +338,10 @@ func _build() -> void:
 	_rail_find.soft_active = true
 	_rail_find.pressed.connect(func(): _rail_pressed("find"))
 	rail_box.add_child(_rail_find)
+	_rail_assets = ToolbarButton.new("assets", "Assets")
+	_rail_assets.soft_active = true
+	_rail_assets.pressed.connect(func(): _rail_pressed("assets"))
+	rail_box.add_child(_rail_assets)
 	_rail_sep = VSeparator.new()
 	body.add_child(_rail_sep)
 
@@ -320,10 +357,16 @@ func _build() -> void:
 	left_box.add_child(HSeparator.new())
 	pages = PagesPanel.new()
 	left_box.add_child(pages)
-	left_box.add_child(HSeparator.new())
+	var pages_sep := HSeparator.new()
+	left_box.add_child(pages_sep)
 	layers = LayersPanel.new()
 	layers.size_flags_vertical = SIZE_EXPAND_FILL
 	left_box.add_child(layers)
+	_file_sections = [pages, pages_sep, layers]
+	assets = AssetsPanel.new()
+	assets.size_flags_vertical = SIZE_EXPAND_FILL
+	assets.visible = false
+	left_box.add_child(assets)
 	_left_sep = VSeparator.new()
 	body.add_child(_left_sep)
 
@@ -378,7 +421,16 @@ func _build() -> void:
 	canvas.context_menu_requested.connect(_show_context_menu)
 	layers.setup(state)
 	pages.setup(state)
+	assets.setup(state)
+	assets.insert_handler = func(id): state.create_instance(id, canvas.get_view_center())
+	assets.go_to_handler = func(id):
+		var page := state.document.find_page_of(id)
+		if page:
+			state.switch_page(page.id)
+			state.set_selection([id])
+			canvas.zoom_to_selection()
 	properties.setup(state)
+	properties.go_to_main_requested.connect(go_to_main_component)
 	properties.export_section.export_requested.connect(func(t): export_requested.emit(t))
 	properties.crop_requested.connect(canvas.begin_crop_edit)
 
@@ -401,9 +453,9 @@ func _main_menu() -> PopupMenu:
 	for entry in [
 		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "export", "-", "close_tab", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find"]],
-		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_minimize", "toggle_ui"]],
-		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_bigger", "text_smaller"]],
-		["Object", ["frame_selection", "group", "ungroup", "-", "boolean_union", "boolean_subtract", "boolean_intersect", "boolean_exclude", "flatten", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
+		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui"]],
+		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_underline", "text_strikethrough", "-", "text_bullet_list", "text_number_list", "-", "text_bigger", "text_smaller"]],
+		["Object", ["frame_selection", "group", "ungroup", "-", "boolean_union", "boolean_subtract", "boolean_intersect", "boolean_exclude", "flatten", "-", "create_component", "create_multiple_components", "go_to_main", "reset_overrides", "detach_instance", "-", "add_auto_layout", "remove_auto_layout", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
 	]:
 		menu.add_submenu_node_item(entry[0], Commands.make_menu(entry[1], _send))
 	menu.add_separator()
@@ -504,8 +556,8 @@ func _build_right_header() -> Control:
 func _update_view_menu() -> void:
 	if _view_menu == null:
 		return
-	Commands.fill_menu(_view_menu, ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "-", "zoom_50", "zoom_100", "zoom_200", "-", "toggle_pixel_grid", "toggle_rulers", "toggle_outlines"])
-	var checks := {"toggle_pixel_grid": canvas.show_pixel_grid if canvas else true, "toggle_rulers": canvas.show_rulers if canvas else false, "toggle_outlines": canvas.outline_mode if canvas else false}
+	Commands.fill_menu(_view_menu, ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "-", "zoom_50", "zoom_100", "zoom_200", "-", "toggle_pixel_grid", "toggle_rulers", "toggle_outlines", "-", "toggle_snap_pixel", "toggle_snap_objects"])
+	var checks := {"toggle_snap_pixel": canvas.snap_to_pixel_grid if canvas else true, "toggle_snap_objects": canvas.snap_to_objects if canvas else true, "toggle_pixel_grid": canvas.show_pixel_grid if canvas else true, "toggle_rulers": canvas.show_rulers if canvas else false, "toggle_outlines": canvas.outline_mode if canvas else false}
 	for i in _view_menu.item_count:
 		var c = _view_menu.get_item_metadata(i)
 		if c is String and checks.has(c):
@@ -616,6 +668,21 @@ func _show_context_menu(screen_position: Vector2) -> void:
 		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "frame_selection", "group"]
 		if state.get_selected_nodes().any(func(n): return n.is_container()):
 			items.append("ungroup")
+		items.append("add_auto_layout")
+		if state.get_selected_nodes().any(func(n): return n.has_auto_layout()):
+			items.append("remove_auto_layout")
+		var selected := state.get_selected_nodes()
+		var linked := []
+		if state.can_create_component():
+			linked.append("create_component")
+		if selected.size() == 1 and state.get_main_component(selected[0]) != null and selected[0].is_instance():
+			linked.append("go_to_main")
+		if selected.any(func(n): return state.has_overrides(n.id) and (n.is_instance() or state.document.is_inside_instance(n.id))):
+			linked.append("reset_overrides")
+		if selected.any(func(n): return n.is_instance() and not state.document.is_inside_instance(n.id)):
+			linked.append("detach_instance")
+		if not linked.is_empty():
+			items += ["-"] + linked
 		items.append("-")
 		if state.can_boolean():
 			items += ["boolean_union", "boolean_subtract", "boolean_intersect", "boolean_exclude"]
@@ -653,6 +720,13 @@ func _show_left(mode: String) -> void:
 	_update_panels()
 
 
+## Selects the main component of the selected instance (opening its page)
+## and brings it into view.
+func go_to_main_component() -> void:
+	if state.go_to_main_component():
+		canvas.zoom_to_selection()
+
+
 func set_minimized(on: bool) -> void:
 	minimized = on
 	_update_panels()
@@ -676,6 +750,10 @@ func _update_panels() -> void:
 	_toolbar.visible = not ui_hidden
 	_rail_layers.active = docked and not _left_collapsed and _left_mode == "layers"
 	_rail_find.active = docked and not _left_collapsed and _left_mode == "find"
+	_rail_assets.active = docked and not _left_collapsed and _left_mode == "assets"
+	for section in _file_sections:
+		section.visible = _left_mode != "assets"
+	assets.visible = _left_mode == "assets"
 
 
 func _update_tool_buttons() -> void:

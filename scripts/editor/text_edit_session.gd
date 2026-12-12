@@ -8,6 +8,13 @@ extends RefCounted
 ## undo step when the session ends: "Add text" for a layer made with the
 ## text tool, "Edit text" for an existing one. A layer left empty is removed
 ## (a new one leaves no trace in the history).
+##
+## Styles follow the text: typed text takes the style of the character
+## before the caret (or of the text it replaces). Style changes from the
+## design panel or shortcuts apply to the selected characters; with only a
+## caret they become the style of what is typed next (`typing_style`), and
+## list styles apply to the caret's paragraph. They are part of this
+## session's undo history and of its one step in the editor's.
 
 signal changed
 
@@ -25,6 +32,8 @@ var _redo: Array = []
 var _last_edit_kind := ""
 ## Remembered x for moving up and down through lines of different length.
 var _goal_x := NAN
+## Style overrides for the next typed text (cleared when the caret moves).
+var typing_style := {}
 
 
 func _init(p_state: AppState, id: String, new_layer: bool) -> void:
@@ -61,10 +70,12 @@ func set_caret(index: int, extend := false) -> void:
 	if not extend:
 		anchor = caret
 	_goal_x = NAN
+	typing_style = {}
 	changed.emit()
 
 
 func select_all() -> void:
+	typing_style = {}
 	anchor = 0
 	caret = get_text().length()
 	changed.emit()
@@ -72,6 +83,7 @@ func select_all() -> void:
 
 func select_range(from: int, to: int) -> void:
 	var n := get_text().length()
+	typing_style = {}
 	anchor = clampi(from, 0, n)
 	caret = clampi(to, 0, n)
 	changed.emit()
@@ -98,13 +110,18 @@ func select_word_at(index: int) -> void:
 
 func insert(s: String, kind := "type") -> void:
 	var r := selection_range()
-	var t := get_text()
+	var node := get_node()
+	if node == null:
+		return
+	var ov := TextStyles.at(node.style_runs, r.x) if has_selection() else node.typing_overrides(r.x)
+	if not typing_style.is_empty():
+		ov = TextStyles.merge_overrides(ov, typing_style, node.base_text_style())
 	if has_selection():
 		_record("replace")
 		_last_edit_kind = kind # Typing after replacing joins the same step.
 	else:
 		_record(kind)
-	_set_text(t.substr(0, r.x) + s + t.substr(r.y))
+	_replace(r.x, r.y, s, ov)
 	caret = r.x + s.length()
 	anchor = caret
 	_goal_x = NAN
@@ -117,10 +134,13 @@ func backspace(word := false) -> void:
 		return
 	if caret == 0:
 		return
+	if not word and _at_list_item_start():
+		# Backspace at the start of a list item ends the list there first.
+		apply_style({"list_type": TextStyles.LIST_NONE}, "list")
+		return
 	var from := _word_left(caret) if word else caret - 1
 	_record("delete")
-	var t := get_text()
-	_set_text(t.substr(0, from) + t.substr(caret))
+	_replace(from, caret, "", {})
 	caret = from
 	anchor = caret
 	changed.emit()
@@ -135,30 +155,129 @@ func delete_forward(word := false) -> void:
 		return
 	var to := _word_right(caret) if word else caret + 1
 	_record("delete")
-	_set_text(t.substr(0, caret) + t.substr(to))
+	_replace(caret, to, "", {})
 	changed.emit()
 
 
 func _delete_selection() -> void:
 	var r := selection_range()
-	var t := get_text()
 	_record("cut")
-	_set_text(t.substr(0, r.x) + t.substr(r.y))
+	_replace(r.x, r.y, "", {})
 	caret = r.x
 	anchor = caret
 	changed.emit()
 
 
-func _set_text(t: String) -> void:
-	state.document.set_node_props(node_id, {"text": t})
+## Replaces characters from..to with `s`, which takes the overrides `ov`.
+func _replace(from: int, to: int, s: String, ov: Dictionary) -> void:
+	var node := get_node()
+	var t := node.text
+	var runs := TextStyles.splice(node.style_runs, t.length(), from, to, s.length(), ov)
+	state.document.set_node_props(node_id, {"text": t.substr(0, from) + s + t.substr(to), "styles": runs})
+
+
+## Sets character style properties (TextStyles.CHAR_KEYS) from the design
+## panel or a shortcut: on the selection, on the caret's paragraph for list
+## styles, otherwise on what is typed next. Empty text takes them as its
+## base style. `kind` joins repeated changes (scrubbing) into one undo step.
+func apply_style(props: Dictionary, kind := "style") -> void:
+	var node := get_node()
+	if node == null:
+		return
+	var r := selection_range()
+	var paragraph := props.keys().any(func(k): return TextStyles.PARAGRAPH_KEYS.has(k))
+	if node.text == "":
+		_record(kind)
+		state.document.set_node_props(node_id, node.whole_text_style_props(props))
+	elif has_selection() or paragraph:
+		_record(kind)
+		state.document.set_node_props(node_id, node.range_style_props(r.x, r.y, props))
+	else:
+		var base := node.base_text_style()
+		var current := TextStyles.merge_overrides(node.typing_overrides(caret), typing_style, base)
+		var wanted := TextStyles.merge_overrides(current, props, base)
+		# Keep only what differs from the text around the caret.
+		var around := node.typing_overrides(caret)
+		typing_style = {}
+		for key in wanted:
+			if not around.has(key) or not TextStyles.same_value(around[key], wanted[key]):
+				typing_style[key] = wanted[key]
+		for key in around:
+			if not wanted.has(key):
+				typing_style[key] = base[key]
+	if kind != "scrub":
+		_last_edit_kind = ""
+	changed.emit()
+
+
+## Changes character key `key` with `fn` (old value -> new value) on the
+## selection, keeping each range's own starting value; with only a caret,
+## on what is typed next.
+func map_style(key: String, fn: Callable, kind := "style") -> void:
+	var node := get_node()
+	if node == null:
+		return
+	var r := selection_range()
+	if r.x == r.y:
+		apply_style({key: fn.call(style_values(key)[0])}, kind)
+		return
+	_record(kind)
+	state.document.set_node_props(node_id, node.map_style_props(r.x, r.y, key, fn))
+	if kind != "scrub":
+		_last_edit_kind = ""
+	changed.emit()
+
+
+## Values of a character key for the design panel: over the selection, or
+## what typing at the caret would get.
+func style_values(key: String) -> Array:
+	var node := get_node()
+	if node == null:
+		return []
+	var r := selection_range()
+	if r.x == r.y and typing_style.has(key):
+		return [typing_style[key]]
+	if r.x == r.y and key == "line_height" and typing_style.has("line_height_unit"):
+		return [[float(typing_style.get("line_height", node.line_height)), str(typing_style["line_height_unit"])]]
+	return node.text_style_values(key, r.x, r.y)
+
+
+## List style of the paragraph holding `index`.
+func _paragraph_list(index: int) -> String:
+	var node := get_node()
+	var t := node.text
+	var a := index
+	while a > 0 and t[a - 1] != "\n":
+		a -= 1
+	if t == "" or node.style_runs.is_empty():
+		return node.list_type
+	var ov := TextStyles.at(node.style_runs, a if a < t.length() else a - 1)
+	return str(ov.get("list_type", node.list_type))
+
+
+func _at_list_item_start() -> bool:
+	if has_selection():
+		return false
+	var t := get_text()
+	if caret > 0 and t[caret - 1] != "\n":
+		return false
+	return _paragraph_list(caret) != TextStyles.LIST_NONE
+
+
+func _on_empty_list_item() -> bool:
+	var t := get_text()
+	if has_selection():
+		return false
+	var empty := (caret == 0 or t[caret - 1] == "\n") and (caret >= t.length() or t[caret] == "\n")
+	return empty and _paragraph_list(caret) != TextStyles.LIST_NONE
 
 
 ## Typing runs merge into one undo step; anything else starts a new one.
 func _record(kind: String) -> void:
-	if kind == _last_edit_kind and kind in ["type", "delete"]:
+	if kind == _last_edit_kind and kind in ["type", "delete", "scrub"]:
 		return
 	_last_edit_kind = kind
-	_undo.append({"text": get_text(), "caret": caret, "anchor": anchor})
+	_undo.append(_entry())
 	if _undo.size() > UNDO_LIMIT:
 		_undo.pop_front()
 	_redo.clear()
@@ -167,20 +286,32 @@ func _record(kind: String) -> void:
 func undo() -> void:
 	if _undo.is_empty():
 		return
-	_redo.append({"text": get_text(), "caret": caret, "anchor": anchor})
+	_redo.append(_entry())
 	_restore(_undo.pop_back())
 
 
 func redo() -> void:
 	if _redo.is_empty():
 		return
-	_undo.append({"text": get_text(), "caret": caret, "anchor": anchor})
+	_undo.append(_entry())
 	_restore(_redo.pop_back())
+
+
+func _entry() -> Dictionary:
+	var node := get_node()
+	var props := node.base_text_style() if node else {}
+	props["text"] = get_text()
+	props["styles"] = node.style_runs.duplicate(true) if node else []
+	# The whole fill stack, so undo keeps gradients and extra fills.
+	if node:
+		props["fills"] = node.fills.duplicate(true)
+	return {"props": props, "caret": caret, "anchor": anchor}
 
 
 func _restore(entry: Dictionary) -> void:
 	_last_edit_kind = ""
-	_set_text(entry["text"])
+	typing_style = {}
+	state.document.set_node_props(node_id, entry["props"])
 	caret = entry["caret"]
 	anchor = entry["anchor"]
 	changed.emit()
@@ -347,6 +478,10 @@ func handle_key(k: InputEventKey) -> bool:
 		KEY_ENTER, KEY_KP_ENTER:
 			if cmd:
 				return false # Ctrl+Enter ends editing.
+			if _on_empty_list_item():
+				# Enter on an empty list item ends the list.
+				apply_style({"list_type": TextStyles.LIST_NONE}, "list")
+				return true
 			insert("\n", "newline")
 			return true
 		KEY_TAB:
@@ -361,6 +496,8 @@ func handle_key(k: InputEventKey) -> bool:
 				copy()
 				return true
 			KEY_X:
+				if shift:
+					return false # Strikethrough.
 				cut()
 				return true
 			KEY_V:
@@ -407,7 +544,7 @@ func finish() -> void:
 	# edits made from the design panel during the session have their own.
 	var after: Dictionary = state.snapshot([node_id])[node_id]
 	var before := after.duplicate()
-	for key in ["text", "name", "x", "y", "width", "height"]:
+	for key in ["text", "name", "x", "y", "width", "height", "styles"] + TextStyles.CHAR_KEYS:
 		if _before.has(key):
 			before[key] = _before[key]
 	state.commit_props("Edit text", {node_id: before}, {node_id: after}, true)

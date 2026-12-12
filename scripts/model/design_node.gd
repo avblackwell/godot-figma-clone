@@ -45,10 +45,31 @@ extends RefCounted
 ## its children. A frame has its own geometry, fill, stroke and rotation, and
 ## can clip its children.
 ##
-## A layer's fill is either a solid colour or an image. With an image fill,
-## `fill_image` holds the image's hash in the document's image store and the
-## alpha of `fill` is the image's opacity (its colour is kept for switching
-## back to solid).
+## A frame can use auto layout (`layout_mode` horizontal or vertical): its
+## children are then placed in a row or column (see AutoLayout), and each
+## layer's `layout_sizing_h` / `layout_sizing_v` says whether it keeps a fixed
+## size, hugs its contents or fills its auto layout parent. Positions that
+## auto layout sets are stored like any other, so files and undo snapshots
+## need nothing special. Children of ordinary frames carry constraints
+## (`constraint_h`, `constraint_v`) that say how they follow the frame when it
+## is resized.
+##
+## Components and instances are frames with a `component_role`. A main
+## component is an ordinary frame that instances copy. An instance points at
+## its main component through `component_id`, and each layer inside an
+## instance points at the layer it copies through `source_id`. DesignDocument
+## keeps instances in step with their main component; the property keys an
+## instance layer changed itself are listed in `overrides` and survive syncs.
+##
+## Paint lives in two stacks, `fills` and `strokes` (see Paint), painted
+## bottom to top: solid colours, gradients and images (fills only; the image
+## bytes live in the document's image store under the paint's hash).
+## `fill` and `stroke` are shorthands for a single colour: reading gives the
+## top visible paint's colour (white for an image) with its opacity as alpha,
+## writing replaces the stack with one solid paint (or empties it for a
+## transparent colour). `fill_image` and the `image_*` properties read and
+## write the top image paint in `fills`. Files from before the stacks existed
+## only have those single-paint keys, and apply_dict() still reads them.
 
 const TYPE_RECT := "rect"
 const TYPE_ELLIPSE := "ellipse"
@@ -102,7 +123,41 @@ const DEFAULT_TEXT_COLOR := Color.BLACK
 ## Properties that change how text is laid out (and so the box of auto
 ## width and auto height text).
 const TEXT_LAYOUT_KEYS := ["text", "font_family", "font_weight", "font_italic", "font_size",
-	"line_height", "line_height_unit", "letter_spacing", "text_align", "text_resize", "width", "height", "type"]
+	"line_height", "line_height_unit", "letter_spacing", "text_align", "text_resize", "width", "height", "type",
+	"styles", "text_case", "list_type", "paragraph_spacing", "paragraph_indent"]
+
+# Auto layout (frames) and how a layer sizes itself inside one.
+const LAYOUT_NONE := "none"
+const LAYOUT_HORIZONTAL := "horizontal"
+const LAYOUT_VERTICAL := "vertical"
+const LAYOUT_MODES := [LAYOUT_NONE, LAYOUT_HORIZONTAL, LAYOUT_VERTICAL]
+const SIZING_FIXED := "fixed"
+const SIZING_HUG := "hug"
+const SIZING_FILL := "fill"
+const SIZINGS := [SIZING_FIXED, SIZING_HUG, SIZING_FILL]
+## Where children sit inside an auto layout frame, on each page axis.
+const LAYOUT_START := "start"
+const LAYOUT_CENTER := "center"
+const LAYOUT_END := "end"
+const LAYOUT_ALIGNS := [LAYOUT_START, LAYOUT_CENTER, LAYOUT_END]
+# Constraints for children of ordinary frames.
+const CONSTRAINT_MIN := "min"
+const CONSTRAINT_MAX := "max"
+const CONSTRAINT_STRETCH := "stretch"
+const CONSTRAINT_CENTER := "center"
+const CONSTRAINT_SCALE := "scale"
+const CONSTRAINTS := [CONSTRAINT_MIN, CONSTRAINT_MAX, CONSTRAINT_STRETCH, CONSTRAINT_CENTER, CONSTRAINT_SCALE]
+## Properties that can change how an auto layout frame places its children.
+const LAYOUT_KEYS := ["layout_mode", "layout_wrap", "layout_gap", "layout_gap_auto", "layout_counter_gap",
+	"padding_left", "padding_top", "padding_right", "padding_bottom", "layout_align_x", "layout_align_y",
+	"layout_sizing_h", "layout_sizing_v", "layout_absolute"]
+const ROLE_COMPONENT := "component"
+const ROLE_INSTANCE := "instance"
+## Keys an instance layer never overrides: where it sits and how it is built
+## always come from the main component (an instance's own box and transform
+## are handled separately, see is_overridable()).
+const NON_OVERRIDABLE_KEYS := ["id", "type", "x", "y", "width", "height", "rotation", "flip_x", "flip_y",
+	"parent_id", "component_role", "component_id", "source_id", "overrides", "points", "closed", "auto_name"]
 
 const DEFAULT_FILL := Color("#d9d9d9")
 const DEFAULT_FRAME_FILL := Color("#ffffff")
@@ -115,15 +170,62 @@ var name: String = ""
 var position := Vector2.ZERO
 var size := Vector2(100, 100)
 var corner_radius := 0.0
-var fill := DEFAULT_FILL
-var stroke := Color(0, 0, 0, 0)
+var fills: Array = [Paint.solid(DEFAULT_FILL)]
+var strokes: Array = []
 var stroke_width := 1.0
-var fill_image := ""
-var image_mode := ImagePaint.MODE_FILL
-var image_rotation := 0
-var image_scale := 1.0
+var stroke_align := Paint.STROKE_INSIDE
+var blend_mode := Paint.BLEND_NORMAL
+var fill: Color:
+	get:
+		return _top_color(fills)
+	set(v):
+		fills = _set_top_color(fills, v)
+var stroke: Color:
+	get:
+		return _top_color(strokes)
+	set(v):
+		strokes = _set_top_color(strokes, v)
+## Hash of the top image fill, or "". Setting "" removes that image fill;
+## setting a hash changes it, or adds an image fill on top.
+var fill_image: String:
+	get:
+		var i := image_paint_index()
+		return str(fills[i]["image"]) if i >= 0 else ""
+	set(v):
+		var i := image_paint_index()
+		if v == "":
+			if i >= 0:
+				fills = fills.duplicate()
+				fills.remove_at(i)
+		elif i >= 0:
+			_set_image_key("image", v)
+		else:
+			fills = fills + [Paint.image(v)]
+var image_mode: String:
+	get:
+		var i := image_paint_index()
+		return str(fills[i]["mode"]) if i >= 0 else ImagePaint.MODE_FILL
+	set(v):
+		_set_image_key("mode", v if ImagePaint.MODES.has(v) else ImagePaint.MODE_FILL)
+var image_rotation: int:
+	get:
+		var i := image_paint_index()
+		return int(fills[i]["rotation"]) if i >= 0 else 0
+	set(v):
+		_set_image_key("rotation", posmod(snappedi(v, 90), 360))
+var image_scale: float:
+	get:
+		var i := image_paint_index()
+		return float(fills[i]["scale"]) if i >= 0 else 1.0
+	set(v):
+		_set_image_key("scale", maxf(ImagePaint.MIN_TILE_SCALE, v))
 ## Visible part of the image in crop mode, in image units (0..1).
-var image_crop := Rect2(0, 0, 1, 1)
+var image_crop: Rect2:
+	get:
+		var i := image_paint_index()
+		return Paint.get_crop(fills[i]) if i >= 0 else Rect2(0, 0, 1, 1)
+	set(v):
+		_set_image_key("crop", [v.position.x, v.position.y, v.size.x, v.size.y])
 ## Polygons: number of corners. Stars: number of points.
 var point_count := DEFAULT_POLYGON_POINTS
 ## Stars: inner radius as a fraction of the outer radius (0..1).
@@ -154,9 +256,51 @@ var flip_y := false
 var parent_id := ""
 ## Frames only: hide the parts of children outside the frame.
 var clip_content := true
+## Frames only: auto layout direction (LAYOUT_MODES) and its settings.
+var layout_mode := LAYOUT_NONE
+## Children that run out of room start a new row (or column).
+var layout_wrap := false
+## Space between children; with layout_gap_auto the space is shared out so
+## the children reach both ends (space between).
+var layout_gap := 0.0
+var layout_gap_auto := false
+## Space between rows (or columns) of wrapped children.
+var layout_counter_gap := 0.0
+var padding_left := 0.0
+var padding_top := 0.0
+var padding_right := 0.0
+var padding_bottom := 0.0
+## Where children sit along the page's x and y axes (LAYOUT_ALIGNS).
+var layout_align_x := LAYOUT_START
+var layout_align_y := LAYOUT_START
+## How this layer is sized on each axis (SIZINGS). Hug applies to auto layout
+## frames, fill to children of auto layout frames; text sizing follows
+## `text_resize` instead (see get_sizing()).
+var layout_sizing_h := SIZING_FIXED
+var layout_sizing_v := SIZING_FIXED
+## Children of auto layout frames: true keeps the layer out of the flow, where
+## its constraints apply as in an ordinary frame.
+var layout_absolute := false
+## How the layer follows its frame when the frame is resized (CONSTRAINTS):
+## min is left / top, max is right / bottom, stretch is left and right / top
+## and bottom.
+var constraint_h := CONSTRAINT_MIN
+var constraint_v := CONSTRAINT_MIN
+## Frames only: "" for a plain frame, ROLE_COMPONENT or ROLE_INSTANCE.
+var component_role := ""
+## Instances only: id of the main component.
+var component_id := ""
+## Layers inside an instance: id of the layer in the main component that this
+## layer copies.
+var source_id := ""
+## Instances and the layers inside them: property keys changed on this layer
+## (kept when the instance syncs with its main component).
+var overrides: Array = []
 ## Export settings shown in the design panel's Export section. Each entry is a
 ## dictionary as made by DesignExporter.make_setting().
 var export_settings: Array = []
+## Shadows and blurs, top row first (see DesignEffect).
+var effects: Array = []
 
 # Text layers only.
 var text := ""
@@ -172,6 +316,16 @@ var letter_spacing := 0.0
 var text_align := ALIGN_LEFT
 var text_align_vertical := ALIGN_TOP
 var text_resize := RESIZE_AUTO_WIDTH
+var text_decoration := TextStyles.DECORATION_NONE
+var text_case := TextStyles.CASE_ORIGINAL
+## Bulleted or numbered list (per paragraph; this is the base value).
+var list_type := TextStyles.LIST_NONE
+## Extra space after each paragraph, in px.
+var paragraph_spacing := 0.0
+## Indent of the first line of each paragraph, in px.
+var paragraph_indent := 0.0
+## Ranges with their own style (see TextStyles).
+var style_runs: Array = []
 ## While true the layer's name follows its text (until it is renamed).
 var auto_name := true
 var _layout: TextLayout
@@ -186,6 +340,7 @@ static func create(node_type: String) -> DesignNode:
 		node.fill = Color(0, 0, 0, 0)
 		node.stroke = Color.BLACK
 		node.stroke_width = 1.0
+		node.stroke_align = Paint.STROKE_CENTER
 		node.size = Vector2(100, 0)
 	elif node_type == TYPE_STAR:
 		node.point_count = DEFAULT_STAR_POINTS
@@ -193,6 +348,7 @@ static func create(node_type: String) -> DesignNode:
 		node.fill = Color(0, 0, 0, 0)
 		node.stroke = Color.BLACK
 		node.stroke_width = 1.0
+		node.stroke_align = Paint.STROKE_CENTER
 		node.size = Vector2.ZERO
 	elif node_type == TYPE_TEXT:
 		node.fill = DEFAULT_TEXT_COLOR
@@ -200,8 +356,10 @@ static func create(node_type: String) -> DesignNode:
 		node.name = "Text"
 	elif node_type == TYPE_FRAME:
 		node.fill = DEFAULT_FRAME_FILL
+		node.blend_mode = Paint.BLEND_PASS_THROUGH
 	elif node_type == TYPE_GROUP:
 		node.fill = Color(0, 0, 0, 0)
+		node.blend_mode = Paint.BLEND_PASS_THROUGH
 	return node
 
 
@@ -210,6 +368,48 @@ static func create_boolean(op: String) -> DesignNode:
 	var node := create(TYPE_BOOLEAN)
 	node.boolean_op = op if PathBoolean.OPS.has(op) else PathBoolean.OP_UNION
 	return node
+
+
+static func _top_color(stack: Array) -> Color:
+	for i in range(stack.size() - 1, -1, -1):
+		var p: Dictionary = stack[i]
+		if Paint.is_visible(p):
+			var c := Paint.first_color(p)
+			c.a *= float(p.get("opacity", 1.0))
+			return c
+	return Color(0, 0, 0, 0)
+
+
+static func _set_top_color(stack: Array, c: Color) -> Array:
+	if c.a <= 0.0:
+		return []
+	if stack.size() == 1 and stack[0].get("type") == Paint.SOLID:
+		var p: Dictionary = stack[0].duplicate()
+		p["color"] = c.to_html(false)
+		p["opacity"] = c.a
+		return [p]
+	return [Paint.solid(c)]
+
+
+## Index of the top image paint in `fills`, or -1.
+func image_paint_index() -> int:
+	for i in range(fills.size() - 1, -1, -1):
+		if Paint.is_image(fills[i]):
+			return i
+	return -1
+
+
+func _set_image_key(key: String, value: Variant) -> void:
+	var i := image_paint_index()
+	if i < 0:
+		return
+	fills = fills.duplicate()
+	fills[i] = fills[i].duplicate()
+	fills[i][key] = value
+
+
+func has_visible_stroke() -> bool:
+	return stroke_width > 0.0 and strokes.any(func(p): return Paint.is_visible(p) and float(p["opacity"]) > 0.0)
 
 
 ## A line with a line-arrow end cap, as the Arrow tool draws it.
@@ -234,6 +434,10 @@ func is_arrow() -> bool:
 func get_icon() -> String:
 	if type == TYPE_BOOLEAN:
 		return "boolean_" + boolean_op
+	if is_component():
+		return "component"
+	if is_instance():
+		return "instance"
 	if has_image_fill():
 		return "image"
 	return "arrow" if is_arrow() else type
@@ -313,12 +517,63 @@ func fits_children() -> bool:
 	return type == TYPE_GROUP or type == TYPE_BOOLEAN
 
 
+## True for frames that place their children with auto layout.
+func has_auto_layout() -> bool:
+	return type == TYPE_FRAME and layout_mode != LAYOUT_NONE
+
+
+func is_horizontal_layout() -> bool:
+	return layout_mode == LAYOUT_HORIZONTAL
+
+
+## How the layer is sized on one axis (horizontal=true for width). Text
+## sizing follows its resize mode: auto width hugs both ways, auto height
+## hugs its height. Hug only means something for auto layout frames and
+## text; anything else that says hug is fixed.
+func get_sizing(horizontal: bool) -> String:
+	var stored := layout_sizing_h if horizontal else layout_sizing_v
+	if type == TYPE_TEXT:
+		if text_resize == RESIZE_AUTO_WIDTH or (not horizontal and text_resize == RESIZE_AUTO_HEIGHT):
+			return SIZING_HUG
+		return SIZING_FILL if stored == SIZING_FILL else SIZING_FIXED
+	if stored == SIZING_HUG and not has_auto_layout():
+		return SIZING_FIXED
+	return stored
+## A main component.
+func is_component() -> bool:
+	return type == TYPE_FRAME and component_role == ROLE_COMPONENT
+
+
+## An instance of a component.
+func is_instance() -> bool:
+	return type == TYPE_FRAME and component_role == ROLE_INSTANCE
+
+
+## True when `key` may differ from the main component on this layer. An
+## instance's own position and transform are always its own (not overrides);
+## its size is an override.
+## The to_dict() key a property is stored under: the single-paint
+## shorthands live in the "fills" and "strokes" stacks.
+static func stored_key(key: String) -> String:
+	if key == "fill" or key == "fill_image" or key.begins_with("image_"):
+		return "fills"
+	if key == "stroke":
+		return "strokes"
+	return key
+
+
+func is_overridable(key: String) -> bool:
+	if is_instance() and source_id == "" and (key == "width" or key == "height"):
+		return true
+	return not NON_OVERRIDABLE_KEYS.has(key)
+
+
 func has_fill() -> bool:
-	return type != TYPE_LINE and (fill_image != "" or fill.a > 0.0)
+	return type != TYPE_LINE and fills.any(func(p): return Paint.is_visible(p) and float(p["opacity"]) > 0.0)
 
 
 func has_image_fill() -> bool:
-	return accepts_image_fill() and fill_image != ""
+	return accepts_image_fill() and fills.any(func(p): return Paint.is_image(p) and Paint.is_visible(p) and str(p["image"]) != "")
 
 
 ## Text and lines have no area for an image (groups have no fill at all).
@@ -891,14 +1146,11 @@ func to_dict() -> Dictionary:
 		"width": size.x,
 		"height": size.y,
 		"corner_radius": corner_radius,
-		"fill": fill.to_html(true),
-		"fill_image": fill_image,
-		"image_mode": image_mode,
-		"image_rotation": image_rotation,
-		"image_scale": image_scale,
-		"image_crop": [image_crop.position.x, image_crop.position.y, image_crop.size.x, image_crop.size.y],
-		"stroke": stroke.to_html(true),
+		"fills": fills.duplicate(true),
+		"strokes": strokes.duplicate(true),
 		"stroke_width": stroke_width,
+		"stroke_align": stroke_align,
+		"blend_mode": blend_mode,
 		"point_count": point_count,
 		"star_ratio": star_ratio,
 		"start_cap": start_cap,
@@ -912,6 +1164,27 @@ func to_dict() -> Dictionary:
 		"parent_id": parent_id,
 		"clip_content": clip_content,
 		"exports": export_settings.duplicate(true),
+		"effects": DesignEffect.copy_list(effects),
+		"layout_mode": layout_mode,
+		"layout_wrap": layout_wrap,
+		"layout_gap": layout_gap,
+		"layout_gap_auto": layout_gap_auto,
+		"layout_counter_gap": layout_counter_gap,
+		"padding_left": padding_left,
+		"padding_top": padding_top,
+		"padding_right": padding_right,
+		"padding_bottom": padding_bottom,
+		"layout_align_x": layout_align_x,
+		"layout_align_y": layout_align_y,
+		"layout_sizing_h": layout_sizing_h,
+		"layout_sizing_v": layout_sizing_v,
+		"layout_absolute": layout_absolute,
+		"constraint_h": constraint_h,
+		"constraint_v": constraint_v,
+		"component_role": component_role,
+		"component_id": component_id,
+		"source_id": source_id,
+		"overrides": overrides.duplicate(),
 	}
 	if type == TYPE_VECTOR:
 		d["points"] = _path_to_array()
@@ -933,6 +1206,12 @@ func to_dict() -> Dictionary:
 			"text_align": text_align,
 			"text_align_vertical": text_align_vertical,
 			"text_resize": text_resize,
+			"text_decoration": text_decoration,
+			"text_case": text_case,
+			"list_type": list_type,
+			"paragraph_spacing": paragraph_spacing,
+			"paragraph_indent": paragraph_indent,
+			"styles": style_runs.duplicate(true),
 			"auto_name": auto_name,
 		})
 	return d
@@ -959,23 +1238,20 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		size.y = float(data["height"])
 	if data.has("corner_radius"):
 		corner_radius = maxf(0.0, float(data["corner_radius"]))
-	if data.has("fill"):
-		fill = parse_color(data["fill"], fill)
-	if data.has("fill_image"):
-		fill_image = str(data["fill_image"]) if data["fill_image"] != null else ""
-	if data.has("image_mode"):
-		var mode := str(data["image_mode"])
-		image_mode = mode if ImagePaint.MODES.has(mode) else ImagePaint.MODE_FILL
-	if data.has("image_rotation"):
-		image_rotation = posmod(snappedi(int(data["image_rotation"]), 90), 360)
-	if data.has("image_scale"):
-		image_scale = maxf(ImagePaint.MIN_TILE_SCALE, float(data["image_scale"]))
-	if data.has("image_crop"):
-		image_crop = _parse_crop(data["image_crop"])
-	if data.has("stroke"):
+	if data.has("fills"):
+		fills = Paint.normalize_list(data["fills"])
+	else:
+		_apply_single_fill(data)
+	if data.has("strokes"):
+		strokes = Paint.normalize_list(data["strokes"])
+	elif data.has("stroke"):
 		stroke = parse_color(data["stroke"], stroke)
 	if data.has("stroke_width"):
 		stroke_width = maxf(0.0, float(data["stroke_width"]))
+	if data.has("stroke_align"):
+		stroke_align = Paint.normalize_stroke_align(data["stroke_align"])
+	if data.has("blend_mode"):
+		blend_mode = Paint.normalize_blend(data["blend_mode"], true)
 	if data.has("point_count"):
 		point_count = clampi(int(data["point_count"]), MIN_POINTS, MAX_POINTS)
 	if data.has("star_ratio"):
@@ -1014,6 +1290,20 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		text_align_vertical = _pick(data["text_align_vertical"], [ALIGN_TOP, ALIGN_CENTER, ALIGN_BOTTOM], text_align_vertical)
 	if data.has("text_resize"):
 		text_resize = _pick(data["text_resize"], [RESIZE_AUTO_WIDTH, RESIZE_AUTO_HEIGHT, RESIZE_FIXED], text_resize)
+	if data.has("text_decoration"):
+		text_decoration = _pick(data["text_decoration"], TextStyles.DECORATIONS, text_decoration)
+	if data.has("text_case"):
+		text_case = _pick(data["text_case"], TextStyles.CASES, text_case)
+	if data.has("list_type"):
+		list_type = _pick(data["list_type"], TextStyles.LISTS, list_type)
+	if data.has("paragraph_spacing"):
+		paragraph_spacing = maxf(0.0, float(data["paragraph_spacing"]))
+	if data.has("paragraph_indent"):
+		paragraph_indent = maxf(0.0, float(data["paragraph_indent"]))
+	if data.has("styles"):
+		style_runs = TextStyles.sanitize(data["styles"], text.length())
+	elif data.has("text"):
+		style_runs = TextStyles.sanitize(style_runs, text.length())
 	if data.has("auto_name"):
 		auto_name = bool(data["auto_name"])
 	if data.has("rotation"):
@@ -1026,6 +1316,54 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		parent_id = str(data["parent_id"])
 	if data.has("clip_content"):
 		clip_content = bool(data["clip_content"])
+	if data.has("effects"):
+		effects = DesignEffect.normalize_list(data["effects"])
+	if data.has("layout_mode"):
+		layout_mode = _pick(data["layout_mode"], LAYOUT_MODES, layout_mode)
+	if data.has("layout_wrap"):
+		layout_wrap = bool(data["layout_wrap"])
+	if data.has("layout_gap"):
+		layout_gap = float(data["layout_gap"])
+	if data.has("layout_gap_auto"):
+		layout_gap_auto = bool(data["layout_gap_auto"])
+	if data.has("layout_counter_gap"):
+		layout_counter_gap = float(data["layout_counter_gap"])
+	for key in ["padding_left", "padding_top", "padding_right", "padding_bottom"]:
+		if data.has(key):
+			set(key, maxf(0.0, float(data[key])))
+	if data.has("layout_align_x"):
+		layout_align_x = _pick(data["layout_align_x"], LAYOUT_ALIGNS, layout_align_x)
+	if data.has("layout_align_y"):
+		layout_align_y = _pick(data["layout_align_y"], LAYOUT_ALIGNS, layout_align_y)
+	if data.has("layout_sizing_h"):
+		layout_sizing_h = _pick(data["layout_sizing_h"], SIZINGS, layout_sizing_h)
+	if data.has("layout_sizing_v"):
+		layout_sizing_v = _pick(data["layout_sizing_v"], SIZINGS, layout_sizing_v)
+	if data.has("layout_absolute"):
+		layout_absolute = bool(data["layout_absolute"])
+	if data.has("constraint_h"):
+		constraint_h = _pick(data["constraint_h"], CONSTRAINTS, constraint_h)
+	if data.has("constraint_v"):
+		constraint_v = _pick(data["constraint_v"], CONSTRAINTS, constraint_v)
+	if type != TYPE_FRAME:
+		layout_mode = LAYOUT_NONE
+	if data.has("component_role"):
+		component_role = _pick(data["component_role"], ["", ROLE_COMPONENT, ROLE_INSTANCE], "")
+	if data.has("component_id"):
+		component_id = str(data["component_id"]) if data["component_id"] != null else ""
+	if data.has("source_id"):
+		source_id = str(data["source_id"]) if data["source_id"] != null else ""
+	if data.has("overrides"):
+		overrides = []
+		if data["overrides"] is Array:
+			for k in data["overrides"]:
+				if not overrides.has(str(k)):
+					overrides.append(str(k))
+	if type != TYPE_FRAME:
+		component_role = ""
+		component_id = ""
+	elif component_role != ROLE_INSTANCE:
+		component_id = ""
 	if not has_own_rotation():
 		rotation = 0.0
 		flip_x = false
@@ -1069,13 +1407,122 @@ static func name_for_text(content: String) -> String:
 ## Line layout for a text layer, cached until a property it depends on
 ## changes.
 func get_text_layout() -> TextLayout:
-	var key := "%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s" % [text, font_family, font_weight, font_italic, font_size,
+	var key := "%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" % [text, font_family, font_weight, font_italic, font_size,
 		line_height, line_height_unit, letter_spacing, text_align, text_align_vertical, text_resize,
-		_layout_box_key()]
+		_layout_box_key(), fill.to_html(true), text_decoration, text_case, list_type, paragraph_spacing, paragraph_indent,
+		str(style_runs)]
 	if _layout == null or key != _layout_key:
 		_layout = TextLayout.build(self)
 		_layout_key = key
 	return _layout
+
+
+## The base style as stored in runs (see TextStyles.CHAR_KEYS).
+func base_text_style() -> Dictionary:
+	return {
+		"font_family": font_family,
+		"font_weight": font_weight,
+		"font_italic": font_italic,
+		"font_size": font_size,
+		"line_height": line_height,
+		"line_height_unit": line_height_unit,
+		"letter_spacing": letter_spacing,
+		"fill": fill.to_html(true),
+		"text_decoration": text_decoration,
+		"text_case": text_case,
+		"list_type": list_type,
+	}
+
+
+func has_mixed_styles() -> bool:
+	return not style_runs.is_empty()
+
+
+## Distinct values of a character key over characters from..to. With
+## from == to, the value at that caret position (as typing would get it).
+func text_style_values(key: String, from := 0, to := -1) -> Array:
+	if to < 0:
+		to = text.length()
+	var base: Variant = base_text_style()[key]
+	if from >= to:
+		if key == "line_height":
+			return [line_height_pair_at(from)]
+		return [typing_overrides(from).get(key, base)]
+	if key == "line_height":
+		var pairs := []
+		for ov in TextStyles.expand(style_runs, text.length()).slice(from, to):
+			var pair := [float(ov.get("line_height", line_height)), str(ov.get("line_height_unit", line_height_unit))]
+			if not pairs.has(pair):
+				pairs.append(pair)
+		return pairs
+	return TextStyles.values(style_runs, text.length(), from, to, key, base)
+
+
+## [line height, unit] at a caret position.
+func line_height_pair_at(index: int) -> Array:
+	var ov := typing_overrides(index)
+	return [float(ov.get("line_height", line_height)), str(ov.get("line_height_unit", line_height_unit))]
+
+
+## Overrides that text typed at `index` takes: those of the character before
+## it, or of the first character at the start.
+func typing_overrides(index: int) -> Dictionary:
+	if style_runs.is_empty():
+		return {}
+	return TextStyles.at(style_runs, maxi(index - 1, 0))
+
+
+## Properties that set `props` (character keys) on characters from..to,
+## for apply_dict(). Widened to whole paragraphs for paragraph keys.
+func range_style_props(from: int, to: int, props: Dictionary) -> Dictionary:
+	if props.keys().any(func(k): return TextStyles.PARAGRAPH_KEYS.has(k)):
+		var r := TextStyles.paragraph_range(text, from, to)
+		from = r.x
+		to = r.y
+	if from <= 0 and to >= text.length():
+		return whole_text_style_props(props)
+	return {"styles": TextStyles.apply(style_runs, text.length(), from, to, props, base_text_style())}
+
+
+## Properties that set `props` on the whole layer: the base style changes
+## and the ranges lose their own value for those keys.
+func whole_text_style_props(props: Dictionary) -> Dictionary:
+	var out := props.duplicate()
+	out["styles"] = TextStyles.without_keys(style_runs, text.length(), props.keys())
+	return out
+
+
+## Properties that change character key `key` on characters from..to with
+## `fn` (old value -> new value), keeping each range's own value as its
+## starting point (font size steps, fill opacity). Over the whole text the
+## base style changes too.
+func map_style_props(from: int, to: int, key: String, fn: Callable) -> Dictionary:
+	var n := text.length()
+	var whole := from <= 0 and to >= n
+	var old_base := base_text_style()
+	var base := old_base.duplicate()
+	var out := {}
+	if whole:
+		base[key] = TextStyles.clean_value(key, fn.call(old_base[key]))
+		out[key] = base[key]
+	var chars := TextStyles.expand(style_runs, n)
+	var cache := {}
+	for i in range(clampi(from, 0, n), clampi(to, 0, n)):
+		var ov: Dictionary = chars[i]
+		if not cache.has(ov):
+			cache[ov] = TextStyles.merge_overrides(ov, {key: fn.call(ov.get(key, old_base[key]))}, base)
+		chars[i] = cache[ov]
+	out["styles"] = TextStyles.compress(chars)
+	return out
+
+
+## Same as whole_text_style_props() for a snapshot dictionary.
+static func whole_text_style_data(data: Dictionary, props: Dictionary) -> Dictionary:
+	var d := data.duplicate()
+	d.merge(props, true)
+	if d.get("type") == TYPE_TEXT and d.has("styles"):
+		d["styles"] = TextStyles.without_keys(d["styles"], str(d.get("text", "")).length(), props.keys())
+	return d
 
 
 func _layout_box_key() -> String:
@@ -1117,6 +1564,9 @@ static func from_dict(data: Dictionary) -> DesignNode:
 	if not TYPES.has(node_type):
 		return null
 	var node := DesignNode.create(node_type)
+	if not data.has("stroke_align"):
+		# Files from before stroke position drew every stroke centred.
+		node.stroke_align = Paint.STROKE_CENTER
 	node.apply_dict(data)
 	if node.id == "":
 		node.id = generate_id()
@@ -1127,6 +1577,33 @@ func clone_with_new_id() -> DesignNode:
 	var copy := DesignNode.from_dict(to_dict())
 	copy.id = generate_id()
 	return copy
+
+
+## Reads the single-paint keys of files from before paint stacks: "fill"
+## (a colour) and "fill_image" with its "image_*" settings, where the fill
+## colour's alpha was the image's opacity.
+func _apply_single_fill(data: Dictionary) -> void:
+	if not (data.has("fill") or data.has("fill_image")):
+		for key in ["image_mode", "image_rotation", "image_scale", "image_crop"]:
+			if data.has(key):
+				var setting: Variant = data[key]
+				match key:
+					"image_mode": image_mode = str(setting)
+					"image_rotation": image_rotation = int(setting)
+					"image_scale": image_scale = float(setting)
+					"image_crop": image_crop = _parse_crop(setting)
+		return
+	var color := parse_color(data.get("fill", fill.to_html(true)), fill)
+	var hash := str(data.get("fill_image", "")) if data.get("fill_image") != null else ""
+	if hash == "":
+		fill = color
+		return
+	var paint := Paint.image(hash, str(data.get("image_mode", ImagePaint.MODE_FILL)), color.a)
+	paint["rotation"] = int(data.get("image_rotation", 0))
+	paint["scale"] = float(data.get("image_scale", 1.0))
+	var crop := _parse_crop(data.get("image_crop", null))
+	paint["crop"] = [crop.position.x, crop.position.y, crop.size.x, crop.size.y]
+	fills = [Paint.normalize(paint)]
 
 
 static func _parse_crop(value: Variant) -> Rect2:

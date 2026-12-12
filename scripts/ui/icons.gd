@@ -122,6 +122,38 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			ci.draw_line(p.call(3.5, 8), p.call(12.5, 8), color, w, true)
 		"minus":
 			ci.draw_line(p.call(3.5, 8), p.call(12.5, 8), color, w, true)
+		"blend":
+			# A drop, half filled.
+			var drop := PackedVector2Array()
+			for i in 25:
+				var a := PI * 0.75 + (PI * 1.5) * i / 24.0
+				drop.append(p.call(8, 9.5) + Vector2(cos(a), sin(a)) * 4.2 * s)
+			drop.insert(0, p.call(8, 2.5))
+			drop.append(p.call(8, 2.5))
+			ci.draw_polyline(drop, color, w, true)
+			var half := PackedVector2Array([p.call(8, 9.5)])
+			for i in 13:
+				var a := PI * 0.75 + (PI * 0.75) * i / 12.0
+				half.append(p.call(8, 9.5) + Vector2(cos(a), sin(a)) * 4.2 * s)
+			ci.draw_colored_polygon(half, color)
+		"paint_solid":
+			ci.draw_rect(Rect2(p.call(3, 3), Vector2(10, 10) * s), color)
+		"paint_gradient":
+			_stroke_rect(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), color, w)
+			for i in 4:
+				ci.draw_rect(Rect2(p.call(3, 3 + i * 2.5), Vector2(10, 2.5) * s), Color(color, 0.85 - i * 0.25))
+		"flip":
+			ci.draw_line(p.call(2.5, 6), p.call(13.5, 6), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(11, 3.5), p.call(13.5, 6), p.call(11, 8.5)]), color, w, true)
+			ci.draw_line(p.call(2.5, 10.5), p.call(13.5, 10.5), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(5, 8), p.call(2.5, 10.5), p.call(5, 13)]), color, w, true)
+		"rotate":
+			ci.draw_arc(p.call(8, 8.5), 4.8 * s, -PI * 0.35, PI * 1.35, 24, color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(9.6, 2.3), p.call(12.3, 4.3), p.call(10.2, 6.8)]), color, w, true)
+		"grip":
+			for gx in [6.0, 10.0]:
+				for gy in [4.5, 8.0, 11.5]:
+					ci.draw_circle(p.call(gx, gy), 1.0 * s, color)
 		"eye", "eye_off":
 			var upper := PackedVector2Array()
 			var lower := PackedVector2Array()
@@ -290,9 +322,141 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			_stroke_round(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), color, w, 2.5 * s)
 			ci.draw_circle(p.call(10, 6), 1.3 * s, color)
 			ci.draw_line(p.call(5.5, 10.5), p.call(8.5, 7.8), color, w, true)
+		"fx_drop_shadow":
+			ci.draw_rect(Rect2(p.call(5, 5), Vector2(8.5, 8.5) * s), Color(color, 0.35))
+			_stroke_round(ci, Rect2(p.call(2.5, 2.5), Vector2(8.5, 8.5) * s), color, w, 1.5 * s)
+		"fx_inner_shadow":
+			_stroke_round(ci, Rect2(p.call(2.5, 2.5), Vector2(11, 11) * s), color, w, 2.0 * s)
+			ci.draw_polyline(PackedVector2Array([p.call(5, 11), p.call(5, 5), p.call(11, 5)]), Color(color, 0.45), 2.0 * s, true)
+		"fx_layer_blur", "fx_blur_amount":
+			ci.draw_circle(p.call(8, 8), 2.6 * s, color)
+			for i in 8:
+				var a := TAU * i / 8.0
+				ci.draw_circle(p.call(8, 8) + Vector2(cos(a), sin(a)) * 5.4 * s, 0.9 * s, Color(color, 0.6))
+		"fx_background_blur":
+			_stroke_round(ci, Rect2(p.call(2.5, 2.5), Vector2(11, 11) * s), color, w, 2.0 * s)
+			for yy in [5.5, 8.0, 10.5]:
+				for xx in [5.5, 8.0, 10.5]:
+					ci.draw_circle(p.call(xx, yy), 0.8 * s, Color(color, 0.6))
+		"fx_spread":
+			_stroke_round(ci, Rect2(p.call(5.5, 5.5), Vector2(5, 5) * s), color, w, 1.0 * s)
+			for d in [Vector2(-1, -1), Vector2(1, -1), Vector2(1, 1), Vector2(-1, 1)]:
+				ci.draw_line(p.call(8, 8) + d * 4.0 * s, p.call(8, 8) + d * 5.8 * s, color, w, true)
+		"auto_layout":
+			# Two stacked bars inside a frame corner bracket.
+			ci.draw_rect(Rect2(p.call(4, 4), Vector2(8, 3) * s), color, false, w)
+			ci.draw_rect(Rect2(p.call(4, 9), Vector2(8, 3) * s), color, false, w)
+			ci.draw_polyline(PackedVector2Array([p.call(2, 5), p.call(2, 2), p.call(5, 2)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(14, 11), p.call(14, 14), p.call(11, 14)]), color, w, true)
+		"layout_vertical":
+			ci.draw_rect(Rect2(p.call(4, 2.5), Vector2(8, 4) * s), color, false, w)
+			ci.draw_rect(Rect2(p.call(4, 9.5), Vector2(8, 4) * s), color, false, w)
+		"layout_horizontal":
+			ci.draw_rect(Rect2(p.call(2.5, 4), Vector2(4, 8) * s), color, false, w)
+			ci.draw_rect(Rect2(p.call(9.5, 4), Vector2(4, 8) * s), color, false, w)
+		"layout_wrap":
+			for q in [Vector2(2.5, 2.5), Vector2(9.5, 2.5), Vector2(2.5, 9.5)]:
+				ci.draw_rect(Rect2(p.call(q.x, q.y), Vector2(4, 4) * s), color, false, w)
+			ci.draw_polyline(PackedVector2Array([p.call(11.5, 8.5), p.call(11.5, 13.5), p.call(9.5, 11.5)]), color, w, true)
+		"gap_h", "gap_v":
+			# Two blocks with a measured space between them.
+			var pts := [[Vector2(2, 3), Vector2(2, 13)], [Vector2(14, 3), Vector2(14, 13)], [Vector2(5, 8), Vector2(11, 8)]]
+			for seg in pts:
+				var a: Vector2 = seg[0]
+				var b: Vector2 = seg[1]
+				if icon == "gap_v":
+					a = Vector2(a.y, a.x)
+					b = Vector2(b.y, b.x)
+				ci.draw_line(p.call(a.x, a.y), p.call(b.x, b.y), color, w, true)
+		"gap_auto":
+			ci.draw_line(p.call(2, 4), p.call(2, 12), color, w, true)
+			ci.draw_line(p.call(14, 4), p.call(14, 12), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(6, 6), p.call(4, 8), p.call(6, 10)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(10, 6), p.call(12, 8), p.call(10, 10)]), color, w, true)
+			ci.draw_line(p.call(4, 8), p.call(12, 8), color, w, true)
+		"padding_h", "padding_v", "padding_left", "padding_top", "padding_right", "padding_bottom":
+			# A box with the padded sides drawn solid.
+			_stroke_rect(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), Color(color, 0.45), w * 0.8)
+			var sides: Array = {"padding_h": ["l", "r"], "padding_v": ["t", "b"], "padding_left": ["l"], "padding_top": ["t"],
+				"padding_right": ["r"], "padding_bottom": ["b"]}[icon]
+			for side in sides:
+				match side:
+					"l":
+						ci.draw_line(p.call(3, 3), p.call(3, 13), color, w * 1.6, true)
+					"r":
+						ci.draw_line(p.call(13, 3), p.call(13, 13), color, w * 1.6, true)
+					"t":
+						ci.draw_line(p.call(3, 3), p.call(13, 3), color, w * 1.6, true)
+					"b":
+						ci.draw_line(p.call(3, 13), p.call(13, 13), color, w * 1.6, true)
+		"padding_sides":
+			_stroke_rect(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), Color(color, 0.45), w * 0.8)
+			for q in [[Vector2(3, 6), Vector2(3, 10)], [Vector2(13, 6), Vector2(13, 10)], [Vector2(6, 3), Vector2(10, 3)], [Vector2(6, 13), Vector2(10, 13)]]:
+				ci.draw_line(p.call(q[0].x, q[0].y), p.call(q[1].x, q[1].y), color, w * 1.6, true)
+		"absolute":
+			# A dashed frame with a solid block pinned in its corner.
+			for i in 4:
+				var t := i / 4.0
+				ci.draw_line(p.call(2 + 12 * t, 2), p.call(2 + 12 * t + 1.6, 2), color, w, true)
+				ci.draw_line(p.call(2 + 12 * t, 14), p.call(2 + 12 * t + 1.6, 14), color, w, true)
+				ci.draw_line(p.call(2, 2 + 12 * t), p.call(2, 2 + 12 * t + 1.6), color, w, true)
+				ci.draw_line(p.call(14, 2 + 12 * t), p.call(14, 2 + 12 * t + 1.6), color, w, true)
+			ci.draw_rect(Rect2(p.call(8, 8), Vector2(4, 4) * s), color)
+		"component":
+			# A diamond outline holding a smaller solid diamond.
+			var outer := PackedVector2Array([p.call(8, 1.8), p.call(14.2, 8), p.call(8, 14.2), p.call(1.8, 8), p.call(8, 1.8)])
+			ci.draw_polyline(outer, color, w, true)
+			ci.draw_colored_polygon(PackedVector2Array([p.call(8, 5.2), p.call(10.8, 8), p.call(8, 10.8), p.call(5.2, 8)]), color)
+		"instance":
+			# A single diamond outline.
+			var d := PackedVector2Array([p.call(8, 2.5), p.call(13.5, 8), p.call(8, 13.5), p.call(2.5, 8), p.call(8, 2.5)])
+			ci.draw_polyline(d, color, w, true)
+		"assets":
+			# Two diamonds side by side, one solid.
+			ci.draw_polyline(PackedVector2Array([p.call(5, 4), p.call(8.5, 7.5), p.call(5, 11), p.call(1.5, 7.5), p.call(5, 4)]), color, w, true)
+			ci.draw_colored_polygon(PackedVector2Array([p.call(11, 5), p.call(14.5, 8.5), p.call(11, 12), p.call(7.5, 8.5)]), color)
+		"go_to_main":
+			# An arrow pointing into a diamond.
+			ci.draw_polyline(PackedVector2Array([p.call(10, 4), p.call(14, 8), p.call(10, 12), p.call(6, 8), p.call(10, 4)]), color, w, true)
+			ci.draw_line(p.call(1.5, 8), p.call(8, 8), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(5.5, 5.5), p.call(8, 8), p.call(5.5, 10.5)]), color, w, true)
+		"reset":
+			# An open circle with an arrow head at its start.
+			ci.draw_arc(p.call(8, 8.5), 5.0 * s, -PI * 0.35, PI * 1.45, 28, color, w, true)
+			var tip: Vector2 = p.call(8, 8.5) + Vector2(cos(-PI * 0.35), sin(-PI * 0.35)) * 5.0 * s
+			ci.draw_polyline(PackedVector2Array([tip + Vector2(-3.2, -0.4) * s, tip, tip + Vector2(-0.2, 3.0) * s]), color, w, true)
 		"close":
 			ci.draw_line(p.call(4.5, 4.5), p.call(11.5, 11.5), color, w, true)
 			ci.draw_line(p.call(11.5, 4.5), p.call(4.5, 11.5), color, w, true)
+		"underline":
+			ci.draw_polyline(PackedVector2Array([p.call(4.5, 2.5), p.call(4.5, 8), p.call(5.5, 10.2), p.call(8, 11), p.call(10.5, 10.2), p.call(11.5, 8), p.call(11.5, 2.5)]), color, w, true)
+			ci.draw_line(p.call(3, 13.8), p.call(13, 13.8), color, w, true)
+		"strikethrough":
+			ci.draw_polyline(PackedVector2Array([p.call(11.5, 4), p.call(10, 2.8), p.call(8, 2.5), p.call(5.8, 3), p.call(4.8, 4.5), p.call(5.5, 6.2), p.call(8, 7.2)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(10.2, 9.5), p.call(11, 11), p.call(10, 12.8), p.call(8, 13.3), p.call(5.8, 13), p.call(4.5, 11.8)]), color, w, true)
+			ci.draw_line(p.call(2.5, 8.3), p.call(13.5, 8.3), color, w, true)
+		"list_bullet", "list_number":
+			for i in 3:
+				var y := 4.0 + i * 4.0
+				if icon == "list_bullet":
+					ci.draw_circle(p.call(3.5, y), 1.1 * s, color)
+				else:
+					ci.draw_line(p.call(3.5, y - 1.6), p.call(3.5, y + 1.6), color, 0.9 * s, true)
+				ci.draw_line(p.call(6.5, y), p.call(13.5, y), color, w, true)
+		"type_settings":
+			# Three sliders.
+			for row in [[4.0, 10.0], [8.0, 5.0], [12.0, 9.0]]:
+				ci.draw_line(p.call(2.5, row[0]), p.call(13.5, row[0]), color, 0.9 * s, true)
+				ci.draw_circle(p.call(row[1], row[0]), 1.6 * s, color)
+		_:
+			if icon.begins_with("txt:"):
+				# A short text label in place of a drawn icon ("txt:Aa").
+				var label := icon.substr(4)
+				var font := ThemeDB.fallback_font
+				var fs := int(roundf(11.0 * s))
+				var tw := font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x
+				var at := rect.position + Vector2((rect.size.x - tw) * 0.5, (rect.size.y + font.get_ascent(fs) - font.get_descent(fs)) * 0.5)
+				ci.draw_string(font, at, label, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, color)
 
 
 static var _boolean_icon_cache := {}
