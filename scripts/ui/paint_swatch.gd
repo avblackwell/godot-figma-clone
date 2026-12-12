@@ -14,7 +14,7 @@ var texture: Texture2D:
 
 
 func _init() -> void:
-	custom_minimum_size = Vector2(28, 28)
+	custom_minimum_size = Vector2(24, 24)
 	flat = true
 	focus_mode = FOCUS_NONE
 	tooltip_text = "Fill"
