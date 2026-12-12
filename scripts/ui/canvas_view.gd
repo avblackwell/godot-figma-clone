@@ -991,6 +991,8 @@ func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool, snap := 
 		p = _start_xf.affine_inverse() * w
 		if aligned:
 			p = _px(p)
+		elif snap and _snapper:
+			p = _snap_turned_handle(world, p)
 	else:
 		p = _snap_point(world, snap, is_line or _handle in [0, 2, 3, 4, 6, 7], is_line or _handle in [0, 1, 2, 4, 5, 6])
 	if is_line:
@@ -1075,7 +1077,13 @@ func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool, snap := 
 		state.apply_live(AppState.resize_subtrees(_before, _roots, ob, new_bounds, use_constraints))
 	_guides = []
 	_spacing = []
-	if snap and _snapper and (not framed or _is_axis_aligned(_start_xf)):
+	if snap and _snapper and framed and not _is_axis_aligned(_start_xf):
+		# A turned layer: guides through the corners and handle points of
+		# the sides this drag moved that landed on a line.
+		var pts := _handle_points(new_bounds)
+		for i in [(_handle + 7) % 8, _handle, (_handle + 1) % 8]:
+			_guides.append_array(_snapper.guides_for_point(_start_xf * pts[i]))
+	elif snap and _snapper and (not framed or _is_axis_aligned(_start_xf)):
 		# Guides only for the edges this drag moved, on the page.
 		var now := state.get_selection_bounds()
 		var parts := [[], []]
@@ -1085,6 +1093,34 @@ func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool, snap := 
 			if absf(now.end[axis] - _start_page_bounds.end[axis]) > 0.001:
 				parts[axis].append(Snapping.END)
 		_guides = _snapper.guides_for_rect(now, parts[0], parts[1])
+
+
+## The dragged handle of a turned layer, in the layer's own box (`local` is
+## `world` mapped there), snapped to other layers and guides. A corner
+## snaps where it lands on the page; a side can only slide along the layer's
+## own axis, so it snaps when one of its corners or its middle crosses a line.
+func _snap_turned_handle(world: Vector2, local: Vector2) -> Vector2:
+	var inv := _start_xf.affine_inverse()
+	if _handle % 2 == 0:
+		return inv * _snapper.snap_point(world)
+	var ob := _start_bounds
+	var horizontal := _handle == 3 or _handle == 7
+	var pts := []
+	if horizontal:
+		for y in [ob.position.y, ob.get_center().y, ob.end.y]:
+			pts.append(_start_xf * Vector2(local.x, y))
+	else:
+		for x in [ob.position.x, ob.get_center().x, ob.end.x]:
+			pts.append(_start_xf * Vector2(x, local.y))
+	var axis := _start_xf.basis_xform(Vector2.RIGHT if horizontal else Vector2.DOWN)
+	var s := _snapper.snap_along(pts, axis.normalized())
+	if is_nan(s):
+		return local
+	if horizontal:
+		local.x += s / axis.length()
+	else:
+		local.y += s / axis.length()
+	return local
 
 
 ## The Scale tool: the selection grows or shrinks about the handle opposite
@@ -1685,8 +1721,9 @@ func _draw() -> void:
 		guide_overlay.draw_ruler_labels()
 
 
-## A proxy draws one layer without its effects ("id"), or everything
-## painted before a layer ("stop_id", the backdrop of a background blur).
+## A proxy draws one layer without its effects ("id"), the layers under a
+## soft mask with theirs ("ids"), or everything painted before a layer
+## ("stop_id", the backdrop of a background blur).
 ## Proxies draw blend modes as Normal.
 func _draw_proxy() -> void:
 	var child_map := state.document.get_child_map()
@@ -1698,6 +1735,19 @@ func _draw_proxy() -> void:
 			if _is_within(op["node"], stop_id):
 				break
 			_draw_op(op)
+	elif proxy.has("ids"):
+		# The layers under a soft mask, with their own effects.
+		if effects == null:
+			effects = EffectsRenderer.new()
+			effects.name = "Effects"
+			add_child(effects)
+			effects.setup(self)
+		effects.begin_frame()
+		for id in proxy["ids"]:
+			var node := state.document.get_node_by_id(str(id))
+			if node and node.visible:
+				_draw_tree(node, child_map, 1.0, PackedVector2Array())
+		effects.end_frame()
 	else:
 		var node := state.document.get_node_by_id(str(proxy.get("id", "")))
 		if node and node.visible:
@@ -1742,6 +1792,8 @@ func _draw_op(op: Dictionary) -> void:
 			_draw_text(op["node"], op["alpha"], Color(0, 0, 0, 0), op["clip"])
 		"effects":
 			effects.draw_layer(op["node"], op["child_map"], op["alpha"], op["clip"])
+		"masked":
+			effects.draw_masked(op["node"], op["ids"], op["child_map"], op["alpha"], op["clip"])
 
 
 func _draw_pixel_grid() -> void:
@@ -2382,7 +2434,13 @@ func _draw_measure(sel: Rect2, other: Rect2) -> void:
 	var m := Snapping.measure(sel, other)
 	for e in m["extensions"]:
 		draw_dashed_line(world_to_screen(e[0]), world_to_screen(e[1]), GUIDE_COLOR, 1.0, 4.0)
-	for line in m["lines"]:
+	draw_measure_lines(m["lines"])
+
+
+## Measurement lines ({from, to, value} in document coordinates), each with
+## its length in a label.
+func draw_measure_lines(lines: Array) -> void:
+	for line in lines:
 		var a := world_to_screen(line["from"])
 		var b := world_to_screen(line["to"])
 		var axis := 0 if absf(b.x - a.x) >= absf(b.y - a.y) else 1

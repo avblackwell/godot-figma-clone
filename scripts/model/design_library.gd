@@ -4,13 +4,15 @@ extends RefCounted
 ##
 ## Styles are named, reusable values that layers point at by id:
 ##
-##   {"id", "kind": "paint" | "text" | "effect", "name", "description", "value"}
+##   {"id", "kind": "paint" | "text" | "effect" | "grid", "name", "description", "value"}
 ##
 ## A paint style's value is a paint stack (see Paint), used for fills or
 ## strokes; a text style's value holds the TEXT_KEYS below; an effect style's
-## value is an effect list (see DesignEffect). A layer keeps the style's
-## values in its own properties as well as the style's id
-## (`fill_style_id`, `stroke_style_id`, `text_style_id`, `effect_style_id`),
+## value is an effect list (see DesignEffect); a grid style's value is a
+## layout grid list (see LayoutGrid), used by frames. A layer keeps the
+## style's values in its own properties as well as the style's id
+## (`fill_style_id`, `stroke_style_id`, `text_style_id`, `effect_style_id`,
+## `grid_style_id`),
 ## so drawing and export need nothing new: when a style changes, the document
 ## writes the new values into every layer that uses it.
 ##
@@ -38,7 +40,8 @@ extends RefCounted
 const KIND_PAINT := "paint"
 const KIND_TEXT := "text"
 const KIND_EFFECT := "effect"
-const KINDS := [KIND_PAINT, KIND_TEXT, KIND_EFFECT]
+const KIND_GRID := "grid"
+const KINDS := [KIND_PAINT, KIND_TEXT, KIND_EFFECT, KIND_GRID]
 
 const TYPE_COLOR := "color"
 const TYPE_NUMBER := "number"
@@ -51,7 +54,7 @@ const TEXT_KEYS := ["font_family", "font_weight", "font_italic", "font_size", "l
 	"letter_spacing", "paragraph_spacing", "paragraph_indent", "text_case", "text_decoration"]
 ## The layer key holding each kind of style; paint styles use the fill and
 ## stroke keys.
-const STYLE_KEYS := ["fill_style_id", "stroke_style_id", "text_style_id", "effect_style_id"]
+const STYLE_KEYS := ["fill_style_id", "stroke_style_id", "text_style_id", "effect_style_id", "grid_style_id"]
 
 ## Layer properties a variable can be bound to, with the variable type each
 ## takes. Paints are bound per paint (the "variable" key of a solid paint).
@@ -152,6 +155,8 @@ static func normalize_style_value(kind: String, value: Variant) -> Variant:
 			return Paint.normalize_list(value)
 		KIND_EFFECT:
 			return DesignEffect.normalize_list(value)
+		KIND_GRID:
+			return LayoutGrid.normalize_list(value)
 	var out := {}
 	if value is Dictionary:
 		# Read through a scratch text layer so values are checked the same way.
@@ -234,7 +239,7 @@ static func type_label(type: String) -> String:
 
 
 static func kind_label(kind: String) -> String:
-	return {KIND_PAINT: "Color", KIND_TEXT: "Text", KIND_EFFECT: "Effect"}.get(kind, "Style")
+	return {KIND_PAINT: "Color", KIND_TEXT: "Text", KIND_EFFECT: "Effect", KIND_GRID: "Grid"}.get(kind, "Style")
 
 
 ## The style kind a layer key holds.
@@ -244,7 +249,32 @@ static func kind_for_key(style_key: String) -> String:
 			return KIND_TEXT
 		"effect_style_id":
 			return KIND_EFFECT
+		"grid_style_id":
+			return KIND_GRID
 	return KIND_PAINT
+
+
+## The layer key that holds a style of `kind` (fills for paint styles).
+static func key_for_kind(kind: String) -> String:
+	match kind:
+		KIND_TEXT:
+			return "text_style_id"
+		KIND_EFFECT:
+			return "effect_style_id"
+		KIND_GRID:
+			return "grid_style_id"
+	return "fill_style_id"
+
+
+## True when a layer of `type` can use styles held in `style_key`: text
+## styles are for text layers and grid styles for frames.
+static func key_applies(style_key: String, type: String) -> bool:
+	match style_key:
+		"text_style_id":
+			return type == DesignNode.TYPE_TEXT
+		"grid_style_id":
+			return type == DesignNode.TYPE_FRAME
+	return true
 
 
 ## The last part of a "Group/Name" name.
@@ -296,6 +326,8 @@ static func style_value_from(data: Dictionary, kind: String, style_key := "fill_
 			return stack.duplicate(true)
 		KIND_EFFECT:
 			return DesignEffect.copy_list(data.get("effects", []))
+		KIND_GRID:
+			return LayoutGrid.copy_list(data.get("layout_grids", []))
 	var out := {}
 	for k in TEXT_KEYS:
 		if data.has(k):
@@ -312,6 +344,8 @@ static func style_props(style: Dictionary, style_key: String, data: Dictionary) 
 			return {("strokes" if style_key == "stroke_style_id" else "fills"): style["value"].duplicate(true)}
 		KIND_EFFECT:
 			return {"effects": DesignEffect.copy_list(style["value"])}
+		KIND_GRID:
+			return {"layout_grids": LayoutGrid.copy_list(style["value"])}
 	var props: Dictionary = style["value"].duplicate(true)
 	if data.has("styles") and not (data["styles"] as Array).is_empty():
 		props["styles"] = TextStyles.without_keys(data["styles"], str(data.get("text", "")).length(), TEXT_KEYS)

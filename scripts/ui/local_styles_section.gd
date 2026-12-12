@@ -2,13 +2,13 @@ class_name LocalStylesSection
 extends VBoxContainer
 ## The design panel's Variables and Styles sections, shown when nothing is
 ## selected: a button that opens the variables window, then the file's text,
-## colour and effect styles, grouped by name. Click a style to edit it,
+## colour, effect and grid styles, grouped by name. Click a style to edit it,
 ## right-click for Edit, Duplicate and Delete, and use + to add a style.
 
 signal variables_requested
 signal edit_requested(style_id: String, anchor: Vector2)
 
-const ORDER := [DesignLibrary.KIND_TEXT, DesignLibrary.KIND_PAINT, DesignLibrary.KIND_EFFECT]
+const ORDER := [DesignLibrary.KIND_TEXT, DesignLibrary.KIND_PAINT, DesignLibrary.KIND_EFFECT, DesignLibrary.KIND_GRID]
 
 var state: AppState
 var _variables_button: Button
@@ -48,7 +48,7 @@ func setup(p_state: AppState) -> void:
 		head.add_child(label)
 		var add := ToolbarButton.new("plus", "Create %s style" % DesignLibrary.kind_label(kind).to_lower(), Vector2(24, 24))
 		add.pressed.connect(func():
-			var key: String = {DesignLibrary.KIND_TEXT: "text_style_id", DesignLibrary.KIND_EFFECT: "effect_style_id"}.get(kind, "fill_style_id")
+			var key := DesignLibrary.key_for_kind(kind)
 			var id := state.create_style(key)
 			_open_editor.call_deferred(id))
 		head.add_child(add)

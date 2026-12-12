@@ -4,7 +4,8 @@ extends PopupPanel
 ## Every change edits the style itself, so every layer that uses it updates
 ## at once. Colour styles list their paints (solid colours can be edited
 ## here; gradients and images keep what they were made from), text styles
-## show their typography, and effect styles their shadows and blurs.
+## show their typography, effect styles their shadows and blurs, and grid
+## styles their layout grids.
 
 const WIDTH := 260.0
 
@@ -113,6 +114,8 @@ func _refresh() -> void:
 			_build_paints(st["value"])
 		DesignLibrary.KIND_TEXT:
 			_build_text(st["value"])
+		DesignLibrary.KIND_GRID:
+			_build_grids(st["value"])
 		_:
 			_build_effects(st["value"])
 
@@ -340,3 +343,68 @@ func _edit_effect(i: int, fn: Callable, merge := false) -> void:
 		return
 	s[i] = fn.call(s[i])
 	_set_value(s, "Edit effect style", merge)
+
+
+# --- Grid styles --------------------------------------------------------------
+
+func _build_grids(grids: Array) -> void:
+	var add := ToolbarButton.new("plus", "Add layout guide", Vector2(24, 24))
+	add.pressed.connect(func():
+		var s := LayoutGrid.copy_list(_style()["value"])
+		s.insert(0, LayoutGrid.create())
+		_set_value(s, "Add layout guide"))
+	_caption("Layout guides", add)
+	for i in grids.size():
+		var g: Dictionary = grids[i]
+		var pattern := str(g["pattern"])
+		var head := HBoxContainer.new()
+		var kinds := []
+		for p in LayoutGrid.PATTERNS:
+			kinds.append([p, LayoutGrid.label(p)])
+		head.add_child(_option(kinds, pattern, func(m): _edit_grid(i, func(x): return LayoutGrid.change_pattern(x, m))))
+		var remove := ToolbarButton.new("minus", "Remove", Vector2(24, 24))
+		remove.pressed.connect(func():
+			var s := LayoutGrid.copy_list(_style()["value"])
+			if i < s.size():
+				s.remove_at(i)
+				_set_value(s, "Remove layout guide"))
+		head.add_child(remove)
+		_values.add_child(head)
+		if pattern == LayoutGrid.GRID:
+			var size := _number(float(g["size"]), "", "grid_grid", func(x): _set_grid_key(i, "size", x), 1.0)
+			size.tooltip_text = "Size"
+			_values.add_child(size)
+		else:
+			var count := _number(float(g["count"]), "", "txt:#", func(x): _set_grid_key(i, "count", x), 0.0)
+			count.tooltip_text = "Count (0 for Auto)"
+			if int(g["count"]) == 0:
+				count.text = "Auto"
+			var gutter := _number(float(g["gutter"]), "", "gap_h" if pattern == LayoutGrid.COLUMNS else "gap_v", func(x): _set_grid_key(i, "gutter", x), 0.0)
+			gutter.tooltip_text = "Gutter"
+			_values.add_child(_pair(count, gutter))
+			var margin := _number(float(g["margin"]), "", "txt:M", func(x): _set_grid_key(i, "margin", x), 0.0)
+			margin.tooltip_text = "Margin"
+			var section := _number(float(g["section"]), "", "txt:W" if pattern == LayoutGrid.COLUMNS else "txt:H", func(x): _set_grid_key(i, "section", x), 1.0)
+			section.tooltip_text = "Width" if pattern == LayoutGrid.COLUMNS else "Height"
+			_values.add_child(_pair(margin, section))
+		var swatch := ColorPickerButton.new()
+		swatch.custom_minimum_size = Vector2(0, 26)
+		swatch.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		swatch.focus_mode = Control.FOCUS_NONE
+		swatch.color = LayoutGrid.color_of(g)
+		swatch.color_changed.connect(func(c): _set_grid_key(i, "color", c.to_html(true), true))
+		_values.add_child(swatch)
+
+
+func _set_grid_key(i: int, key: String, value: Variant, merge := false) -> void:
+	_edit_grid(i, func(g):
+		g[key] = value
+		return g, merge)
+
+
+func _edit_grid(i: int, fn: Callable, merge := false) -> void:
+	var s := LayoutGrid.copy_list(_style()["value"])
+	if i >= s.size():
+		return
+	s[i] = LayoutGrid.normalize(fn.call(s[i]))
+	_set_value(s, "Edit grid style", merge)

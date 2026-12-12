@@ -343,6 +343,9 @@ func _refit_group(group: DesignNode) -> void:
 		if not result["paths"].is_empty():
 			bounds = result["bounds"]
 			has_any = true
+	if not has_any and group.is_transformed():
+		bounds = _turned_fit(group)
+		has_any = bounds != Rect2()
 	if not has_any:
 		var kids := get_children(group.id)
 		var masks := mask_map(kids)
@@ -357,6 +360,39 @@ func _refit_group(group: DesignNode) -> void:
 		group.position = bounds.position
 		group.size = bounds.size
 		node_changed.emit(group.id)
+
+
+## The box (unturned, as `position` and `size` store it) that fits a turned
+## group's children in the group's own frame, so that turned through the
+## group's angle about its centre it wraps them tightly. Rect2() when the
+## group has nothing to fit.
+func _turned_fit(group: DesignNode) -> Rect2:
+	var unturn := Transform2D(deg_to_rad(group.rotation), Vector2.ZERO)
+	var kids := get_children(group.id)
+	var masks := mask_map(kids)
+	var has_any := false
+	var local := Rect2()
+	for child in kids:
+		if masks.has(child.id):
+			continue
+		for p in turned_fit_points(child):
+			var q: Vector2 = unturn * p
+			local = Rect2(q, Vector2.ZERO) if not has_any else local.expand(q)
+			has_any = true
+	if not has_any:
+		return Rect2()
+	var center: Vector2 = unturn.affine_inverse() * local.get_center()
+	return Rect2(center - local.size * 0.5, local.size)
+
+
+## Points (document coordinates) whose extent is a layer's extent in any
+## direction: its outline where that is exact, its turned box otherwise.
+static func turned_fit_points(node: DesignNode) -> PackedVector2Array:
+	if node.type in [DesignNode.TYPE_LINE, DesignNode.TYPE_ELLIPSE, DesignNode.TYPE_POLYGON, DesignNode.TYPE_STAR]:
+		var outline := node.get_outline()
+		if not outline.is_empty():
+			return outline
+	return node.get_corners()
 
 
 ## Brings `id` and its ancestors up to date after a change inside them,
@@ -1973,7 +2009,7 @@ func _link_props(node: DesignNode, skip: Dictionary, force: bool) -> Dictionary:
 		var style := library.get_style(str(data[style_key]))
 		if style.is_empty() or style["kind"] != DesignLibrary.kind_for_key(style_key):
 			continue
-		if style_key == "text_style_id" and node.type != DesignNode.TYPE_TEXT:
+		if not DesignLibrary.key_applies(style_key, node.type):
 			continue
 		props.merge(DesignLibrary.style_props(style, style_key, data), true)
 	for key in ["fills", "strokes"]:

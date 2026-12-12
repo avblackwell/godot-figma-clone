@@ -845,7 +845,7 @@ static func transform_subtrees(before: Dictionary, root_after: Dictionary, use_c
 			var from := rect_of(parent_before)
 			var to := rect_of(after[parent_id])
 			if str(parent_before["type"]) in [DesignNode.TYPE_GROUP, DesignNode.TYPE_BOOLEAN]:
-				d.merge(map_props(before[id], from, to), true)
+				d.merge(map_in_group(before[id], parent_before, after[parent_id]), true)
 			elif str(parent_before["type"]) == DesignNode.TYPE_SECTION and not from.size.is_equal_approx(to.size):
 				# Resizing a section leaves what is inside it where it is.
 				pass
@@ -863,6 +863,29 @@ static func transform_subtrees(before: Dictionary, root_after: Dictionary, use_c
 				d["y"] = float(d["y"]) + to.position.y - from.position.y
 		after[id] = d
 	return after
+
+
+## A group child's data (`child`) mapped as its group goes from
+## `group_before` to `group_after`. A turned group scales its children in
+## its own frame, so layers that turn with it stay true rectangles.
+static func map_in_group(child: Dictionary, group_before: Dictionary, group_after: Dictionary) -> Dictionary:
+	var from := rect_of(group_before)
+	var to := rect_of(group_after)
+	var a0 := float(group_before.get("rotation", 0.0))
+	var a1 := float(group_after.get("rotation", a0))
+	if is_zero_approx(a0) and is_zero_approx(a1):
+		return map_props(child, from, to)
+	var node := DesignNode.from_dict(child)
+	if node == null:
+		return map_props(child, from, to)
+	node.rotate_about(from.get_center(), -a0)
+	var local: Dictionary = child.duplicate()
+	local.merge(node.to_dict(), true)
+	local.merge(map_props(local, from, to), true)
+	var placed := DesignNode.from_dict(local)
+	placed.rotate_about(to.get_center(), a1)
+	local.merge(placed.to_dict(), true)
+	return local
 
 
 ## True when a child (as snapshot data) follows its constraints as its parent
@@ -3516,6 +3539,8 @@ static func style_key_for(prop_key: String) -> String:
 			return "stroke_style_id"
 		"effects":
 			return "effect_style_id"
+		"layout_grids":
+			return "grid_style_id"
 		"text":
 			return "text_style_id"
 	return "fill_style_id"
@@ -3523,7 +3548,7 @@ static func style_key_for(prop_key: String) -> String:
 
 ## A name for a new style of `kind` that no style uses yet.
 func next_style_name(kind: String) -> String:
-	var base: String = {DesignLibrary.KIND_PAINT: "Color", DesignLibrary.KIND_TEXT: "Text", DesignLibrary.KIND_EFFECT: "Effect"}.get(kind, "Style")
+	var base := DesignLibrary.kind_label(kind)
 	var taken := {}
 	for st in document.library.styles:
 		taken[st["name"]] = true
@@ -3539,9 +3564,7 @@ func next_style_name(kind: String) -> String:
 ## new style's id.
 func create_style(style_key: String, style_name := "") -> String:
 	var kind := DesignLibrary.kind_for_key(style_key)
-	var ids := get_editable_ids()
-	if kind == DesignLibrary.KIND_TEXT:
-		ids = ids.filter(func(id): return document.get_node_by_id(id).type == DesignNode.TYPE_TEXT)
+	var ids := get_editable_ids().filter(func(id): return DesignLibrary.key_applies(style_key, document.get_node_by_id(id).type))
 	if style_name.strip_edges() == "":
 		style_name = next_style_name(kind)
 	var value: Variant
@@ -3549,6 +3572,8 @@ func create_style(style_key: String, style_name := "") -> String:
 		value = DesignLibrary.style_value_from(DesignNode.create(DesignNode.TYPE_TEXT if kind == DesignLibrary.KIND_TEXT else DesignNode.TYPE_RECT).to_dict(), kind, style_key)
 		if kind == DesignLibrary.KIND_EFFECT:
 			value = [DesignEffect.create()]
+		elif kind == DesignLibrary.KIND_GRID:
+			value = [LayoutGrid.create()]
 	else:
 		value = DesignLibrary.style_value_from(document.get_node_by_id(ids[0]).to_dict(), kind, style_key)
 	var style := DesignLibrary.make_style(kind, style_name, value)
@@ -3575,9 +3600,7 @@ func apply_style(style_id: String, style_key: String) -> void:
 	var style := document.library.get_style(style_id)
 	if style.is_empty():
 		return
-	var ids := get_editable_ids()
-	if style_key == "text_style_id":
-		ids = ids.filter(func(id): return document.get_node_by_id(id).type == DesignNode.TYPE_TEXT)
+	var ids := get_editable_ids().filter(func(id): return DesignLibrary.key_applies(style_key, document.get_node_by_id(id).type))
 	var before := snapshot(ids)
 	var after := {}
 	for id in before:

@@ -108,6 +108,87 @@ func _blit(tex: Texture2D, rect: Rect2, modulate: Color, clip: PackedVector2Arra
 		canvas._ci.draw_colored_polygon(poly, modulate, uvs, tex)
 
 
+# --- Soft masks ---------------------------------------------------------------
+
+const MASK_SHADER := preload("res://shaders/soft_mask.gdshader")
+
+
+## True if `mask` fades the layers above it unevenly: an alpha or luminance
+## mask whose top visible fill is a gradient or an image. Solid paints fade
+## evenly, which CanvasContent draws by clipping.
+func handles_mask(mask: DesignNode) -> bool:
+	if mask.mask_type == DesignNode.MASK_VECTOR or mask.is_group():
+		return false
+	for i in range(mask.fills.size() - 1, -1, -1):
+		var paint: Dictionary = mask.fills[i]
+		if Paint.is_visible(paint):
+			return paint.get("type", Paint.SOLID) != Paint.SOLID
+	return false
+
+
+## Draws the layers `ids` (siblings above `mask`) through the mask's own
+## pixels: each point keeps as much as the mask's alpha (or luminance) there.
+func draw_masked(mask: DesignNode, ids: Array, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
+	var key := "mask:" + mask.id
+	var zoom := canvas.zoom
+	var view := Rect2(canvas.screen_to_world(Vector2.ZERO), canvas.size / zoom)
+	var full := DesignExporter.render_bounds(mask, child_map).grow(MARGIN_PX / zoom)
+	var needed := full.intersection(view)
+	if needed.size.x <= 0.0 or needed.size.y <= 0.0 or ids.is_empty():
+		return
+	_used[key] = true
+	var signature := ",".join(ids)
+	var entry: Dictionary = _entries.get(key, {})
+	if entry.is_empty() or entry["version"] != _version or not is_equal_approx(entry["zoom"], zoom) \
+			or entry["signature"] != signature or not entry["area"].encloses(needed):
+		var area := full
+		if full.size.x * zoom > MAX_TEXTURE or full.size.y * zoom > MAX_TEXTURE:
+			area = full.intersection(view.grow_individual(view.size.x * 0.5, view.size.y * 0.5, view.size.x * 0.5, view.size.y * 0.5))
+		var scale := zoom
+		var longest := maxf(area.size.x, area.size.y)
+		if longest * scale > MAX_TEXTURE:
+			scale = MAX_TEXTURE / longest
+		var px := Vector2i(maxi(1, ceili(area.size.x * scale)), maxi(1, ceili(area.size.y * scale)))
+		area.size = Vector2(px) / scale
+		if entry.is_empty():
+			entry = _build_mask()
+			_entries[key] = entry
+		entry["version"] = _version
+		entry["zoom"] = zoom
+		entry["signature"] = signature
+		entry["area"] = area
+		_setup_proxy(entry["content"], {"ids": ids.duplicate()}, area, scale, px)
+		_setup_proxy(entry["mask"], {"id": mask.id}, area, scale, px)
+		var vp: SubViewport = entry["root"]
+		vp.size = px
+		entry["rect_node"].size = Vector2(px)
+		entry["material"].set_shader_parameter("luminance", mask.mask_type == DesignNode.MASK_LUMINANCE)
+		vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+	_blit(entry["root"].get_texture(), entry["area"], Color(1, 1, 1, alpha), clip)
+
+
+## A composite viewport over two proxies: the masked layers and the mask.
+func _build_mask() -> Dictionary:
+	var content := _proxy_viewport()
+	var mask := _proxy_viewport()
+	var vp := SubViewport.new()
+	vp.transparent_bg = true
+	vp.disable_3d = true
+	vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	var rect := ColorRect.new()
+	var mat := ShaderMaterial.new()
+	mat.shader = MASK_SHADER
+	mat.set_shader_parameter("content", content.get_texture())
+	mat.set_shader_parameter("mask_tex", mask.get_texture())
+	rect.material = mat
+	vp.add_child(rect)
+	# Proxies are children, so they render before the composite.
+	vp.add_child(content)
+	vp.add_child(mask)
+	add_child(vp)
+	return {"root": vp, "content": content, "mask": mask, "material": mat, "rect_node": rect}
+
+
 # --- Chains -----------------------------------------------------------------
 
 ## The area a layer and its children paint, before effects.

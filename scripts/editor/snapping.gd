@@ -83,6 +83,30 @@ func snap_point(p: Vector2, snap_x := true, snap_y := true) -> Vector2:
 	return p
 
 
+## The distance along `dir` (a unit vector) that brings the nearest of
+## `points` onto a target line, or NAN when none is within the threshold.
+## Used for the edges of a turned layer, which can only move along its own
+## axis: a point that slides along `dir` crosses a vertical line and a
+## horizontal one, and either can catch it.
+func snap_along(points: Array, dir: Vector2) -> float:
+	var best := NAN
+	for axis in 2:
+		var step: float = dir[axis]
+		# Nearly parallel to the lines of this axis: the edge would have to
+		# travel far to reach one, which feels like a jump rather than a snap.
+		if absf(step) < 0.2:
+			continue
+		for p in points:
+			for t in _lines[axis]:
+				var gap: float = t - p[axis]
+				if absf(gap) > threshold:
+					continue
+				var s := gap / step
+				if is_nan(best) or absf(s) < absf(best):
+					best = s
+	return best
+
+
 ## Offset for a selection being moved to `rect`: edges and centres snap to
 ## other layers' edges and centres, or the selection snaps to a spot where it
 ## would be spaced equally with its neighbours, whichever is closer.

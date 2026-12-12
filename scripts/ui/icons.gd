@@ -606,6 +606,11 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 		"style_effect":
 			ci.draw_rect(Rect2(p.call(4.5, 4.5), Vector2(9, 9) * s), Color(color, color.a * 0.35))
 			_stroke_rect(ci, Rect2(p.call(2.5, 2.5), Vector2(9, 9) * s), color, w)
+		"style_grid":
+			_stroke_rect(ci, Rect2(p.call(2.5, 2.5), Vector2(11, 11) * s), color, w)
+			for v in [6.17, 9.83]:
+				ci.draw_line(p.call(v, 2.5), p.call(v, 13.5), Color(color, color.a * 0.6), w * 0.8, true)
+				ci.draw_line(p.call(2.5, v), p.call(13.5, v), Color(color, color.a * 0.6), w * 0.8, true)
 		_:
 			if icon.begins_with("txt:"):
 				# A short text label in place of a drawn icon ("txt:Aa").

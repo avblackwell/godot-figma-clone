@@ -29,8 +29,8 @@ extends RefCounted
 ##
 ## Boolean groups are containers too: they combine their children's shapes
 ## with `boolean_op` (PathBoolean.OPS) and paint the result with their own
-## fill and stroke, while the children stay editable. Like a group, a boolean
-## group stores no rotation and DesignDocument fits its box to the result.
+## fill and stroke, while the children stay editable. A boolean group stores
+## no rotation, and DesignDocument fits its box to the result.
 ##
 ## A vector layer can hold several sub-paths (after flattening or a boolean
 ## result): `path_subpaths` lists [vertex count, closed] for each, in order,
@@ -41,8 +41,10 @@ extends RefCounted
 ## `parent_id`. Every layer keeps absolute document coordinates, so moving a
 ## container means moving its descendants too (AppState does that). A group's
 ## position and size always fit its children; DesignDocument keeps them in
-## sync, so like a line a group stores no rotation of its own: turning it turns
-## its children. A frame has its own geometry, fill, stroke and rotation, and
+## sync. A group keeps the angle it was turned by in `rotation` (it never
+## flips): its box fits its children in its own turned frame, so the box and
+## the rotation field turn with it, while turning it also turns its
+## children. A frame has its own geometry, fill, stroke and rotation, and
 ## can clip its children.
 ##
 ## A frame can use auto layout (`layout_mode` horizontal or vertical): its
@@ -381,6 +383,8 @@ var fill_style_id := ""
 var stroke_style_id := ""
 var text_style_id := ""
 var effect_style_id := ""
+## Grid style the frame's layout grids come from, or "".
+var grid_style_id := ""
 ## Property key -> id of the variable bound to it (see DesignLibrary.BINDABLE).
 var bound_variables := {}
 ## Collection id -> mode id: the variable modes this layer and everything
@@ -1232,10 +1236,17 @@ func intersects_rect(rect: Rect2) -> bool:
 
 # --- Rotation and flipping --------------------------------------------------
 
-## True for layers whose own box can be turned or flipped. Lines turn their
-## end points instead, and groups turn their children.
+## True for layers whose own box can be turned. Lines turn their end points
+## instead. A group keeps an angle too, but its box always fits its children
+## (see DesignDocument), and it never flips (see can_flip()).
 func has_own_rotation() -> bool:
-	return type != TYPE_LINE and type != TYPE_GROUP and type != TYPE_SECTION and type != TYPE_SLICE and type != TYPE_BOOLEAN
+	return type != TYPE_LINE and type != TYPE_SECTION and type != TYPE_SLICE and type != TYPE_BOOLEAN
+
+
+## True for layers whose own box can be mirrored. Flipping a group mirrors
+## its children and turns its angle the other way.
+func can_flip() -> bool:
+	return has_own_rotation() and type != TYPE_GROUP
 
 
 ## Turns the layer about `pivot` by `degrees` (positive is counter-clockwise).
@@ -1273,6 +1284,8 @@ func flip_about(pivot: Vector2, horizontal: bool) -> void:
 	# Mirroring a turned box equals turning the other way with the box's own
 	# axis flipped.
 	rotation = normalize_degrees(-rotation)
+	if not can_flip():
+		return
 	if horizontal:
 		flip_x = not flip_x
 	else:
@@ -1361,6 +1374,7 @@ func to_dict() -> Dictionary:
 		"stroke_style_id": stroke_style_id,
 		"text_style_id": text_style_id,
 		"effect_style_id": effect_style_id,
+		"grid_style_id": grid_style_id,
 		"bound_variables": bound_variables.duplicate(),
 		"variable_modes": variable_modes.duplicate(),
 		"component_props": component_props.duplicate(true),
@@ -1570,6 +1584,8 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 	for key in DesignLibrary.STYLE_KEYS:
 		if data.has(key):
 			set(key, str(data[key]) if data[key] != null else "")
+	if type != TYPE_FRAME:
+		grid_style_id = ""
 	if data.has("bound_variables"):
 		bound_variables = _string_map(data["bound_variables"], DesignLibrary.BINDABLE.keys())
 	if data.has("variable_modes"):
@@ -1608,6 +1624,7 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		prop_values = {}
 	if not has_own_rotation():
 		rotation = 0.0
+	if not can_flip():
 		flip_x = false
 		flip_y = false
 	if type != TYPE_LINE:
@@ -1647,7 +1664,7 @@ static func _string_map(raw: Variant, allowed: Array = []) -> Dictionary:
 
 ## True when the layer uses a style or a variable.
 func has_links() -> bool:
-	if fill_style_id != "" or stroke_style_id != "" or text_style_id != "" or effect_style_id != "":
+	if fill_style_id != "" or stroke_style_id != "" or text_style_id != "" or effect_style_id != "" or grid_style_id != "":
 		return true
 	if not bound_variables.is_empty():
 		return true

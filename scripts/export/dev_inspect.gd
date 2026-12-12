@@ -219,7 +219,7 @@ static func typography(doc: DesignDocument, node: DesignNode) -> Array:
 ## The styles the layer uses: [{"kind", "name", "role"}].
 static func used_styles(doc: DesignDocument, node: DesignNode) -> Array:
 	var out := []
-	var roles := {"fill_style_id": "Fill", "stroke_style_id": "Stroke", "text_style_id": "Text", "effect_style_id": "Effect"}
+	var roles := {"fill_style_id": "Fill", "stroke_style_id": "Stroke", "text_style_id": "Text", "effect_style_id": "Effect", "grid_style_id": "Grid"}
 	for key in DesignLibrary.STYLE_KEYS:
 		var id := str(node.get(key))
 		if id == "" or not doc.library.has_style(id):
