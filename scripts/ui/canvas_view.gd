@@ -191,6 +191,7 @@ func setup(p_state: AppState) -> void:
 	add_child(effects)
 	effects.setup(self)
 	state.document.changed.connect(queue_redraw)
+	state.document.image_textures_updated.connect(queue_redraw)
 	state.document.current_page_changed.connect(_restore_page_view)
 	state.selection_changed.connect(queue_redraw)
 	state.tool_changed.connect(func(_t): end_text_edit(); end_crop_edit(); _update_cursor(); queue_redraw())
@@ -2773,7 +2774,9 @@ func _draw_crop_ghost() -> void:
 	var node := _crop_node()
 	if node == null or not node.visible:
 		return
-	var tex := state.document.get_image_texture(node.fill_image)
+	var i := node.image_paint_index()
+	var filters := Paint.get_filters(node.fills[i]) if i >= 0 else {}
+	var tex := state.document.get_image_texture(node.fill_image, false, filters)
 	if tex == null:
 		return
 	_crop_shown = _image_shown_rect(node)

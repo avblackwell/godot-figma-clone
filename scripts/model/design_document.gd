@@ -34,6 +34,8 @@ signal library_changed
 signal reset
 ## Emitted after any of the above.
 signal changed
+## A full-size adjusted image finished in the background; redraw to show it.
+signal image_textures_updated
 
 const FORMAT := "godot-design-document"
 ## Version 2 added pages. Version 1 files open as a single page.
@@ -82,6 +84,23 @@ var library := DesignLibrary.new()
 var _force_links := false
 var _textures := {}
 var _image_sizes := {}
+## Adjusted images (see ImagePaint.adjust()): "hash|filters" ->
+## [texture, repeating texture, plain texture, full size?], least recently
+## used first.
+var _adjusted := {}
+## Decoded images kept for adjusting: hash -> Image, least recently used first.
+var _sources := {}
+## Small copies of _sources, adjusted while full-size copies bake.
+var _source_previews := {}
+## Background bakes: hash -> {"task": id, "key": cache key, "next": [cache
+## key, filters] or []}.
+var _bakes := {}
+## Placed files that were scaled down: hash of the file -> stored hash.
+var _downscaled_from := {}
+## Whether full-size adjusted images are made on a worker thread (showing a
+## small copy until then). Tests turn this off to get them at once.
+var bake_in_background := true
+var _bake_serial := 0
 ## Boolean groups waiting for end_batch() to work out their result.
 var _pending_refit := {}
 
@@ -989,13 +1008,29 @@ func _repair_tree() -> void:
 
 ## Adds an image file's bytes to the store. Returns its hash, or "" when the
 ## bytes are not a readable image.
-func add_image(bytes: PackedByteArray) -> String:
+## With `downscale`, an image larger than ImagePaint.MAX_IMAGE_SIDE is
+## stored scaled down to fit it (as JPEG when it was an opaque JPEG, PNG
+## otherwise), the way placing a huge photo works in design tools. Images
+## coming back from files and the clipboard are stored as they are.
+func add_image(bytes: PackedByteArray, downscale := true) -> String:
 	var key := ImagePaint.hash_bytes(bytes)
 	if images.has(key):
 		return key
+	if _downscaled_from.has(key) and images.has(_downscaled_from[key]):
+		return _downscaled_from[key]
 	var img := ImagePaint.decode(bytes)
 	if img == null:
 		return ""
+	var small := ImagePaint.downscaled(img) if downscale else null
+	if small:
+		var jpeg := bytes.size() > 2 and bytes[0] == 0xFF and bytes[1] == 0xD8
+		var original := key
+		bytes = small.save_jpg_to_buffer(0.92) if jpeg and not small.detect_alpha() else small.save_png_to_buffer()
+		img = small
+		key = ImagePaint.hash_bytes(bytes)
+		_downscaled_from[original] = key
+		if images.has(key):
+			return key
 	images[key] = bytes
 	_image_sizes[key] = img.get_size()
 	return key
@@ -1020,9 +1055,14 @@ func get_image_size(key: String) -> Vector2:
 
 
 ## A texture for drawing the image. `repeat` gives one that tiles.
-func get_image_texture(key: String, repeat := false) -> Texture2D:
+## `filters` are an image paint's adjustments; with any set, the texture is
+## an adjusted copy (see get_adjusted_texture()).
+func get_image_texture(key: String, repeat := false, filters := {}) -> Texture2D:
 	if not images.has(key):
 		return null
+	if ImagePaint.has_adjustments(filters):
+		var entry := _adjusted_entry(key, filters)
+		return null if entry.is_empty() else entry[1 if repeat else 0]
 	if not _textures.has(key):
 		var img := ImagePaint.decode(images[key])
 		if img == null:
@@ -1043,11 +1083,147 @@ func get_image_texture(key: String, repeat := false) -> Texture2D:
 	return _textures[key][1 if repeat else 0]
 
 
-## The plain texture (for thumbnails in the UI).
-func get_image_thumbnail(key: String) -> Texture2D:
+## The plain texture (for thumbnails in the UI), adjusted by `filters`.
+func get_image_thumbnail(key: String, filters := {}) -> Texture2D:
+	if ImagePaint.has_adjustments(filters) and images.has(key):
+		var entry := _adjusted_entry(key, filters)
+		return null if entry.is_empty() else entry[2]
 	if get_image_texture(key) == null:
 		return null
 	return _textures[key][2]
+
+
+## The stored image with `filters` applied, at full size (for export). null
+## if the image is missing.
+func get_adjusted_image(key: String, filters := {}) -> Image:
+	var src := _source_image(key)
+	if src == null:
+		return null
+	return ImagePaint.adjust(src, filters)
+
+
+## Whether the adjusted texture for `key` and `filters` is the full-size one
+## rather than the small copy shown while it bakes.
+func is_adjusted_texture_ready(key: String, filters := {}) -> bool:
+	var ck := key + "|" + ImagePaint.filters_key(filters)
+	return _adjusted.has(ck) and bool(_adjusted[ck][3])
+
+
+## The cache entry for an adjusted image, making it if needed. A large image
+## first gets a quickly adjusted small copy, and a full-size one is baked on
+## a worker thread; image_textures_updated tells when it is in.
+func _adjusted_entry(key: String, filters: Variant) -> Array:
+	var f := ImagePaint.normalize_filters(filters)
+	var ck := key + "|" + ImagePaint.filters_key(f)
+	if _adjusted.has(ck):
+		var hit: Array = _adjusted[ck]
+		_adjusted.erase(ck)
+		_adjusted[ck] = hit
+		return hit
+	var src := _source_image(key)
+	if src == null:
+		return []
+	var full := not bake_in_background or maxi(src.get_width(), src.get_height()) <= ADJUST_PREVIEW_SIDE
+	var img: Image
+	if full:
+		img = ImagePaint.adjust(src, f)
+	else:
+		if not _source_previews.has(key):
+			_source_previews[key] = ImagePaint.downscaled(src, ADJUST_PREVIEW_SIDE)
+		img = ImagePaint.adjust(_source_previews[key], f)
+		_queue_bake(key, ck, f)
+	return _store_adjusted(ck, img, full)
+
+
+const ADJUST_PREVIEW_SIDE := 512
+const ADJUSTED_CACHE_LIMIT := 16
+const SOURCE_CACHE_LIMIT := 4
+
+
+func _store_adjusted(ck: String, img: Image, full: bool) -> Array:
+	img = img.duplicate() as Image
+	img.generate_mipmaps()
+	var tex := ImageTexture.create_from_image(img)
+	var entry := []
+	for r in [false, true]:
+		var ct := CanvasTexture.new()
+		ct.diffuse_texture = tex
+		ct.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
+		ct.texture_repeat = CanvasItem.TEXTURE_REPEAT_ENABLED if r else CanvasItem.TEXTURE_REPEAT_DISABLED
+		entry.append(ct)
+	entry.append(tex)
+	entry.append(full)
+	_adjusted.erase(ck)
+	_adjusted[ck] = entry
+	while _adjusted.size() > ADJUSTED_CACHE_LIMIT:
+		_adjusted.erase(_adjusted.keys()[0])
+	return entry
+
+
+## The decoded image for `key` (uncompressed, without mipmaps), cached.
+func _source_image(key: String) -> Image:
+	if _sources.has(key):
+		var hit: Image = _sources[key]
+		_sources.erase(key)
+		_sources[key] = hit
+		return hit
+	if not images.has(key):
+		return null
+	var img := ImagePaint.decode(images[key])
+	if img == null:
+		return null
+	if img.is_compressed():
+		img.decompress()
+	if img.has_mipmaps():
+		img.clear_mipmaps()
+	if img.get_format() != Image.FORMAT_RGBA8:
+		img.convert(Image.FORMAT_RGBA8)
+	_sources[key] = img
+	while _sources.size() > SOURCE_CACHE_LIMIT:
+		var old: String = _sources.keys()[0]
+		_sources.erase(old)
+		_source_previews.erase(old)
+	return img
+
+
+## Bakes one full-size adjusted image per source image at a time; while one
+## runs, only the latest request waits (slider drags ask for many).
+func _queue_bake(key: String, ck: String, f: Dictionary) -> void:
+	if _bakes.has(key):
+		_bakes[key]["next"] = [ck, f]
+		return
+	var src := _source_image(key)
+	# The worker only writes `out`; nothing else reads it until it is done.
+	var out := [null]
+	_bake_serial += 1
+	var serial := _bake_serial
+	_bakes[key] = {"key": ck, "next": [], "out": out, "serial": serial}
+	_bakes[key]["task"] = WorkerThreadPool.add_task(func():
+		out[0] = ImagePaint.adjust(src, f)
+		_finish_bake.call_deferred(key, serial))
+
+
+## Takes in a finished bake. `serial` is the bake's own number; -1 takes
+## whichever bake is running (waiting for it).
+func _finish_bake(key: String, serial := -1) -> void:
+	if not _bakes.has(key) or (serial >= 0 and int(_bakes[key]["serial"]) != serial):
+		return
+	var job: Dictionary = _bakes[key]
+	WorkerThreadPool.wait_for_task_completion(job["task"])
+	_bakes.erase(key)
+	var result: Image = job["out"][0]
+	if result != null and images.has(key):
+		_store_adjusted(job["key"], result, true)
+		image_textures_updated.emit()
+	var next: Array = job["next"]
+	if not next.is_empty() and not is_adjusted_texture_ready(key, next[1]) and images.has(key):
+		_queue_bake(key, next[0], next[1])
+
+
+## Waits for background bakes to finish (tests, and before closing).
+func finish_bakes() -> void:
+	while not _bakes.is_empty():
+		_finish_bake(_bakes.keys()[0])
 
 
 ## Layers on every page.
@@ -1083,13 +1259,18 @@ func add_encoded_images(data: Dictionary) -> void:
 		if images.has(str(key)):
 			continue
 		var bytes := Marshalls.base64_to_raw(str(data[key]))
-		add_image(bytes)
+		add_image(bytes, false)
 
 
 func _clear_images() -> void:
+	finish_bakes()
 	images.clear()
 	_textures.clear()
 	_image_sizes.clear()
+	_adjusted.clear()
+	_sources.clear()
+	_source_previews.clear()
+	_downscaled_from.clear()
 
 
 func save_to_file(path: String) -> Error:
