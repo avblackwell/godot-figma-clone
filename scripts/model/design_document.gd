@@ -328,7 +328,7 @@ func _node_at_in(child_map: Dictionary, parent_id: String, point: Vector2, toler
 func nodes_in_rect(rect: Rect2, parent_id := "") -> Array:
 	var out := []
 	for node in get_children(parent_id):
-		if node.visible and not node.locked and rect.intersects(node.get_bounds(), true):
+		if node.visible and not node.locked and node.intersects_rect(rect):
 			out.append(node)
 	return out
 

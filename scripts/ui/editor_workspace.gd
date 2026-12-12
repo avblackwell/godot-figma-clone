@@ -166,6 +166,12 @@ func run_command(command: String) -> void:
 			state.toggle_visible_selected()
 		"toggle_lock":
 			state.toggle_locked_selected()
+		"flip_horizontal":
+			state.flip_selected(true)
+		"flip_vertical":
+			state.flip_selected(false)
+		"rotate_90":
+			state.rotate_selected(-90.0, "Rotate 90° right")
 		"align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom":
 			state.align_selection(command.trim_prefix("align_"))
 		"tool_move":
@@ -315,7 +321,7 @@ func _main_menu() -> PopupMenu:
 		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "-", "close_tab", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_minimize", "toggle_ui"]],
-		["Object", ["frame_selection", "group", "ungroup", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]],
+		["Object", ["frame_selection", "group", "ungroup", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
 	]:
 		menu.add_submenu_node_item(entry[0], Commands.make_menu(entry[1], _send))
 	menu.add_separator()
@@ -508,7 +514,7 @@ func _show_context_menu(screen_position: Vector2) -> void:
 		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "frame_selection", "group"]
 		if state.get_selected_nodes().any(func(n): return n.is_container()):
 			items.append("ungroup")
-		items += ["-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]
+		items += ["-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "-", "toggle_visible", "toggle_lock"]
 	Commands.fill_menu(_context_menu, items)
 	_context_menu.reset_size()
 	_context_menu.popup(Rect2i(Vector2i(screen_position), Vector2i.ZERO))

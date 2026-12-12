@@ -21,9 +21,10 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 - **Groups:** Ctrl+G groups the selection, Ctrl+Alt+G wraps it in a frame, Ctrl+Shift+G ungroups (or removes a frame, keeping its contents). A group always fits its children, scales them when resized, and disappears when its last child leaves.
 - **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label. A click picks a whole group or nested frame, while top-level frames let clicks through to their children. Double-click goes one level in, Ctrl-click picks the innermost layer, Enter selects children, Shift+Enter or Esc selects the parent, and a marquee started inside a top-level frame selects within it.
 - **Move and resize:** drag to move (Shift locks the axis, Alt-drag duplicates), corner and edge handles to resize one or many layers (Shift keeps proportions, Alt resizes from the centre), line end points with 45° snapping, arrow-key nudges (Shift for 10 px).
+- **Rotate and flip:** drag just outside a corner of the selection to rotate it about its centre (Shift snaps to 15°). A rotated layer keeps its own handles, so resizing follows its sides. Flip horizontally or vertically with Shift+H / Shift+V, the Object menu or the design panel, which also has a rotation field and a rotate 90° button. A multi-layer selection rotates and flips around its shared centre, and frames and groups turn their children with them.
 - **Pages:** a Pages section above the layers. Add a page with +, click to switch, double-click to rename, drag to reorder, right-click to duplicate or delete, and Page Up / Page Down to step through pages. Each page has its own layers, background, selection and view position. Collapse the section to just the open page's name, or drag its bottom edge to resize it. Layers copy and paste between pages, and undo returns to the page an edit was made on.
 - **Layers panel:** frontmost first, with children indented under their frame or group and arrows to expand or collapse them (selecting a nested layer on the canvas reveals it). Rename by double-click, drag to reorder, drop onto the middle of a frame or group row to move layers into it, hover to show and toggle visibility and lock.
-- **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection (X and Y measured from the parent frame), opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
+- **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection (X and Y measured from the parent frame; for one rotated layer, X/Y is its turned top-left corner and W/H its own size), rotation, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
 - **Images:** place images from the file picker (Ctrl + Shift + K, or the shape tool menu), by dragging files onto the window, or by pasting an image. With the place tool, click to drop each image at its natural size, drag to size it (proportions kept), or click a shape to fill it with the image. An image is a fill on a layer: the fill swatch opens a Solid / Image editor with Fill, Fit, Crop and Tile modes, tile scale, 90° rotation and Replace image. Double-click an image layer (or use Adjust crop) to move and scale the image inside it; Esc or Enter finishes. Images are stored once per document, inside the `.gdesign` file, and travel with copy and paste.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
 - **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt. Files saved before pages existed open as a single page.
@@ -52,6 +53,8 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Bring to front / back | Ctrl + Alt + ] / Ctrl + Alt + [ |
 | Previous / next page | Page Up / Page Down |
 | Show/hide, lock/unlock | Ctrl + Shift + H / Ctrl + Shift + L |
+| Flip horizontal / vertical | Shift + H / Shift + V |
+| Rotate in 15° steps | Shift while rotating |
 | Align left / h-center / right | Alt + A / Alt + H / Alt + D |
 | Align top / v-center / bottom | Alt + W / Alt + V / Alt + S |
 | Rulers / Outlines / Pixel grid | Shift + R / Ctrl + Y / Shift + ' |
@@ -84,4 +87,4 @@ The same commands run in GitHub Actions on every pull request.
 
 ## Not built yet
 
-Auto layout and constraints, rotation, vector path editing and boolean operations, text, image adjustments (exposure, contrast and so on), components, export, and real-time collaboration.
+Auto layout and constraints, vector path editing and boolean operations, text, image adjustments (exposure, contrast and so on), components, export, and real-time collaboration.

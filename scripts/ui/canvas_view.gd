@@ -2,10 +2,14 @@ class_name CanvasView
 extends Control
 ## The infinite canvas. Draws the document and handles navigation (scroll to
 ## pan, Ctrl/Cmd+scroll or pinch to zoom, Space/middle-drag or Hand tool to
-## pan) and the editing tools (select, move, resize, marquee, draw shapes and
-## frames, place images, crop image fills). Frames clip their children by
-## intersecting outlines with the frame's outline, so clipping needs no extra
-## render passes.
+## pan) and the editing tools (select, move, resize, rotate, marquee, draw
+## shapes and frames, place images, crop image fills). Frames clip their children by intersecting outlines
+## with the frame's outline, so clipping needs no extra render passes.
+##
+## The selection frame is the box the handles sit on: for one rotated or
+## flipped layer it is that layer's own box, turned with it; otherwise it is
+## the selection's axis-aligned bounds. Dragging just outside a corner of the
+## frame rotates the selection about the frame's centre.
 
 signal view_changed
 signal context_menu_requested(screen_position: Vector2)
@@ -22,10 +26,13 @@ const ACCENT := UiTheme.ACCENT
 const GRID_COLOR := Color(0, 0, 0, 0.07)
 const HANDLE_LINE_START := 100
 const HANDLE_LINE_END := 101
+## How far beyond a corner (screen pixels) the rotate zone reaches.
+const ROTATE_REACH := 16.0
+const ROTATE_SNAP := 15.0
 const FRAME_LABEL_SIZE := 11
 const FRAME_LABEL_GAP := 4.0
 
-enum Drag { NONE, PAN, MOVE, RESIZE, MARQUEE, CREATE, PLACE, CROP_MOVE, CROP_SCALE }
+enum Drag { NONE, PAN, MOVE, RESIZE, ROTATE, MARQUEE, CREATE, PLACE, CROP_MOVE, CROP_SCALE }
 
 const PLACE_PREVIEW_SIZE := 56.0
 const CROP_GHOST_ALPHA := 0.35
@@ -67,6 +74,13 @@ var _click_select_id := ""
 var _marquee_parent := ""
 var _handle := -1
 var _start_bounds := Rect2()
+## Maps _start_bounds (the frame's own box) into the document.
+var _start_xf := Transform2D.IDENTITY
+var _rotate_pivot := Vector2.ZERO
+var _rotate_start_angle := 0.0
+var _rotate_start_degrees := 0.0
+var _rotate_degrees := 0.0
+var _rotate_cursor_step := -1
 var _creating_id := ""
 var _duplicating := false
 var _marquee_base := []
@@ -326,7 +340,12 @@ func _on_left_press(mb: InputEventMouseButton) -> void:
 		_handle = handle
 		_roots = state.get_editable_ids()
 		_before = state.snapshot_subtrees(_roots)
-		_start_bounds = state.get_selection_bounds()
+		var frame := _selection_frame()
+		_start_bounds = frame["rect"]
+		_start_xf = frame["xf"]
+		return
+	if _rotate_corner_at(mb.position) != -1:
+		_begin_rotate(mb.position)
 		return
 	if mb.double_click and not mb.shift_pressed:
 		# Double-click goes one level into the selected frame or group.
@@ -406,6 +425,8 @@ func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 			_drag_move(world, mm.shift_pressed)
 		Drag.RESIZE:
 			_drag_resize(world, mm.shift_pressed, mm.alt_pressed)
+		Drag.ROTATE:
+			_drag_rotate(world, mm.shift_pressed)
 		Drag.MARQUEE:
 			_drag_marquee(pos)
 		Drag.CREATE:
@@ -432,6 +453,9 @@ func _finish_drag() -> void:
 		Drag.RESIZE:
 			if was_active:
 				state.commit_props("Resize", _before, state.snapshot(_before.keys()), true)
+		Drag.ROTATE:
+			if was_active:
+				state.commit_props("Rotate", _before, state.snapshot(_before.keys()), true)
 		Drag.CREATE:
 			_finish_create(was_active)
 		Drag.MARQUEE:
@@ -514,6 +538,12 @@ func _reparent_dragged() -> void:
 
 func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool) -> void:
 	var p := world.round()
+	var framed := _start_xf != Transform2D.IDENTITY
+	if framed:
+		# Work in the layer's own box; rounding only makes sense on the page.
+		p = _start_xf.affine_inverse() * world
+		if _is_axis_aligned(_start_xf):
+			p = p.round()
 	if _handle == HANDLE_LINE_START or _handle == HANDLE_LINE_END:
 		var id: String = _before.keys()[0]
 		var d: Dictionary = _before[id]
@@ -583,7 +613,45 @@ func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool) -> void:
 		else:
 			b = t + h
 	var new_bounds := Rect2(l, t, r - l, b - t).abs()
+	if framed:
+		# One rotated layer: its new box, placed back through its own turn.
+		var id: String = _roots[0]
+		var center := _start_xf * new_bounds.get_center()
+		var corner := center - new_bounds.size * 0.5
+		state.apply_live(AppState.transform_subtrees(_before, {id: {"x": corner.x, "y": corner.y, "width": new_bounds.size.x, "height": new_bounds.size.y}}))
+		return
 	state.apply_live(AppState.resize_subtrees(_before, _roots, ob, new_bounds))
+
+
+static func _is_axis_aligned(xf: Transform2D) -> bool:
+	return is_zero_approx(xf.x.x * xf.x.y)
+
+
+# --- Rotate -----------------------------------------------------------------
+
+func _begin_rotate(screen: Vector2) -> void:
+	_begin(Drag.ROTATE, screen)
+	_roots = state.get_editable_ids()
+	_before = state.snapshot_subtrees(_roots)
+	var line := _single_line_selected()
+	var frame := _selection_frame()
+	_rotate_pivot = line.get_center() if line else frame["xf"] * frame["rect"].get_center()
+	_rotate_start_angle = (_press_world - _rotate_pivot).angle()
+	_rotate_degrees = 0.0
+	_rotate_start_degrees = 0.0
+	if _roots.size() == 1:
+		_rotate_start_degrees = state.document.get_node_by_id(_roots[0]).get_rotation_degrees()
+
+
+## Shift snaps the angle to 15° steps: a single layer's own angle, or the
+## amount a multi-layer selection has turned.
+func _drag_rotate(world: Vector2, snap: bool) -> void:
+	var turned := -rad_to_deg(angle_difference(_rotate_start_angle, (world - _rotate_pivot).angle()))
+	if snap:
+		var target := snappedf(_rotate_start_degrees + turned, ROTATE_SNAP)
+		turned = target - _rotate_start_degrees
+	_rotate_degrees = turned
+	state.apply_live(AppState.rotate_snapshot(_before, _rotate_pivot, turned))
 
 
 static func _sign1(v: float) -> float:
@@ -596,6 +664,26 @@ static func _snap_angle(anchor: Vector2, p: Vector2) -> Vector2:
 		return p
 	var a := snappedf(rel.angle(), PI / 4.0)
 	return (anchor + Vector2.from_angle(a) * rel.length()).round()
+
+
+## The box the handles sit on: {"rect": box, "xf": box to document}.
+func _selection_frame() -> Dictionary:
+	var ids := state.get_editable_ids()
+	if ids.size() == 1:
+		var node := state.document.get_node_by_id(ids[0])
+		if node.is_transformed():
+			return {"rect": node.get_rect(), "xf": node.get_transform()}
+	return {"rect": state.get_selection_bounds(), "xf": Transform2D.IDENTITY}
+
+
+## Handle positions of the selection frame on screen (see _handle_points).
+func _frame_screen_points() -> PackedVector2Array:
+	var frame := _selection_frame()
+	var pts := _handle_points(frame["rect"])
+	var xf: Transform2D = frame["xf"]
+	for i in pts.size():
+		pts[i] = world_to_screen(xf * pts[i])
+	return pts
 
 
 ## Handle positions around `r`, clockwise from top-left:
@@ -633,24 +721,56 @@ func _handle_at(screen: Vector2) -> int:
 		if world_to_screen(line.position).distance_to(screen) <= HANDLE_GRAB:
 			return HANDLE_LINE_START
 		return -1
-	var r := _bounds_to_screen(state.get_selection_bounds())
-	var pts := _handle_points(r)
+	var pts := _frame_screen_points()
 	for i in [0, 2, 4, 6]:
-		if absf(pts[i].x - screen.x) <= HANDLE_GRAB and absf(pts[i].y - screen.y) <= HANDLE_GRAB:
+		if pts[i].distance_to(screen) <= HANDLE_GRAB * 1.2:
 			return i
 	# Edges resize anywhere along their length.
 	var g := HANDLE_GRAB * 0.75
-	if screen.x > r.position.x and screen.x < r.end.x:
-		if absf(screen.y - r.position.y) <= g:
-			return 1
-		if absf(screen.y - r.end.y) <= g:
-			return 5
-	if screen.y > r.position.y and screen.y < r.end.y:
-		if absf(screen.x - r.end.x) <= g:
-			return 3
-		if absf(screen.x - r.position.x) <= g:
-			return 7
+	for i in [1, 3, 5, 7]:
+		var a := pts[i - 1]
+		var b := pts[(i + 1) % 8]
+		var along := (screen - a).dot(b - a) / maxf((b - a).length_squared(), 0.0001)
+		if along > 0.0 and along < 1.0 and Geometry2D.get_closest_point_to_segment(screen, a, b).distance_to(screen) <= g:
+			return i
 	return -1
+
+
+## The corner (0-3 clockwise from the frame's top-left, or 4/5 for a line's
+## start/end) whose rotate zone is under `screen`, or -1.
+func _rotate_corner_at(screen: Vector2) -> int:
+	if state == null or state.tool != AppState.Tool.MOVE or state.get_editable_ids().is_empty():
+		return -1
+	var line := _single_line_selected()
+	if line:
+		if line.hit_test(screen_to_world(screen), HIT_TOLERANCE / zoom):
+			return -1
+		var ends := [world_to_screen(line.position), world_to_screen(line.get_end())]
+		for i in 2:
+			var d: float = ends[i].distance_to(screen)
+			if d > HANDLE_GRAB and d <= HANDLE_GRAB + ROTATE_REACH:
+				return 4 + i
+		return -1
+	var pts := _frame_screen_points()
+	var corners := PackedVector2Array([pts[0], pts[2], pts[4], pts[6]])
+	if Geometry2D.is_point_in_polygon(screen, corners):
+		return -1
+	for i in 4:
+		if corners[i].distance_to(screen) <= HANDLE_GRAB + ROTATE_REACH:
+			return i
+	return -1
+
+
+## Screen direction from the frame's centre out through a rotate zone.
+func _rotate_zone_angle(corner: int) -> float:
+	var line := _single_line_selected()
+	if line:
+		var c := world_to_screen(line.get_center())
+		var end := world_to_screen(line.position if corner == 4 else line.get_end())
+		return (end - c).angle()
+	var pts := _frame_screen_points()
+	var c := (pts[0] + pts[4]) * 0.5
+	return (pts[corner * 2] - c).angle()
 
 
 # --- Marquee ----------------------------------------------------------------
@@ -807,21 +927,45 @@ func _update_cursor(pos := Vector2(-1, -1)) -> void:
 			2, 6:
 				shape = CURSOR_BDIAGSIZE
 			_:
-				shape = CURSOR_MOVE if _drag == Drag.CROP_MOVE or _bounds_to_screen(_crop_shown).has_point(pos) else CURSOR_ARROW
+				var crop_node := _crop_node()
+				shape = CURSOR_MOVE if _drag == Drag.CROP_MOVE or (crop_node and _crop_shown.has_point(_screen_to_layer(crop_node, pos))) else CURSOR_ARROW
 	else:
 		var h := _handle if _drag == Drag.RESIZE else (_handle_at(pos) if _drag == Drag.NONE else -1)
-		match h:
-			0, 4:
-				shape = CURSOR_FDIAGSIZE
-			2, 6:
-				shape = CURSOR_BDIAGSIZE
-			1, 5:
-				shape = CURSOR_VSIZE
-			3, 7:
-				shape = CURSOR_HSIZE
-			HANDLE_LINE_START, HANDLE_LINE_END:
-				shape = CURSOR_CROSS
+		if h == HANDLE_LINE_START or h == HANDLE_LINE_END:
+			shape = CURSOR_CROSS
+		elif h >= 0:
+			shape = _resize_cursor(h)
+		elif _drag == Drag.ROTATE or (_drag == Drag.NONE and _rotate_corner_at(pos) != -1):
+			var angle := (pos - world_to_screen(_rotate_pivot)).angle() if _drag == Drag.ROTATE else _rotate_zone_angle(_rotate_corner_at(pos))
+			shape = _use_rotate_cursor(angle)
 	mouse_default_cursor_shape = shape
+
+
+## Resize cursor matching the on-screen direction of handle `h`.
+func _resize_cursor(h: int) -> CursorShape:
+	var pts := _frame_screen_points()
+	var dir := pts[h] - (pts[0] + pts[4]) * 0.5
+	var deg := fposmod(rad_to_deg(dir.angle()), 180.0)
+	if deg < 22.5 or deg >= 157.5:
+		return CURSOR_HSIZE
+	if deg < 67.5:
+		return CURSOR_FDIAGSIZE
+	if deg < 112.5:
+		return CURSOR_VSIZE
+	return CURSOR_BDIAGSIZE
+
+
+## Godot has no rotate cursor, so the canvas borrows the otherwise unused
+## "help" shape and gives it a drawn arrow facing the right way.
+func _use_rotate_cursor(angle: float) -> CursorShape:
+	if DisplayServer.get_name() == "headless":
+		return CURSOR_HELP
+	var step := int(roundf(fposmod(rad_to_deg(angle), 360.0) / 5.0)) % 72
+	if step != _rotate_cursor_step:
+		_rotate_cursor_step = step
+		var img := RotateCursor.get_image(angle)
+		Input.set_custom_mouse_cursor(img, Input.CURSOR_HELP, Vector2(img.get_width(), img.get_height()) * 0.5)
+	return CURSOR_HELP
 
 
 # --- Drawing ----------------------------------------------------------------
@@ -898,7 +1042,7 @@ func _draw_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: Pac
 func _draw_fill(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
 	if node.type == DesignNode.TYPE_LINE or not node.has_fill():
 		return
-	var b := node.get_bounds()
+	var b := node.get_rect()
 	if b.size.x <= 0.0 or b.size.y <= 0.0:
 		return
 	var pts := node.get_outline()
@@ -967,8 +1111,8 @@ func _draw_overlay() -> void:
 		var hovered := state.document.get_node_by_id(_hover_id)
 		if hovered and hovered.visible:
 			_draw_outline(hovered, ACCENT, 2.0)
-	var moving := _drag == Drag.MOVE and _drag_active
-	if moving and _drop_target_id != "":
+	var moving := (_drag == Drag.MOVE or _drag == Drag.ROTATE) and _drag_active
+	if _drag == Drag.MOVE and _drag_active and _drop_target_id != "":
 		var target := state.document.get_node_by_id(_drop_target_id)
 		if target:
 			_draw_outline(target, ACCENT, 1.0)
@@ -984,16 +1128,17 @@ func _draw_overlay() -> void:
 				_draw_handle(world_to_screen(line.position))
 				_draw_handle(world_to_screen(line.get_end()))
 			var length := line.size.length()
-			_draw_size_label(bounds, NumberField.format_number(length, 1))
+			_draw_size_label(bounds, _rotation_text() if _drag == Drag.ROTATE else NumberField.format_number(length, 1))
 		else:
-			var r := _bounds_to_screen(bounds)
-			if ids.size() > 1:
-				draw_rect(r, ACCENT, false, 1.0)
+			var pts := _frame_screen_points()
+			if ids.size() > 1 or state.document.get_node_by_id(ids[0]).is_transformed():
+				draw_polyline(PackedVector2Array([pts[0], pts[2], pts[4], pts[6], pts[0]]), ACCENT, 1.0, true)
 			if not moving:
-				var pts := _handle_points(r)
 				for i in [0, 2, 4, 6]:
 					_draw_handle(pts[i])
-			_draw_size_label(bounds, "%s × %s" % [NumberField.format_number(bounds.size.x, 1), NumberField.format_number(bounds.size.y, 1)])
+			var frame_size: Vector2 = _selection_frame()["rect"].size
+			var text := "%s × %s" % [NumberField.format_number(frame_size.x, 1), NumberField.format_number(frame_size.y, 1)]
+			_draw_size_label(bounds, _rotation_text() if _drag == Drag.ROTATE else text)
 	if _drag == Drag.MARQUEE and _drag_active:
 		draw_rect(_marquee_rect, Color(ACCENT, 0.08))
 		draw_rect(_marquee_rect, ACCENT, false, 1.0)
@@ -1018,6 +1163,15 @@ func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
 		screen_pts.append(world_to_screen(p))
 	screen_pts.append(screen_pts[0])
 	draw_polyline(screen_pts, color, width, true)
+
+
+func _rotation_text() -> String:
+	var degrees := _rotate_degrees
+	if _roots.size() == 1:
+		var node := state.document.get_node_by_id(_roots[0])
+		if node:
+			degrees = node.get_rotation_degrees()
+	return NumberField.format_number(degrees, 1) + "°"
 
 
 func _draw_handle(p: Vector2) -> void:
@@ -1099,16 +1253,34 @@ func _draw_image_fill(node: DesignNode, outline: PackedVector2Array, alpha: floa
 		# Missing image: a neutral placeholder so the layer stays visible.
 		draw_colored_polygon(outline, Color(0.85, 0.85, 0.85, paint_alpha))
 		return
+	# The image is laid out in the layer's own unrotated box, then turned and
+	# flipped with the layer.
+	var xf := node.get_transform()
+	var local := xf.affine_inverse() * outline
 	var shown := _image_shown_rect(node)
 	var colors := PackedColorArray([Color(1, 1, 1, paint_alpha)])
-	for part in ImagePaint.fill_polygons(outline, shown, node.image_mode, node.image_rotation):
-		draw_polygon(part[0], colors, part[1], tex)
+	for part in ImagePaint.fill_polygons(local, shown, node.image_mode, node.image_rotation):
+		draw_polygon(xf * part[0], colors, part[1], tex)
 
 
-## Where the node's whole image sits in document space.
+## Where the node's whole image sits, in the layer's unrotated box space.
 func _image_shown_rect(node: DesignNode) -> Rect2:
 	var isz := state.document.get_image_size(node.fill_image)
-	return ImagePaint.image_rect(node.get_bounds(), isz, node.image_mode, node.image_rotation, node.image_scale, node.image_crop)
+	return ImagePaint.image_rect(node.get_rect(), isz, node.image_mode, node.image_rotation, node.image_scale, node.image_crop)
+
+
+## Corners of a rect in the layer's box space, as drawn on screen.
+func _layer_rect_to_screen(node: DesignNode, r: Rect2) -> PackedVector2Array:
+	var xf := node.get_transform()
+	var out := PackedVector2Array()
+	for p in [r.position, Vector2(r.end.x, r.position.y), r.end, Vector2(r.position.x, r.end.y)]:
+		out.append(world_to_screen(xf * p))
+	return out
+
+
+## A screen point in the layer's unrotated box space.
+func _screen_to_layer(node: DesignNode, screen: Vector2) -> Vector2:
+	return node.get_transform().affine_inverse() * screen_to_world(screen)
 
 
 ## Screen position for dropping or pasting: the pointer if it is over the
@@ -1214,7 +1386,7 @@ func begin_crop_edit(id: String) -> void:
 		return
 	if node.image_mode != ImagePaint.MODE_CROP:
 		var shown := _image_shown_rect(node)
-		var crop := ImagePaint.crop_for(node.get_bounds(), shown)
+		var crop := ImagePaint.crop_for(node.get_rect(), shown)
 		state.set_props([id], {"image_mode": ImagePaint.MODE_CROP, "image_crop": [crop.position.x, crop.position.y, crop.size.x, crop.size.y]}, "Crop image")
 	state.set_selection([id])
 	_crop_id = id
@@ -1243,10 +1415,10 @@ func _crop_node() -> DesignNode:
 func _crop_corner_at(screen: Vector2) -> int:
 	if _crop_node() == null:
 		return -1
-	var pts := _handle_points(_bounds_to_screen(_crop_shown))
-	for i in [0, 2, 4, 6]:
-		if absf(pts[i].x - screen.x) <= HANDLE_GRAB and absf(pts[i].y - screen.y) <= HANDLE_GRAB:
-			return i
+	var pts := _layer_rect_to_screen(_crop_node(), _crop_shown)
+	for i in 4:
+		if pts[i].distance_to(screen) <= HANDLE_GRAB * 1.4:
+			return i * 2
 	return -1
 
 
@@ -1259,12 +1431,13 @@ func _begin_crop_drag(screen: Vector2) -> bool:
 	if corner != -1:
 		_begin(Drag.CROP_SCALE, screen)
 		_handle = corner
-	elif _bounds_to_screen(_crop_shown).has_point(screen):
+	elif _crop_shown.has_point(_screen_to_layer(node, screen)):
 		_begin(Drag.CROP_MOVE, screen)
 	else:
 		return false
 	_before = state.snapshot([_crop_id])
 	_start_bounds = _crop_shown
+	_press_world = _screen_to_layer(node, screen)
 	return true
 
 
@@ -1274,6 +1447,8 @@ func _drag_crop(world: Vector2, from_center: bool) -> void:
 	var node := _crop_node()
 	if node == null:
 		return
+	# Work in the layer's unrotated box space.
+	world = node.get_transform().affine_inverse() * world
 	var start := _start_bounds
 	var shown := start
 	if _drag == Drag.CROP_MOVE:
@@ -1291,7 +1466,7 @@ func _drag_crop(world: Vector2, from_center: bool) -> void:
 		var center := anchor + dir * new_size * 0.5 if not from_center else anchor
 		shown = Rect2(center - new_size * 0.5, new_size)
 	_crop_shown = shown
-	var crop := ImagePaint.crop_for(node.get_bounds(), shown)
+	var crop := ImagePaint.crop_for(node.get_rect(), shown)
 	state.document.set_node_props(_crop_id, {"image_crop": [crop.position.x, crop.position.y, crop.size.x, crop.size.y]})
 
 
@@ -1309,7 +1484,7 @@ func _draw_crop_ghost() -> void:
 	var uvs := PackedVector2Array()
 	for p in quad:
 		uvs.append(ImagePaint.uv_at(p, r, node.image_rotation))
-	draw_polygon(quad, PackedColorArray([Color(1, 1, 1, CROP_GHOST_ALPHA)]), uvs, tex)
+	draw_polygon(node.get_transform() * quad, PackedColorArray([Color(1, 1, 1, CROP_GHOST_ALPHA)]), uvs, tex)
 	var a := clampf(node.opacity, 0.0, 1.0)
 	_draw_fill(node, a, PackedVector2Array())
 	_draw_stroke(node, a, PackedVector2Array())
@@ -1319,9 +1494,10 @@ func _draw_crop_overlay() -> void:
 	var node := _crop_node()
 	if node == null:
 		return
-	var shown := _bounds_to_screen(_crop_shown)
-	draw_rect(shown, Color(ACCENT, 0.8), false, 1.0)
+	var pts := _layer_rect_to_screen(node, _crop_shown)
+	var ring := pts.duplicate()
+	ring.append(pts[0])
+	draw_polyline(ring, Color(ACCENT, 0.8), 1.0, true)
 	_draw_outline(node, ACCENT, 1.5)
-	var pts := _handle_points(shown)
-	for i in [0, 2, 4, 6]:
-		_draw_handle(pts[i])
+	for p in pts:
+		_draw_handle(p)

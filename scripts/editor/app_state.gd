@@ -68,23 +68,47 @@ static func is_shape_tool(t: int) -> bool:
 
 ## Maps a layer's geometry from one bounding box to another. Used for resizing
 ## a selection on the canvas and for editing X/Y/W/H in the properties panel.
+## A rotated layer keeps its angle where it can: its centre is mapped, and its
+## sides are stretched by how much the mapping stretches their directions.
 static func map_props(data: Dictionary, from: Rect2, to: Rect2) -> Dictionary:
 	var factor := Vector2(
 		to.size.x / from.size.x if from.size.x > 0.0 else 1.0,
 		to.size.y / from.size.y if from.size.y > 0.0 else 1.0)
 	var pos := Vector2(float(data["x"]), float(data["y"]))
 	var extent := Vector2(float(data["width"]), float(data["height"]))
-	var new_pos := to.position + (pos - from.position) * factor
-	var new_extent := extent * factor
-	return {"x": new_pos.x, "y": new_pos.y, "width": new_extent.x, "height": new_extent.y}
+	var degrees := 0.0 if str(data.get("type", "")) == DesignNode.TYPE_LINE else float(data.get("rotation", 0.0))
+	if _is_multiple(degrees, 180.0):
+		var new_pos := to.position + (pos - from.position) * factor
+		var new_extent := extent * factor
+		return {"x": new_pos.x, "y": new_pos.y, "width": new_extent.x, "height": new_extent.y}
+	if _is_multiple(degrees, 90.0):
+		# A quarter turn: the box's width runs along the page's y axis.
+		var center := pos + extent * 0.5
+		var new_center := to.position + (center - from.position) * factor
+		var turned := extent * Vector2(factor.y, factor.x)
+		var corner := new_center - turned * 0.5
+		return {"x": corner.x, "y": corner.y, "width": turned.x, "height": turned.y}
+	var angle := -deg_to_rad(degrees)
+	var u := Vector2(cos(angle), sin(angle)) * factor
+	var v := Vector2(-sin(angle), cos(angle)) * factor
+	var c := pos + extent * 0.5
+	var nc := to.position + (c - from.position) * factor
+	var ns := Vector2(extent.x * u.length(), extent.y * v.length())
+	var np := nc - ns * 0.5
+	return {"x": np.x, "y": np.y, "width": ns.x, "height": ns.y, "rotation": DesignNode.normalize_degrees(-rad_to_deg(u.angle()))}
+
+
+static func _is_multiple(value: float, step: float) -> bool:
+	var r := fposmod(value, step)
+	return r < 1e-6 or step - r < 1e-6
 
 
 static func rect_of(data: Dictionary) -> Rect2:
 	return Rect2(float(data["x"]), float(data["y"]), float(data["width"]), float(data["height"]))
 
 
-## Union of the bounds described by a snapshot from snapshot(), or of the
-## entries listed in `only` when given.
+## Union of the drawn bounds described by a snapshot from snapshot(), or of
+## the entries listed in `only` when given.
 static func snapshot_bounds(snap: Dictionary, only: Array = []) -> Rect2:
 	var has_any := false
 	var bounds := Rect2()
@@ -93,9 +117,39 @@ static func snapshot_bounds(snap: Dictionary, only: Array = []) -> Rect2:
 			continue
 		var d: Dictionary = snap[id]
 		var r := Rect2(float(d["x"]), float(d["y"]), float(d["width"]), float(d["height"])).abs()
+		var node := DesignNode.from_dict(d)
+		if node:
+			r = node.get_bounds()
 		bounds = r if not has_any else bounds.merge(r)
 		has_any = true
 	return bounds
+
+
+## Returns `snap` with every layer mirrored across `pivot`.
+static func flip_snapshot(snap: Dictionary, pivot: Vector2, horizontal: bool) -> Dictionary:
+	var out := {}
+	for id in snap:
+		var node := DesignNode.from_dict(snap[id])
+		node.flip_about(pivot, horizontal)
+		var d: Dictionary = snap[id].duplicate()
+		d.merge(node.to_dict(), true)
+		d["id"] = id
+		out[id] = d
+	return out
+
+
+## Returns `snap` with every layer turned about `pivot` by `degrees`
+## (positive is counter-clockwise).
+static func rotate_snapshot(snap: Dictionary, pivot: Vector2, degrees: float) -> Dictionary:
+	var out := {}
+	for id in snap:
+		var node := DesignNode.from_dict(snap[id])
+		node.rotate_about(pivot, degrees)
+		var d: Dictionary = snap[id].duplicate()
+		d.merge(node.to_dict(), true)
+		d["id"] = id
+		out[id] = d
+	return out
 
 
 # --- File state -------------------------------------------------------------
@@ -561,6 +615,30 @@ func nudge_selected(delta: Vector2) -> void:
 	var roots := get_editable_ids()
 	var before := snapshot_subtrees(roots)
 	commit_props("Nudge", before, move_subtrees(before, roots, delta), false, true)
+
+
+## Turns the editable selection about the centre of its bounds. Containers
+## carry their descendants (every layer is in page coordinates, so turning a
+## whole subtree about one pivot keeps it together).
+func rotate_selected(degrees: float, action := "Rotate") -> void:
+	var roots := get_editable_ids()
+	var before := snapshot_subtrees(roots)
+	if before.is_empty():
+		return
+	var pivot := snapshot_bounds(before, roots).get_center()
+	apply_live(rotate_snapshot(before, pivot, degrees))
+	commit_props(action, before, snapshot(before.keys()), true)
+
+
+## Mirrors the editable selection across the centre of its bounds.
+func flip_selected(horizontal: bool) -> void:
+	var roots := get_editable_ids()
+	var before := snapshot_subtrees(roots)
+	if before.is_empty():
+		return
+	var pivot := snapshot_bounds(before, roots).get_center()
+	apply_live(flip_snapshot(before, pivot, horizontal))
+	commit_props("Flip horizontal" if horizontal else "Flip vertical", before, snapshot(before.keys()), true)
 
 
 func toggle_visible_selected() -> void:
