@@ -26,11 +26,18 @@ signal go_to_main_requested
 
 var state: AppState
 var component_section: ComponentSection
+var component_props_section: ComponentPropsSection
 ## Opens a file picker and calls its argument with the chosen image entries
 ## (see AppState.import_image_file). Set by the window.
 var image_chooser: Callable
 var effects_section: EffectsSection
 var _title: Label
+## Selection actions next to the title: the boolean operation button (shows
+## the last one used, or the selected boolean group's) and its menu.
+var _boolean_box: HBoxContainer
+var _boolean_button: ToolbarButton
+var _boolean_menu: PopupMenu
+var _last_boolean := PathBoolean.OP_UNION
 var _page_section: VBoxContainer
 var _selection_section: VBoxContainer
 var _background_swatch: ColorPickerButton
@@ -45,6 +52,11 @@ var _caps_row: HBoxContainer
 var _start_cap: OptionButton
 var _end_cap: OptionButton
 var _clip_check: CheckBox
+var _turn_row: HBoxContainer
+var _appearance_box: VBoxContainer
+## Mask settings, shown when every selected layer is a mask.
+var _mask_row: HBoxContainer
+var _mask_type: OptionButton
 var _auto_layout: AutoLayoutControls
 var _constraints: ConstraintsControls
 var _fill_section: PaintSection
@@ -106,10 +118,15 @@ func setup(p_state: AppState) -> void:
 
 	var title_row := MarginContainer.new()
 	_margins(title_row, 16, 10, 16, 2)
+	var title_box := HBoxContainer.new()
+	title_box.add_theme_constant_override("separation", 0)
+	title_row.add_child(title_box)
 	_title = Label.new()
 	_title.text = ""
 	_title.theme_type_variation = "SectionLabel"
-	title_row.add_child(_title)
+	_title.size_flags_horizontal = SIZE_EXPAND_FILL
+	title_box.add_child(_title)
+	title_box.add_child(_build_boolean_actions())
 	add_child(title_row)
 
 	component_section = ComponentSection.new()
@@ -125,6 +142,9 @@ func setup(p_state: AppState) -> void:
 	add_child(style_editor)
 	variables_window = VariablesWindow.new(state)
 	add_child(variables_window)
+	component_props_section = ComponentPropsSection.new()
+	add_child(component_props_section)
+	component_props_section.setup(state)
 	_build_page_section()
 	_build_selection_section()
 	export_section = ExportSection.new()
@@ -141,6 +161,53 @@ func setup(p_state: AppState) -> void:
 
 
 # --- Building ---------------------------------------------------------------
+
+func _build_boolean_actions() -> Control:
+	_boolean_box = HBoxContainer.new()
+	_boolean_box.add_theme_constant_override("separation", 0)
+	_boolean_button = ToolbarButton.new("boolean_union", "", Vector2(28, 28))
+	_boolean_button.pressed.connect(func(): _apply_boolean(_shown_boolean()))
+	_boolean_box.add_child(_boolean_button)
+	var more := ToolbarButton.new("chevron_down", "Boolean operations", Vector2(16, 28))
+	more.icon_size = 12
+	_boolean_box.add_child(more)
+	_boolean_menu = PopupMenu.new()
+	for op in PathBoolean.OPS:
+		var command: String = "boolean_" + op
+		_boolean_menu.add_radio_check_item(PathBoolean.op_label(op), -1, Commands.accel(command))
+		_boolean_menu.set_item_metadata(_boolean_menu.item_count - 1, op)
+	_boolean_menu.add_separator()
+	_boolean_menu.add_item(Commands.label("flatten"), -1, Commands.accel("flatten"))
+	_boolean_menu.set_item_metadata(_boolean_menu.item_count - 1, "flatten")
+	_boolean_menu.index_pressed.connect(func(i):
+		var choice := str(_boolean_menu.get_item_metadata(i))
+		if choice == "flatten":
+			state.flatten_selected()
+		else:
+			_apply_boolean(choice))
+	more.add_child(_boolean_menu)
+	more.pressed.connect(func():
+		var current := state.selected_boolean_op()
+		for i in _boolean_menu.item_count:
+			if _boolean_menu.is_item_radio_checkable(i):
+				_boolean_menu.set_item_checked(i, _boolean_menu.get_item_metadata(i) == current)
+		_boolean_menu.reset_size()
+		var pos := _boolean_button.get_screen_position() + Vector2(0, _boolean_button.size.y + 4)
+		_boolean_menu.popup(Rect2i(Vector2i(pos), Vector2i.ZERO)))
+	return _boolean_box
+
+
+func _apply_boolean(op: String) -> void:
+	_last_boolean = op
+	state.boolean_selected(op)
+	_queue_refresh()
+
+
+## The operation the boolean button applies: the selected boolean group's,
+## else the last one used.
+func _shown_boolean() -> String:
+	var current := state.selected_boolean_op()
+	return current if current != "" else _last_boolean
 
 func _margins(c: MarginContainer, l: int, t: int, r: int, b: int) -> void:
 	c.add_theme_constant_override("margin_left", l)
@@ -240,6 +307,7 @@ func _build_selection_section() -> void:
 	position_box.add_child(_pair(_number("x", "X"), _number("y", "Y")))
 	position_box.add_child(_constraints.row)
 	var turn_row := HBoxContainer.new()
+	_turn_row = turn_row
 	turn_row.add_theme_constant_override("separation", 8)
 	var rotation := _number("rotation", "", "rotation", -1.0e7, "°")
 	rotation.tooltip_text = "Rotation"
@@ -289,6 +357,7 @@ func _build_selection_section() -> void:
 	appearance_buttons.add_child(_blend_button)
 	appearance_buttons.add_child(_visibility_button)
 	var appearance_box := _section(_selection_section, "Appearance", appearance_buttons)
+	_appearance_box = appearance_box
 	var opacity := _number("opacity", "", "opacity", 0.0, "%")
 	opacity.max_value = 100.0
 	_radius_field = _number("corner_radius", "", "radius", 0.0)
@@ -309,6 +378,7 @@ func _build_selection_section() -> void:
 	_shape_row.add_child(_ratio_spacer)
 	appearance_box.add_child(_shape_row)
 	appearance_box.add_child(_layer_modes)
+	_build_mask_row(appearance_box)
 	_clip_check = CheckBox.new()
 	_clip_check.text = "Clip content"
 	_clip_check.focus_mode = FOCUS_NONE
@@ -389,6 +459,31 @@ func _on_char_edited(fn: Callable, kind: String, merge: bool) -> void:
 	var before := _char_before
 	_char_before = {}
 	state.commit_props("Change fill", before, state.snapshot(before.keys()), true, merge)
+
+
+## A row with the mask type menu and a button that releases the mask.
+func _build_mask_row(box: VBoxContainer) -> void:
+	_mask_row = HBoxContainer.new()
+	_mask_row.add_theme_constant_override("separation", 6)
+	var icon := ToolbarButton.new("mask", "Mask", Vector2(24, 26))
+	icon.disabled = true
+	_mask_row.add_child(icon)
+	_mask_type = OptionButton.new()
+	_mask_type.focus_mode = FOCUS_NONE
+	_mask_type.size_flags_horizontal = SIZE_EXPAND_FILL
+	_mask_type.tooltip_text = "Mask type"
+	for entry in [[DesignNode.MASK_ALPHA, "Alpha mask"], [DesignNode.MASK_VECTOR, "Vector mask"], [DesignNode.MASK_LUMINANCE, "Luminance mask"]]:
+		_mask_type.add_item(entry[1])
+		_mask_type.set_item_metadata(_mask_type.item_count - 1, entry[0])
+	_mask_type.item_selected.connect(func(i):
+		if _updating:
+			return
+		state.set_props(state.selection.duplicate(), {"mask_type": _mask_type.get_item_metadata(i)}, "Change mask type"))
+	_mask_row.add_child(_mask_type)
+	var release := ToolbarButton.new("close", Commands.label("release_mask"), Vector2(26, 26))
+	release.pressed.connect(func(): state.release_mask())
+	_mask_row.add_child(release)
+	box.add_child(_mask_row)
 
 
 func _cap_menu(key: String, tooltip: String) -> OptionButton:
@@ -701,9 +796,18 @@ func _refresh() -> void:
 	_refresh_queued = false
 	_updating = true
 	var nodes := state.get_selected_nodes()
+	_boolean_box.visible = state.can_boolean()
+	if _boolean_box.visible:
+		var op := _shown_boolean()
+		_boolean_button.icon_name = "boolean_" + op
+		_boolean_button.tooltip_text = "%s (%s)" % [Commands.label("boolean_" + op), Commands.shortcut_text("boolean_" + op)]
+		_boolean_button.active = state.selected_boolean_op() != ""
+		_boolean_button.soft_active = true
+		_boolean_button.queue_redraw()
 	_page_section.visible = nodes.is_empty()
 	_selection_section.visible = not nodes.is_empty()
 	component_section.refresh(nodes)
+	component_props_section.refresh(nodes)
 	if nodes.is_empty():
 		_title.text = "Page"
 		_page_modes.refresh()
@@ -718,6 +822,8 @@ func _refresh() -> void:
 	_title.text = ("Arrow" if first.is_arrow() else DesignNode.type_label(first.type)) if nodes.size() == 1 else "%d layers" % nodes.size()
 	if nodes.size() == 1 and first.is_component():
 		_title.text = "Component"
+	elif nodes.size() == 1 and first.is_component_set():
+		_title.text = "Component set"
 	elif nodes.size() == 1 and first.is_instance():
 		_title.text = "Instance"
 	var editable := nodes.any(func(n): return not n.locked)
@@ -748,6 +854,22 @@ func _refresh() -> void:
 	_set_field("opacity", nodes, func(n): return n.opacity * 100.0)
 	_set_field("corner_radius", nodes, func(n): return n.corner_radius)
 	_radius_field.visible = nodes.all(func(n): return n.type in [DesignNode.TYPE_RECT, DesignNode.TYPE_POLYGON, DesignNode.TYPE_STAR] or n.is_frame())
+	# Sections and slices are plain regions: no turning, no appearance, and
+	# slices paint nothing at all.
+	var regions := nodes.any(func(n): return n.is_section() or n.is_slice())
+	var slices_only := nodes.all(func(n): return n.is_slice())
+	_turn_row.visible = not regions
+	_set_section_visible(_appearance_box, not regions)
+	effects_section.visible = not regions
+	var masks_only := nodes.all(func(n): return n.is_mask)
+	_mask_row.visible = masks_only
+	if masks_only:
+		var kinds := _distinct(nodes.map(func(n): return n.mask_type))
+		if kinds.size() == 1:
+			_mask_type.select(DesignNode.MASK_TYPES.find(kinds[0]))
+		else:
+			_mask_type.select(-1)
+			_mask_type.text = "Mixed"
 	var shapes_only := nodes.all(func(n): return n.type in [DesignNode.TYPE_POLYGON, DesignNode.TYPE_STAR])
 	var stars_only := nodes.all(func(n): return n.type == DesignNode.TYPE_STAR)
 	_shape_row.visible = shapes_only
@@ -764,6 +886,7 @@ func _refresh() -> void:
 
 	_refresh_typography(nodes)
 	_auto_layout.refresh(nodes)
+	_auto_layout.header_button.visible = not nodes.any(func(n): return n.is_section() or n.is_slice())
 	_constraints.refresh(nodes)
 	_layer_modes.refresh()
 	_refresh_bindings(nodes)
@@ -771,10 +894,10 @@ func _refresh() -> void:
 	var lines_only := nodes.all(func(n): return n.type == DesignNode.TYPE_LINE)
 	# Groups have no paint of their own.
 	var groups_only := nodes.all(func(n): return n.is_group())
-	_set_section_visible(_fill_section, not lines_only and not groups_only)
+	_set_section_visible(_fill_section, not lines_only and not groups_only and not slices_only)
 	# Text has no stroke yet.
 	var text_only := nodes.all(func(n): return n.type == DesignNode.TYPE_TEXT)
-	_set_section_visible(_stroke_section, not groups_only and not text_only)
+	_set_section_visible(_stroke_section, not groups_only and not text_only and not regions)
 	# Text whose characters have their own colours, or text being edited,
 	# shows and changes the colours of its characters.
 	var char_colors := []

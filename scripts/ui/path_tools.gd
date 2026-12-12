@@ -149,10 +149,11 @@ func press(mb: InputEventMouseButton) -> bool:
 				return true
 			if mb.double_click:
 				var hit := state.document.node_at(world, CanvasView.HIT_TOLERANCE / canvas.zoom)
-				# Double-clicking a selected vector edits its points; inside a
-				# group, the canvas first goes a level in.
-				if hit and hit.is_vector() and state.is_selected(hit.id):
-					state.enter_path_edit(hit.id)
+				# Double-clicking a selected vector (or shape, which turns
+				# into one) edits its points; inside a group, the canvas first
+				# goes a level in.
+				if hit and can_edit_points(hit) and state.is_selected(hit.id):
+					state.edit_points(hit.id)
 					return true
 	return false
 
@@ -303,7 +304,7 @@ func _pen_edit_press(world: Vector2) -> bool:
 	if node == null:
 		return false
 	var pts := node.get_path_world_points()
-	if not node.path_closed and pts.size() >= 2:
+	if not node.path_closed and not node.has_subpaths() and pts.size() >= 2:
 		var screen := _node_scr(node, world)
 		if _node_scr(node, pts[pts.size() - 1]).distance_to(screen) <= POINT_GRAB:
 			_continue_pen(node, false)
@@ -558,7 +559,7 @@ func _edit_press(mb: InputEventMouseButton, world: Vector2) -> void:
 			_before = {}
 			return
 		var a: int = seg[0]
-		var b: int = (a + 1) % node.path_points.size()
+		var b: int = node.path_neighbors(a)[1]
 		if mb.shift_pressed:
 			var sel := state.point_selection.duplicate()
 			for i in [a, b]:
@@ -680,9 +681,10 @@ func toggle_point_smooth(index: int) -> void:
 		ins[index] = Vector2.ZERO
 		outs[index] = Vector2.ZERO
 	else:
-		var smooth := PathGeometry.smooth_handles(pts, node.path_closed)
-		ins[index] = smooth[0][index].round()
-		outs[index] = smooth[1][index].round()
+		var r := node.subpath_of(index)
+		var smooth := PathGeometry.smooth_handles(pts.slice(r[0], r[0] + r[1]), r[2])
+		ins[index] = smooth[0][index - r[0]].round()
+		outs[index] = smooth[1][index - r[0]].round()
 		if ins[index] == Vector2.ZERO and outs[index] == Vector2.ZERO:
 			return # An end point of an open path has no neighbour to curve towards.
 	var before := state.snapshot([node.id])
@@ -699,9 +701,17 @@ func insert_point(seg_index: int, t: float) -> void:
 	var pts := node.get_path_world_points()
 	var ins := node.path_in.duplicate()
 	var outs := node.path_out.duplicate()
-	var seg := PathGeometry.segment(pts, ins, outs, seg_index)
-	var j := (seg_index + 1) % pts.size()
+	var j: int = node.path_neighbors(seg_index)[1]
+	if j < 0:
+		return
+	var seg := [pts[seg_index], pts[seg_index] + outs[seg_index], pts[j] + ins[j], pts[j]]
 	var new_index := seg_index + 1
+	var subpaths := []
+	if node.has_subpaths():
+		var r := node.subpath_of(seg_index)
+		for entry in node.path_subpaths:
+			subpaths.append(entry.duplicate())
+		subpaths[node.get_subpath_ranges().find(r)][0] += 1
 	if PathGeometry.is_straight(seg):
 		var p: Vector2 = seg[0].lerp(seg[3], t).round()
 		pts.insert(new_index, p)
@@ -718,7 +728,7 @@ func insert_point(seg_index: int, t: float) -> void:
 		ins.insert(new_index, left[2] - mid)
 		outs.insert(new_index, right[1] - mid)
 	var before := state.snapshot([node.id])
-	state.commit_props("Add point", before, {node.id: node.path_props_keep(pts, ins, outs, node.path_closed)})
+	state.commit_props("Add point", before, {node.id: node.path_props_keep(pts, ins, outs, node.path_closed, Rect2(), subpaths)})
 	state.set_point_selection([new_index])
 
 
@@ -747,8 +757,9 @@ func _visible_handles(node: DesignNode) -> Array:
 			continue
 		out.append([i, true])
 		out.append([i, false])
-		var prev: int = i - 1 if i > 0 else (n - 1 if node.path_closed else -1)
-		var next: int = i + 1 if i < n - 1 else (0 if node.path_closed else -1)
+		var around := node.path_neighbors(i)
+		var prev: int = around[0]
+		var next: int = around[1]
 		if prev >= 0:
 			out.append([prev, false])
 		if next >= 0:
@@ -781,8 +792,10 @@ func _segment_at(world: Vector2) -> Array:
 	var pts := node.get_path_world_points()
 	var best := []
 	var best_d := SEGMENT_GRAB / canvas.zoom
-	for i in PathGeometry.segment_count(pts.size(), node.path_closed):
-		var seg := PathGeometry.segment(pts, node.path_in, node.path_out, i)
+	for pair in node.get_segment_pairs():
+		var i: int = pair[0]
+		var j: int = pair[1]
+		var seg := [pts[i], pts[i] + node.path_out[i], pts[j] + node.path_in[j], pts[j]]
 		var r := PathGeometry.closest_on_segment(seg, world)
 		if r[0] <= best_d:
 			best_d = r[0]
@@ -835,10 +848,18 @@ func key(k: InputEventKey) -> bool:
 		return false
 	if (k.keycode == KEY_ENTER or k.keycode == KEY_KP_ENTER) and not cmd and state.selection.size() == 1:
 		var node := state.document.get_node_by_id(state.selection[0])
-		if node and node.is_vector():
-			state.enter_path_edit(node.id)
+		if node and can_edit_points(node):
+			state.edit_points(node.id)
 			return true
 	return false
+
+
+## Vector layers, and shapes that point editing turns into one. Shapes with
+## an image fill keep double-click for cropping.
+static func can_edit_points(node: DesignNode) -> bool:
+	if node.is_vector():
+		return true
+	return DesignNode.PATH_CONVERTIBLE_TYPES.has(node.type) and not node.has_image_fill()
 
 
 func select_all_points() -> void:
@@ -912,13 +933,16 @@ func _draw_edit_overlay() -> void:
 	var node := state.get_editing_node()
 	if node == null:
 		return
-	var screen_pts := PackedVector2Array()
-	for p in node.get_path_polyline():
-		screen_pts.append(_node_scr(node, p))
-	if node.path_closed and screen_pts.size() > 1:
-		screen_pts.append(screen_pts[0])
-	if screen_pts.size() > 1:
-		canvas.draw_polyline(screen_pts, ACCENT, 1.0, true)
+	var ranges := node.get_subpath_ranges()
+	var lines := node.get_path_polylines()
+	for k in lines.size():
+		var screen_pts := PackedVector2Array()
+		for p in lines[k]:
+			screen_pts.append(_node_scr(node, p))
+		if ranges[k][2] and screen_pts.size() > 1:
+			screen_pts.append(screen_pts[0])
+		if screen_pts.size() > 1:
+			canvas.draw_polyline(screen_pts, ACCENT, 1.0, true)
 	var pts := node.get_path_world_points()
 	for h in _visible_handles(node):
 		var v: Vector2 = node.path_in[h[0]] if h[1] else node.path_out[h[0]]

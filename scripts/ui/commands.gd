@@ -58,10 +58,17 @@ static func table() -> Dictionary:
 			"frame_selection": ["Frame selection", c | a | KEY_G],
 			"group": ["Group selection", c | KEY_G],
 			"ungroup": ["Ungroup", c | s | KEY_G],
+			"boolean_union": ["Union selection", a | s | KEY_U],
+			"boolean_subtract": ["Subtract selection", a | s | KEY_S],
+			"boolean_intersect": ["Intersect selection", a | s | KEY_I],
+			"boolean_exclude": ["Exclude selection", a | s | KEY_E],
+			"flatten": ["Flatten", c | KEY_E],
 			"add_auto_layout": ["Add auto layout", s | KEY_A],
 			"remove_auto_layout": ["Remove auto layout", a | s | KEY_A],
 			"create_component": ["Create component", c | a | KEY_K],
 			"create_multiple_components": ["Create multiple components", 0],
+			"combine_as_variants": ["Combine as variants", 0],
+			"add_variant": ["Add variant", 0],
 			"detach_instance": ["Detach instance", c | a | KEY_B],
 			"reset_overrides": ["Reset all changes", 0],
 			"go_to_main": ["Go to main component", 0],
@@ -87,6 +94,11 @@ static func table() -> Dictionary:
 			"tool_pen": ["Pen", KEY_P],
 			"tool_pencil": ["Pencil", s | KEY_P],
 			"tool_frame": ["Frame", KEY_F],
+			"tool_section": ["Section", s | KEY_S],
+			"tool_slice": ["Slice", KEY_S],
+			"use_as_mask": ["Use as mask", c | a | KEY_M],
+			"release_mask": ["Release mask", 0],
+			"wrap_in_section": ["Wrap in section", c | a | KEY_S],
 			"add_page": ["Add page", 0],
 			"previous_page": ["Previous page", KEY_PAGEUP],
 			"next_page": ["Next page", KEY_PAGEDOWN],
@@ -160,11 +172,15 @@ static func for_event(k: InputEventKey) -> String:
 			KEY_Y:
 				return "toggle_outlines"
 			KEY_S:
+				if alt:
+					return "wrap_in_section"
 				return "save_as" if shift else "save"
+			KEY_M:
+				return "use_as_mask" if alt else ""
 			KEY_O:
 				return "open"
 			KEY_E:
-				return "export" if shift else ""
+				return "export" if shift else "flatten"
 			KEY_N:
 				return "new"
 			KEY_W:
@@ -226,6 +242,16 @@ static func for_event(k: InputEventKey) -> String:
 			KEY_APOSTROPHE, KEY_QUOTEDBL:
 				return "toggle_snap_pixel" if shift else ""
 		return ""
+	if alt and shift:
+		match code:
+			KEY_U:
+				return "boolean_union"
+			KEY_S:
+				return "boolean_subtract"
+			KEY_I:
+				return "boolean_intersect"
+			KEY_E:
+				return "boolean_exclude"
 	if alt:
 		match code:
 			KEY_A:
@@ -260,6 +286,8 @@ static func for_event(k: InputEventKey) -> String:
 			return "add_auto_layout" if shift else "tool_frame"
 		KEY_F:
 			return "tool_frame"
+		KEY_S:
+			return "tool_section" if shift else "tool_slice"
 		KEY_ENTER, KEY_KP_ENTER:
 			# On a text layer the workspace turns this into editing the text.
 			return "select_parent" if shift else "select_children"

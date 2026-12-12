@@ -32,6 +32,9 @@ const ROTATE_REACH := 16.0
 const ROTATE_SNAP := 15.0
 const FRAME_LABEL_SIZE := 11
 const FRAME_LABEL_GAP := 4.0
+const SECTION_LABEL_SIZE := 12
+const SECTION_LABEL_PAD := 8.0
+const SECTION_LABEL_INSET := 8.0
 ## How close (screen pixels) an edge, centre or point must come to another
 ## layer's before it snaps.
 const SNAP_DISTANCE := 5.0
@@ -529,7 +532,9 @@ func _float_roots() -> void:
 ## Top-level frames with children act like artboards: clicking their empty
 ## background does not grab them.
 func _is_see_through_frame(node: DesignNode) -> bool:
-	return node.is_frame() and not node.is_instance() and node.parent_id == "" and not state.document.get_children(node.id).is_empty()
+	if node.is_section():
+		return true
+	return node.is_frame() and not node.is_instance() and state.document.is_top_level(node) and not state.document.get_children(node.id).is_empty()
 
 
 func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
@@ -774,27 +779,39 @@ func _update_flow_drop(target: DesignNode, world: Vector2) -> void:
 ## The frame the dragged layers would land in, or null for the page. Layers
 ## inside groups stay in their group.
 func _drop_target(world: Vector2) -> DesignNode:
-	return state.frame_at(world, _before)
+	var only_sections := not _roots.is_empty() and _roots.all(func(id):
+		var n := state.document.get_node_by_id(id)
+		return n != null and n.is_section())
+	return state.frame_at(world, _before, DesignNode.TYPE_SECTION if only_sections else "")
 
 
 ## Moves dragged layers into the frame under the pointer, or out onto the
 ## page, the way frames adopt layers dropped on them.
 func _reparent_dragged() -> void:
 	var target := _drop_target(screen_to_world(_last_screen))
+	var section_target := state.frame_at(screen_to_world(_last_screen), _before, DesignNode.TYPE_SECTION)
 	var target_id := target.id if target else ""
 	var moving := _roots.filter(func(id):
 		var node := state.document.get_node_by_id(id)
-		if node == null or node.parent_id == target_id:
+		if node == null or node.is_section() or node.parent_id == target_id:
 			return false
 		var parent := state.document.get_parent(node)
 		return parent == null or not parent.is_group())
+	# Sections land only in sections (or on the page).
+	var section_id := section_target.id if section_target else ""
+	for id in _roots:
+		var node := state.document.get_node_by_id(id)
+		if node and node.is_section() and node.parent_id != section_id:
+			state.document.set_node_props(id, {"parent_id": section_id})
+			moving.append(id)
 	if moving.is_empty():
 		return
 	if target and target.has_auto_layout():
-		state.move_into_flow_live(moving, target_id, state.flow_index_at(target, screen_to_world(_last_screen), {}))
+		state.move_into_flow_live(moving.filter(func(id): return not state.document.get_node_by_id(id).is_section()), target_id, state.flow_index_at(target, screen_to_world(_last_screen), {}))
 		return
 	for id in moving:
-		state.document.set_node_props(id, {"parent_id": target_id})
+		if not state.document.get_node_by_id(id).is_section():
+			state.document.set_node_props(id, {"parent_id": target_id})
 	# Adopted layers go to the front of their new container.
 	var order := state.document.get_order()
 	var block := []
@@ -1031,7 +1048,7 @@ func _handle_at(screen: Vector2) -> int:
 ## The corner (0-3 clockwise from the frame's top-left, or 4/5 for a line's
 ## start/end) whose rotate zone is under `screen`, or -1.
 func _rotate_corner_at(screen: Vector2) -> int:
-	if state == null or state.tool != AppState.Tool.MOVE or state.get_editable_ids().is_empty():
+	if state == null or state.tool != AppState.Tool.MOVE or not state.can_rotate(state.get_editable_ids()):
 		return -1
 	var line := _single_line_selected()
 	if line:
@@ -1075,7 +1092,7 @@ func _drag_marquee(pos: Vector2) -> void:
 	var world_rect := Rect2(screen_to_world(_marquee_rect.position), _marquee_rect.size / zoom)
 	var ids := _marquee_base.duplicate()
 	for node in state.document.nodes_in_rect(world_rect, _marquee_parent):
-		if node.is_frame() and node.parent_id == "" and not world_rect.encloses(node.get_bounds()):
+		if (node.is_section() or (node.is_frame() and state.document.is_top_level(node))) and not world_rect.encloses(node.get_bounds()):
 			continue
 		if not ids.has(node.id):
 			ids.append(node.id)
@@ -1091,8 +1108,9 @@ func _begin_create(screen: Vector2, snap := true) -> void:
 	node.name = state.document.next_name(node.type, AppState.tool_label(state.tool) if state.tool == AppState.Tool.ARROW else "")
 	node.position = _snap_point(screen_to_world(screen), snap)
 	node.size = Vector2.ZERO
-	# Shapes and frames drawn inside a frame go into it, in front.
-	var parent := state.frame_at(node.position)
+	# Shapes and frames drawn inside a frame go into it, in front (sections
+	# only go into sections).
+	var parent := state.frame_at(node.position, {}, node.type)
 	var index := -1
 	if parent:
 		node.parent_id = parent.id
@@ -1142,7 +1160,7 @@ func _finish_create(was_dragged: bool) -> void:
 		state.document.set_node_props(node.id, {"width": default_size.x, "height": default_size.y})
 	elif node.type != DesignNode.TYPE_LINE:
 		state.document.set_node_props(node.id, {"width": maxf(node.size.x, 1.0), "height": maxf(node.size.y, 1.0)})
-	if node.is_frame() and was_dragged:
+	if (node.is_frame() or node.is_section()) and was_dragged:
 		_adopt_enclosed(node)
 	state.commit_structure("Add " + ("arrow" if node.is_arrow() else DesignNode.type_label(node.type).to_lower()), _structure_before)
 	_structure_before = {}
@@ -1283,7 +1301,7 @@ func _adopt_enclosed(frame: DesignNode) -> void:
 	var bounds := frame.get_bounds()
 	var adopted := []
 	for sibling in state.document.get_children(frame.parent_id):
-		if sibling != frame and sibling.visible and not sibling.locked and bounds.encloses(sibling.get_bounds()):
+		if sibling != frame and sibling.visible and not sibling.locked and frame.can_hold(sibling.type) and bounds.encloses(sibling.get_bounds()):
 			adopted.append(sibling.id)
 	if adopted.is_empty():
 		return
@@ -1297,20 +1315,43 @@ func _adopt_enclosed(frame: DesignNode) -> void:
 ## Components, instances and the layers inside them are outlined in the
 ## component colour.
 func _outline_color(node: DesignNode) -> Color:
-	if node.is_component() or node.is_instance() or state.document.is_inside_instance(node.id):
+	if node.is_component() or node.is_component_set() or node.is_instance() or state.document.is_inside_instance(node.id):
 		return UiTheme.COMPONENT
 	return ACCENT
 
 
 ## Width of the icon in front of a component's or instance's name label.
 func _label_icon_width(frame: DesignNode) -> float:
-	return FRAME_LABEL_SIZE + 3.0 if frame.is_component() or frame.is_instance() else 0.0
+	return FRAME_LABEL_SIZE + 3.0 if frame.is_component() or frame.is_component_set() or frame.is_instance() else 0.0
 
 
-## Name labels above top-level frames, in screen space.
+## Layers with a name label on the canvas, back to front: sections and
+## top-level frames (on the page or directly in a section).
+func _labelled_nodes() -> Array:
+	var out := []
+	_collect_labelled(state.document.get_child_map(), "", out)
+	return out
+
+
+func _collect_labelled(child_map: Dictionary, parent_id: String, out: Array) -> void:
+	for node: DesignNode in child_map.get(parent_id, []):
+		if node.is_section():
+			out.append(node)
+			_collect_labelled(child_map, node.id, out)
+		elif node.is_frame():
+			out.append(node)
+
+
+## Name labels above top-level frames, and the title pill inside the
+## top-left corner of a section, in screen space.
 func _frame_label_rect(frame: DesignNode) -> Rect2:
 	var font := get_theme_default_font()
 	var r := _bounds_to_screen(frame.get_bounds())
+	if frame.is_section():
+		var tw := font.get_string_size(frame.name, HORIZONTAL_ALIGNMENT_LEFT, -1, SECTION_LABEL_SIZE).x
+		var pill := Vector2(tw + SECTION_LABEL_PAD * 2.0, font.get_height(SECTION_LABEL_SIZE) + 8.0)
+		pill.x = minf(pill.x, maxf(r.size.x - SECTION_LABEL_INSET * 2.0, 24.0))
+		return Rect2(r.position + Vector2(SECTION_LABEL_INSET, SECTION_LABEL_INSET), pill)
 	var text_w := font.get_string_size(frame.name, HORIZONTAL_ALIGNMENT_LEFT, -1, FRAME_LABEL_SIZE).x + _label_icon_width(frame)
 	var h := font.get_height(FRAME_LABEL_SIZE)
 	var w := minf(text_w, maxf(r.size.x, 24.0))
@@ -1320,10 +1361,10 @@ func _frame_label_rect(frame: DesignNode) -> Rect2:
 func _frame_label_at(screen: Vector2) -> DesignNode:
 	if state == null or state.tool != AppState.Tool.MOVE:
 		return null
-	var roots := state.document.get_children("")
-	for i in range(roots.size() - 1, -1, -1):
-		var node: DesignNode = roots[i]
-		if node.is_frame() and node.visible and not node.locked and _frame_label_rect(node).grow(2).has_point(screen):
+	var labelled := _labelled_nodes()
+	for i in range(labelled.size() - 1, -1, -1):
+		var node: DesignNode = labelled[i]
+		if state.document.is_effectively_visible(node) and not state.document.is_effectively_locked(node) and _frame_label_rect(node).grow(2).has_point(screen):
 			return node
 	return null
 
@@ -1426,7 +1467,10 @@ func _draw() -> void:
 	# The background and layers are drawn by CanvasContent's surfaces, which
 	# sit behind this control; everything drawn here is overlay.
 	_content.update()
-	_draw_frame_labels(state.document.get_child_map()[""])
+	_draw_frame_labels(_labelled_nodes())
+	if not outline_mode:
+		_draw_slices()
+	_draw_component_sets()
 	if show_pixel_grid and zoom >= PIXEL_GRID_MIN_ZOOM:
 		_draw_pixel_grid()
 	_draw_overlay()
@@ -1532,6 +1576,15 @@ func draw_ops(ci: CanvasItem, ops: Array, last: bool) -> void:
 ## Open and self-crossing vector paths fill as design tools fill them.
 func _fill_polygons(node: DesignNode, clip: PackedVector2Array) -> Array:
 	var out := []
+	var region := _region_of(node)
+	if not region.is_empty():
+		# Boolean results and multi-path vectors come as convex pieces.
+		for poly: PackedVector2Array in region["fills"]:
+			var parts: Array = [poly] if clip.is_empty() else Geometry2D.intersect_polygons(poly, clip)
+			for part: PackedVector2Array in parts:
+				if part.size() >= 3:
+					out.append(part)
+		return out
 	if node.is_vector():
 		var pts := node.get_transform() * node.get_path_polyline()
 		if pts.size() < 3:
@@ -1567,6 +1620,21 @@ func _fill_polygons(node: DesignNode, clip: PackedVector2Array) -> Array:
 	return out
 
 
+## The area of a boolean group or a vector layer with several sub-paths, in
+## document coordinates: {"rings", "fills"} (see PathBoolean), or {} for
+## other layers.
+func _region_of(node: DesignNode) -> Dictionary:
+	if node.is_boolean():
+		return state.document.get_boolean_result(node)
+	if node.is_vector() and node.has_subpaths():
+		var region := node.get_path_region()
+		var xf := node.get_transform()
+		if xf == Transform2D.IDENTITY:
+			return region
+		return {"rings": region["rings"].map(func(r): return xf * r), "fills": region["fills"].map(func(f): return xf * f)}
+	return {}
+
+
 ## Draws a layer's fills (or only fill `index`), bottom to top.
 func _draw_fill(node: DesignNode, alpha: float, clip: PackedVector2Array, index := -1) -> void:
 	if node.type == DesignNode.TYPE_LINE or node.type == DesignNode.TYPE_TEXT or not node.has_fill():
@@ -1584,6 +1652,21 @@ func _draw_fill(node: DesignNode, alpha: float, clip: PackedVector2Array, index 
 			continue
 		# Polygons are not antialiased; a hairline of the top fill smooths the edge.
 		var hairline := 1.0 / zoom if smooth and i == node.fills.size() - 1 else 0.0
+		var region := _region_of(node)
+		if not region.is_empty():
+			# Convex pieces: a hairline round each would show their seams, so
+			# it goes round the outline instead.
+			if hairline > 0.0 and paint.get("type") == Paint.SOLID:
+				var c := Paint.first_color(paint)
+				c.a *= float(paint.get("opacity", 1.0)) * alpha
+				if c.a >= 0.99:
+					for ring: PackedVector2Array in region["rings"]:
+						var line := ring.duplicate()
+						line.append(ring[0])
+						var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
+						for piece: PackedVector2Array in pieces:
+							_ci.draw_polyline(piece, c, hairline, true)
+			hairline = 0.0
 		for poly in polys:
 			if Paint.is_image(paint):
 				PaintRenderer.draw_image(_ci, paint, poly, node, state.document, alpha)
@@ -1605,6 +1688,22 @@ func _draw_stroke(node: DesignNode, alpha: float, clip: PackedVector2Array) -> v
 		for line: PackedVector2Array in [geo["shaft"]] + geo["strokes"]:
 			bands.append([PaintRenderer.stroke_band(line, false, Paint.STROKE_CENTER, w), false])
 		cap_fills = geo["fills"]
+	elif node.is_boolean():
+		# Every outline of the result is stroked. Holes run the other way, so
+		# inside and outside swap for them.
+		for ring: PackedVector2Array in state.document.get_boolean_result(node)["rings"]:
+			var align := node.stroke_align
+			if Geometry2D.is_polygon_clockwise(ring):
+				align = {Paint.STROKE_INSIDE: Paint.STROKE_OUTSIDE, Paint.STROKE_OUTSIDE: Paint.STROKE_INSIDE}.get(align, align)
+			bands.append([PaintRenderer.stroke_band(ring, true, align, w), true])
+	elif node.is_vector() and node.has_subpaths():
+		var xf := node.get_transform()
+		var ranges := node.get_subpath_ranges()
+		var lines := node.get_path_polylines()
+		for k in lines.size():
+			var line: PackedVector2Array = xf * lines[k]
+			if line.size() >= 2:
+				bands.append([PaintRenderer.stroke_band(line, ranges[k][2], node.stroke_align, w), ranges[k][2]])
 	elif node.is_vector():
 		var pts := node.get_transform() * node.get_path_polyline()
 		if pts.size() < 2:
@@ -1630,10 +1729,25 @@ func _draw_stroke(node: DesignNode, alpha: float, clip: PackedVector2Array) -> v
 					PaintRenderer.draw_fill(_ci, paint, part, u2w, alpha, 1.0 / zoom)
 
 
-func _draw_frame_labels(roots: Array) -> void:
+## Component sets are always outlined with a dashed line in the component
+## colour, like a container on the canvas rather than part of the design.
+func _draw_component_sets() -> void:
+	for node in state.document.nodes:
+		if not node.is_component_set() or not node.visible:
+			continue
+		var r := _bounds_to_screen(node.get_bounds())
+		var corners := [r.position, Vector2(r.end.x, r.position.y), r.end, Vector2(r.position.x, r.end.y)]
+		for i in 4:
+			draw_dashed_line(corners[i], corners[(i + 1) % 4], UiTheme.COMPONENT, 1.0, 5.0)
+
+
+func _draw_frame_labels(labelled: Array) -> void:
 	var font := get_theme_default_font()
-	for node in roots:
-		if not node.is_frame() or not node.visible:
+	for node: DesignNode in labelled:
+		if not state.document.is_effectively_visible(node):
+			continue
+		if node.is_section():
+			_draw_section_label(node, font)
 			continue
 		var r := _frame_label_rect(node)
 		var selected := state.is_selected(node.id)
@@ -1643,6 +1757,33 @@ func _draw_frame_labels(roots: Array) -> void:
 			color = UiTheme.COMPONENT
 			Icons.draw(self, node.get_icon(), Rect2(r.position + Vector2(0, (r.size.y - FRAME_LABEL_SIZE) * 0.5), Vector2(FRAME_LABEL_SIZE, FRAME_LABEL_SIZE)), color)
 		draw_string(font, r.position + Vector2(icon_w, font.get_ascent(FRAME_LABEL_SIZE)), node.name, HORIZONTAL_ALIGNMENT_LEFT, maxf(r.size.x - icon_w, 1.0), FRAME_LABEL_SIZE, color, TextServer.JUSTIFICATION_NONE)
+
+
+## A section's title: a rounded pill inside its top-left corner, tinted from
+## the section's fill, or in the accent colour while selected or hovered.
+func _draw_section_label(node: DesignNode, font: Font) -> void:
+	var r := _frame_label_rect(node)
+	var active := state.is_selected(node.id) or node.id == _hover_id
+	var base: Color = node.fill if node.has_fill() else Color.WHITE
+	base.a = 1.0
+	var bg := ACCENT if active else (base.darkened(0.1) if base.get_luminance() > 0.5 else base.lightened(0.15))
+	var fg := Color.WHITE if active or bg.get_luminance() < 0.5 else Color(0, 0, 0, 0.8)
+	var box := UiTheme.box(bg, 5)
+	draw_style_box(box, r)
+	draw_string(font, r.position + Vector2(SECTION_LABEL_PAD, (r.size.y - font.get_height(SECTION_LABEL_SIZE)) * 0.5 + font.get_ascent(SECTION_LABEL_SIZE)),
+		node.name, HORIZONTAL_ALIGNMENT_LEFT, maxf(r.size.x - SECTION_LABEL_PAD * 2.0, 1.0), SECTION_LABEL_SIZE, fg, TextServer.JUSTIFICATION_NONE)
+
+
+## Slices paint nothing; a faint dashed outline shows where they are.
+func _draw_slices() -> void:
+	for node in state.document.nodes:
+		if not node.is_slice() or not state.document.is_effectively_visible(node):
+			continue
+		var r := _bounds_to_screen(node.get_bounds())
+		var color := ACCENT if state.is_selected(node.id) or node.id == _hover_id else Color(0, 0, 0, 0.35)
+		for edge in [[r.position, Vector2(r.end.x, r.position.y)], [Vector2(r.end.x, r.position.y), r.end],
+				[r.end, Vector2(r.position.x, r.end.y)], [Vector2(r.position.x, r.end.y), r.position]]:
+			draw_dashed_line(edge[0], edge[1], color, 1.0, 4.0)
 
 
 ## Text is drawn in screen space at a font size close to its size on screen
@@ -2033,6 +2174,26 @@ func _draw_text_session() -> void:
 
 
 func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
+	if node.is_boolean() or (node.is_vector() and node.has_subpaths()):
+		var lines := []
+		if node.is_boolean():
+			for ring in state.document.get_boolean_result(node)["rings"]:
+				lines.append(_closed(ring))
+		else:
+			var xf := node.get_transform()
+			var ranges := node.get_subpath_ranges()
+			var polys := node.get_path_polylines()
+			for k in polys.size():
+				lines.append(_closed(xf * polys[k]) if ranges[k][2] else xf * polys[k])
+		if lines.is_empty():
+			_ci.draw_rect(_bounds_to_screen(node.get_bounds()), color, false, width)
+		for line: PackedVector2Array in lines:
+			var screen_pts := PackedVector2Array()
+			for p in line:
+				screen_pts.append(world_to_screen(p))
+			if screen_pts.size() >= 2:
+				_ci.draw_polyline(screen_pts, color, width, true)
+		return
 	if node.is_container():
 		_ci.draw_rect(_bounds_to_screen(node.get_bounds()), color, false, width)
 		return

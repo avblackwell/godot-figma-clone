@@ -92,6 +92,27 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			# Two overlapping squares joined by a bracket.
 			_stroke_rect(ci, Rect2(p.call(2.5, 2.5), Vector2(7, 7) * s), color, w)
 			_stroke_rect(ci, Rect2(p.call(6.5, 6.5), Vector2(7, 7) * s), color, w)
+		"boolean_union", "boolean_subtract", "boolean_intersect", "boolean_exclude":
+			# A square and a circle combined: the result filled, the parts
+			# it leaves out as faint outlines.
+			var shapes := _boolean_shapes(icon.trim_prefix("boolean_"))
+			var xf := Transform2D(0.0, Vector2(s, s), 0.0, o)
+			for poly in shapes["fills"]:
+				ci.draw_colored_polygon(xf * poly, color)
+			for ring in shapes["rings"]:
+				var closed: PackedVector2Array = xf * ring
+				closed.append(closed[0])
+				ci.draw_polyline(closed, color, w * 0.8, true)
+			for ring in shapes["parts"]:
+				var closed: PackedVector2Array = xf * ring
+				closed.append(closed[0])
+				ci.draw_polyline(closed, Color(color, color.a * 0.45), w * 0.7, true)
+		"flatten":
+			# A curve with square points, pressed flat onto a base line.
+			ci.draw_polyline(PackedVector2Array([p.call(3, 9), p.call(6, 4.5), p.call(10, 4.5), p.call(13, 9)]), color, w, true)
+			for q in [Vector2(3, 9), Vector2(13, 9)]:
+				ci.draw_rect(Rect2(p.call(q.x - 1.3, q.y - 1.3), Vector2(2.6, 2.6) * s), color)
+			ci.draw_line(p.call(2.5, 12.5), p.call(13.5, 12.5), color, w, true)
 		"chevron_down":
 			ci.draw_polyline(PackedVector2Array([p.call(5, 6.5), p.call(8, 9.5), p.call(11, 6.5)]), color, w, true)
 		"chevron_right":
@@ -381,11 +402,50 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 				ci.draw_line(p.call(2, 2 + 12 * t), p.call(2, 2 + 12 * t + 1.6), color, w, true)
 				ci.draw_line(p.call(14, 2 + 12 * t), p.call(14, 2 + 12 * t + 1.6), color, w, true)
 			ci.draw_rect(Rect2(p.call(8, 8), Vector2(4, 4) * s), color)
+		"section":
+			# A box with a title tab along the top-left of its inside.
+			_stroke_rect(ci, Rect2(p.call(2.5, 2.5), Vector2(11, 11) * s), color, w)
+			ci.draw_rect(Rect2(p.call(4.5, 4.5), Vector2(5, 2) * s), color)
+		"slice":
+			# A blade cutting across a dashed box.
+			for i in 4:
+				var t := i / 4.0
+				ci.draw_line(p.call(2.5 + 11 * t, 2.5), p.call(2.5 + 11 * t + 1.5, 2.5), color, w * 0.8, true)
+				ci.draw_line(p.call(2.5 + 11 * t, 13.5), p.call(2.5 + 11 * t + 1.5, 13.5), color, w * 0.8, true)
+				ci.draw_line(p.call(2.5, 2.5 + 11 * t), p.call(2.5, 2.5 + 11 * t + 1.5), color, w * 0.8, true)
+				ci.draw_line(p.call(13.5, 2.5 + 11 * t), p.call(13.5, 2.5 + 11 * t + 1.5), color, w * 0.8, true)
+			ci.draw_colored_polygon(PackedVector2Array([p.call(5, 11), p.call(10.5, 5.5), p.call(12, 4), p.call(11.2, 6.6), p.call(6, 11.8)]), color)
+		"mask":
+			# A square window with a disc half shown through it.
+			_stroke_rect(ci, Rect2(p.call(2.5, 2.5), Vector2(11, 11) * s), color, w)
+			var disc := PackedVector2Array([p.call(8, 8)])
+			for i in 13:
+				var a := PI * 0.5 + PI * i / 12.0
+				disc.append(p.call(8, 8) + Vector2(cos(a), sin(a)) * 3.6 * s)
+			ci.draw_colored_polygon(disc, color)
+			ci.draw_arc(p.call(8, 8), 3.6 * s, -PI * 0.5, PI * 0.5, 12, color, w * 0.8, true)
 		"component":
 			# A diamond outline holding a smaller solid diamond.
 			var outer := PackedVector2Array([p.call(8, 1.8), p.call(14.2, 8), p.call(8, 14.2), p.call(1.8, 8), p.call(8, 1.8)])
 			ci.draw_polyline(outer, color, w, true)
 			ci.draw_colored_polygon(PackedVector2Array([p.call(8, 5.2), p.call(10.8, 8), p.call(8, 10.8), p.call(5.2, 8)]), color)
+		"component_set":
+			# Four small solid diamonds in a square.
+			for c in [Vector2(8, 3.6), Vector2(12.4, 8), Vector2(8, 12.4), Vector2(3.6, 8)]:
+				var q := PackedVector2Array([p.call(c.x, c.y - 2.4), p.call(c.x + 2.4, c.y), p.call(c.x, c.y + 2.4), p.call(c.x - 2.4, c.y)])
+				ci.draw_colored_polygon(q, color)
+		"prop_variant":
+			# A diamond outline split by a line, for variant properties.
+			ci.draw_polyline(PackedVector2Array([p.call(8, 2.5), p.call(13.5, 8), p.call(8, 13.5), p.call(2.5, 8), p.call(8, 2.5)]), color, w, true)
+			ci.draw_line(p.call(5.2, 8), p.call(10.8, 8), color, w, true)
+		"prop_boolean":
+			# A switch: a rounded track with a knob on its right.
+			_stroke_round(ci, Rect2(p.call(1.5, 4.5), Vector2(13, 7) * s), color, w, 3.5 * s)
+			ci.draw_circle(p.call(11, 8), 2.0 * s, color)
+		"bind_prop":
+			# A small diamond with a link line, for applying a property.
+			ci.draw_polyline(PackedVector2Array([p.call(10.5, 2.5), p.call(14, 6), p.call(10.5, 9.5), p.call(7, 6), p.call(10.5, 2.5)]), color, w, true)
+			ci.draw_line(p.call(2.5, 13.5), p.call(8.2, 7.8), color, w, true)
 		"instance":
 			# A single diamond outline.
 			var d := PackedVector2Array([p.call(8, 2.5), p.call(13.5, 8), p.call(8, 13.5), p.call(2.5, 8), p.call(8, 2.5)])
@@ -476,6 +536,23 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 				var tw := font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x
 				var at := rect.position + Vector2((rect.size.x - tw) * 0.5, (rect.size.y + font.get_ascent(fs) - font.get_descent(fs)) * 0.5)
 				ci.draw_string(font, at, label, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, color)
+
+
+static var _boolean_icon_cache := {}
+
+
+## Shapes for a boolean icon on the 16x16 grid, worked out once per
+## operation with the same code that combines layers.
+static func _boolean_shapes(op: String) -> Dictionary:
+	if not _boolean_icon_cache.has(op):
+		var square := [ShapePaths.rect_path(Rect2(2.5, 2.5, 8, 8), 1.0)]
+		var circle := [ShapePaths.ellipse_path(Rect2(6.5, 6.5, 7.5, 7.5))]
+		var result := PathBoolean.combine([square, circle], op)
+		var parts := []
+		for ring in PathBoolean.flatten_paths(square + circle):
+			parts.append(ring)
+		_boolean_icon_cache[op] = {"fills": PathBoolean.fill_polygons(result["rings"]), "rings": result["rings"], "parts": parts}
+	return _boolean_icon_cache[op]
 
 
 static func _stroke_round(ci: CanvasItem, r: Rect2, color: Color, width: float, radius := -1.0) -> void:

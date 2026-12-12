@@ -110,7 +110,8 @@ func rebuild() -> void:
 	var total := 0
 	var thumbs := {}
 	for page in state.document.pages:
-		var comps := page.nodes.filter(func(n): return n.is_component())
+		# A component set is one entry; its variants are not listed apart.
+		var comps := page.nodes.filter(func(n): return n.is_component_set() or (n.is_component() and not (page.by_id.has(n.parent_id) and page.by_id[n.parent_id].is_component_set())))
 		total += comps.size()
 		comps = comps.filter(func(n): return _filter == "" or n.name.to_lower().contains(_filter))
 		if comps.is_empty():
@@ -164,6 +165,7 @@ func _render_thumb(page: DesignPage, comp: DesignNode) -> Texture2D:
 
 func _make_row(comp: DesignNode, tex: Texture2D) -> Control:
 	var row := AssetRow.new(self, comp.id, comp.name, tex)
+	row.icon_name = "component_set" if comp.is_component_set() else "component"
 	row.set_meta("component_id", comp.id)
 	return row
 
@@ -185,6 +187,7 @@ class AssetRow extends Control:
 	var label := ""
 	var thumb: Texture2D
 	var _hovered := false
+	var icon_name := "component"
 
 	func _init(p_panel: AssetsPanel, id: String, p_label: String, tex: Texture2D) -> void:
 		panel = p_panel
@@ -209,11 +212,11 @@ class AssetRow extends Control:
 			var shown := ts * k
 			draw_texture_rect(thumb, Rect2(tile.get_center() - shown * 0.5, shown), false)
 		else:
-			Icons.draw(self, "component", tile.grow(-12), UiTheme.COMPONENT)
+			Icons.draw(self, icon_name, tile.grow(-12), UiTheme.COMPONENT)
 		var font := get_theme_font("font", "Label")
 		var fs := get_theme_font_size("font_size", "Label")
 		var x := tile.end.x + 10
-		Icons.draw(self, "component", Rect2(Vector2(x, (size.y - 12) * 0.5), Vector2(12, 12)), UiTheme.COMPONENT)
+		Icons.draw(self, icon_name, Rect2(Vector2(x, (size.y - 12) * 0.5), Vector2(12, 12)), UiTheme.COMPONENT)
 		var y := (size.y - font.get_height(fs)) * 0.5 + font.get_ascent(fs)
 		draw_string(font, Vector2(x + 18, y), label, HORIZONTAL_ALIGNMENT_LEFT, size.x - x - 30, fs, UiTheme.TEXT)
 

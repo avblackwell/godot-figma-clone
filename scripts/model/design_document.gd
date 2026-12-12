@@ -82,6 +82,8 @@ var library := DesignLibrary.new()
 var _force_links := false
 var _textures := {}
 var _image_sizes := {}
+## Boolean groups waiting for end_batch() to work out their result.
+var _pending_refit := {}
 
 
 func _init() -> void:
@@ -163,7 +165,7 @@ func set_node_props(id: String, props: Dictionary) -> void:
 		var linked := _link_props(node, _explicit_keys(props, old_data), _force_links or relinked)
 		if not linked.is_empty():
 			node.apply_dict(linked, false)
-	if tracked:
+	if tracked and not _syncing:
 		_track_overrides(node, props, old_data)
 	node_changed.emit(id)
 	if node.parent_id != old_parent:
@@ -171,6 +173,8 @@ func set_node_props(id: String, props: Dictionary) -> void:
 		order_changed.emit()
 	if node.is_group():
 		_refit_group(node)
+	elif node.is_boolean():
+		_refit_boolean(node)
 	elif node.has_auto_layout():
 		_layout_frame(node)
 	_refit_groups_from(node.parent_id)
@@ -180,6 +184,14 @@ func set_node_props(id: String, props: Dictionary) -> void:
 	_after_change(id)
 	if modes_moved and not library.variables.is_empty():
 		refresh_links(get_descendant_ids(id))
+	if node.is_instance() and not _syncing and sync_enabled and (props.has("prop_values") or props.has("component_id")):
+		# A new property value or main component: rebuild the instance (from
+		# its outermost instance, which owns the layers inside).
+		var outer := node
+		for a in get_ancestors(id):
+			if a.is_instance():
+				outer = a
+		queue_component_sync(outer.component_id)
 
 
 # --- Hierarchy --------------------------------------------------------------
@@ -244,10 +256,19 @@ func get_depth(id: String) -> int:
 	return get_ancestors(id).size()
 
 
-## The nearest frame above `id`, or null.
+## True for layers directly on the page or directly inside a section: such
+## frames act as top-level frames (artboards), with name labels.
+func is_top_level(node: DesignNode) -> bool:
+	if node.parent_id == "":
+		return true
+	var parent := get_node_by_id(node.parent_id)
+	return parent == null or parent.is_section()
+
+
+## The nearest frame or section above `id`, or null.
 func get_parent_frame(id: String) -> DesignNode:
 	for a in get_ancestors(id):
-		if a.is_frame():
+		if a.is_frame() or a.is_section():
 			return a
 	return null
 
@@ -285,18 +306,32 @@ func _is_valid_parent(node: DesignNode, parent_id: String) -> bool:
 	if parent_id == "":
 		return true
 	var parent := get_node_by_id(parent_id)
-	if parent == null or not parent.is_container() or parent_id == node.id:
+	if parent == null or not parent.can_hold(node.type) or parent_id == node.id:
 		return false
 	return not is_ancestor_of(node.id, parent_id)
 
 
-## Fits a group to the union of its children's bounds.
+## Fits a group to the union of its children's bounds, and a boolean group
+## to its result (or to its children while the result is empty). Masked
+## children count only as far as their mask reaches, so a mask group fits
+## its mask.
 func _refit_group(group: DesignNode) -> void:
 	var has_any := false
 	var bounds := Rect2()
-	for child in get_children(group.id):
-		bounds = child.get_bounds() if not has_any else bounds.merge(child.get_bounds())
-		has_any = true
+	if group.is_boolean():
+		group.boolean_cache = {}
+		var result := get_boolean_result(group)
+		if not result["paths"].is_empty():
+			bounds = result["bounds"]
+			has_any = true
+	if not has_any:
+		var kids := get_children(group.id)
+		var masks := mask_map(kids)
+		for child in kids:
+			if masks.has(child.id):
+				continue
+			bounds = child.get_bounds() if not has_any else bounds.merge(child.get_bounds())
+			has_any = true
 	if not has_any:
 		return
 	if group.position != bounds.position or group.size != bounds.size:
@@ -316,10 +351,90 @@ func _refit_groups_from(id: String) -> void:
 			return
 		if node.is_group():
 			_refit_group(node)
+		elif node.is_boolean():
+			_refit_boolean(node)
 		elif node.has_auto_layout():
 			_layout_frame(node)
 		id = node.parent_id
 		guard += 1
+
+
+## Between begin_batch() and end_batch(), boolean groups work out their
+## result once at the end instead of after every edit (moving a boolean
+## group moves each of its children). Everything else is fitted as usual.
+func _flush_boolean_refits() -> void:
+	if _pending_refit.is_empty():
+		return
+	var list := []
+	for id in _pending_refit:
+		var node := get_node_by_id(id)
+		if node != null:
+			list.append(node)
+	_pending_refit.clear()
+	list.sort_custom(func(a, b): return get_depth(a.id) > get_depth(b.id))
+	for node in list:
+		_refit_groups_from(node.id)
+	if not list.is_empty():
+		changed.emit()
+
+
+## Fits a boolean group to its result now, or at end_batch() while edits
+## are being batched.
+func _refit_boolean(node: DesignNode) -> void:
+	node.boolean_cache = {}
+	if _batch > 0:
+		_pending_refit[node.id] = true
+	else:
+		_refit_group(node)
+
+
+# --- Paths and boolean groups -----------------------------------------------
+
+## A layer's outline as a path set (see PathBoolean) in document
+## coordinates. Groups give the union of their visible children, boolean
+## groups their result.
+func get_paths(node: DesignNode) -> Array:
+	if node.is_boolean():
+		return get_boolean_result(node)["paths"]
+	if node.is_group():
+		var operands := []
+		for child in get_children(node.id):
+			if child.visible:
+				operands.append(get_paths(child))
+		if operands.size() == 1:
+			return operands[0]
+		return PathBoolean.combine(operands, PathBoolean.OP_UNION)["paths"]
+	return ShapePaths.world_paths(node)
+
+
+## The combined shape of a boolean group, cached until one of its
+## descendants changes: {"paths", "rings", "fills", "bounds"} in document
+## coordinates ("fills" are convex pieces for drawing).
+func get_boolean_result(node: DesignNode) -> Dictionary:
+	if node.boolean_cache.is_empty():
+		var operands := []
+		for child in get_children(node.id):
+			if child.visible:
+				operands.append(get_paths(child))
+		var result := PathBoolean.combine(operands, node.boolean_op)
+		node.boolean_cache = {
+			"paths": result["paths"],
+			"rings": result["rings"],
+			"fills": PathBoolean.fill_polygons(result["rings"]),
+			"bounds": PathBoolean.paths_bounds(result["paths"]),
+		}
+	return node.boolean_cache
+
+
+## True when `point` is on a boolean group's result (its area or stroke).
+func boolean_hit(node: DesignNode, point: Vector2, tolerance: float) -> bool:
+	var result := get_boolean_result(node)
+	if result["rings"].is_empty() or not result["bounds"].grow(tolerance + node.stroke_width).has_point(point):
+		return false
+	if PathBoolean.rings_contain(result["rings"], point):
+		return true
+	var reach := tolerance + (node.stroke_width * 0.5 if node.stroke.a > 0.0 else 0.0)
+	return PathBoolean.rings_distance(result["rings"], point) <= reach
 
 
 # --- Auto layout and constraints --------------------------------------------
@@ -340,7 +455,7 @@ func is_in_flow(node: DesignNode) -> bool:
 ## True when a layer can fill its auto layout parent along an axis: turned
 ## layers and groups keep their size.
 static func can_fill(node: DesignNode) -> bool:
-	return not node.is_group() and not node.is_transformed()
+	return not node.fits_children() and not node.is_transformed()
 
 
 ## Lays out an auto layout frame's children (and resizes the frame where it
@@ -407,7 +522,7 @@ func _place_node(node: DesignNode, target: Rect2, depth := 0) -> void:
 		DesignNode.TYPE_TEXT, DesignNode.TYPE_VECTOR:
 			node.apply_dict({"width": target.size.x, "height": target.size.y}, false)
 			node.position += target.position - node.get_bounds().position
-		DesignNode.TYPE_GROUP:
+		DesignNode.TYPE_GROUP, DesignNode.TYPE_BOOLEAN:
 			var kids := get_children(node.id)
 			for kid in kids:
 				var kb: Rect2 = kid.get_bounds()
@@ -465,6 +580,13 @@ func set_order(order: Array) -> void:
 			new_list.append(node)
 	nodes = new_list
 	relayout_all()
+	# Reordering can change what a mask covers, and so a mask group's box.
+	var mask_groups := {}
+	for node in nodes:
+		if node.is_mask and node.parent_id != "":
+			mask_groups[node.parent_id] = true
+	for id in mask_groups:
+		_refit_groups_from(id)
 	order_changed.emit()
 	changed.emit()
 	for id in nodes.filter(func(n): return n.is_component()).map(func(n): return n.id):
@@ -497,10 +619,20 @@ func node_at(point: Vector2, tolerance: float) -> DesignNode:
 
 func _node_at_in(child_map: Dictionary, parent_id: String, point: Vector2, tolerance: float) -> DesignNode:
 	var list: Array = child_map.get(parent_id, [])
+	var masks := mask_map(list)
 	for i in range(list.size() - 1, -1, -1):
 		var node: DesignNode = list[i]
 		if not node.visible or node.locked:
 			continue
+		# Masked layers only count inside their mask.
+		if masks.has(node.id) and not masks[node.id].hit_test(point, 0.0):
+			continue
+		if node.is_boolean():
+			# Only the combined shape counts, not the parts it cuts away.
+			if not boolean_hit(node, point, tolerance):
+				continue
+			var inner := _node_at_in(child_map, node.id, point, tolerance)
+			return inner if inner else node
 		if node.is_container():
 			var inside := not (node.is_frame() and node.clip_content) or node.get_bounds().has_point(point)
 			if inside:
@@ -510,6 +642,30 @@ func _node_at_in(child_map: Dictionary, parent_id: String, point: Vector2, toler
 		if node.hit_test(point, tolerance):
 			return node
 	return null
+
+
+## Which layers in `children` (one container's children, back to front) a
+## mask hides parts of: layer id -> the mask layer. A mask applies to the
+## layers above it up to the next mask; a hidden mask masks nothing.
+static func mask_map(children: Array) -> Dictionary:
+	var out := {}
+	var current: DesignNode = null
+	for child: DesignNode in children:
+		if child.is_mask and not child.is_section() and not child.is_slice():
+			current = child if child.visible else null
+		elif current != null:
+			out[child.id] = current
+	return out
+
+
+## The mask that hides parts of `node`, or null.
+func get_mask_of(node: DesignNode) -> DesignNode:
+	return mask_map(get_children(node.parent_id)).get(node.id)
+
+
+## True when `node`'s container uses a mask (a "mask group").
+func has_mask_child(container_id: String) -> bool:
+	return get_children(container_id).any(func(n): return n.is_mask)
 
 
 ## Visible, unlocked children of `parent_id` that `rect` touches.
@@ -747,7 +903,7 @@ func _repair_tree() -> void:
 	var seen := _by_id
 	for node in nodes:
 		var parent: DesignNode = seen.get(node.parent_id)
-		if parent == null or not parent.is_container() or parent == node:
+		if parent == null or not parent.can_hold(node.type) or parent == node:
 			node.parent_id = ""
 	for node in nodes:
 		var walked := {node.id: true}
@@ -762,7 +918,7 @@ func _repair_tree() -> void:
 	var by_depth := nodes.duplicate()
 	by_depth.sort_custom(func(a, b): return get_depth(a.id) > get_depth(b.id))
 	for node in by_depth:
-		if node.is_group():
+		if node.fits_children():
 			_refit_group(node)
 		elif node.has_auto_layout():
 			_layout_frame(node)
@@ -912,7 +1068,8 @@ var _syncing := false
 var _batch := 0
 
 
-## Holds instance syncing until the matching end_batch(), so a run of edits
+## Holds instance syncing (and boolean results) until the matching
+## end_batch(), so a run of edits
 ## (such as re-inserting a main component and then its layers) syncs once,
 ## after the main component is whole again.
 func begin_batch() -> void:
@@ -921,6 +1078,8 @@ func begin_batch() -> void:
 
 func end_batch() -> void:
 	_batch = maxi(_batch - 1, 0)
+	if _batch == 0:
+		_flush_boolean_refits()
 	if _batch == 0 and not _sync_queue.is_empty():
 		var pending := _sync_queue.duplicate()
 		_sync_queue.clear()
@@ -1002,6 +1161,114 @@ func get_instances_of(component_id: String) -> Array:
 	return out
 
 
+## The component set that variant `comp` belongs to, or null.
+func get_component_set_of(comp: DesignNode) -> DesignNode:
+	if comp == null or not comp.is_component() or comp.parent_id == "":
+		return null
+	var page := find_page_of(comp.id)
+	if page == null:
+		return null
+	var parent: DesignNode = page.by_id.get(comp.parent_id)
+	return parent if parent and parent.is_component_set() else null
+
+
+## The layer that holds the component property definitions of main component
+## `comp`: its set for a variant, else the component itself.
+func get_props_holder(comp: DesignNode) -> DesignNode:
+	var set_node := get_component_set_of(comp)
+	return set_node if set_node else comp
+
+
+## Component property definitions that apply to main component `comp` (or
+## to a component set).
+func get_prop_defs(comp: DesignNode) -> Array:
+	if comp == null:
+		return []
+	var holder := comp if comp.is_component_set() else get_props_holder(comp)
+	return holder.component_props if holder else []
+
+
+## A property definition by id among `defs`, or {}.
+static func find_prop_def(defs: Array, pid: String) -> Dictionary:
+	for d in defs:
+		if d["id"] == pid:
+			return d
+	return {}
+
+
+## The variants (main components) of a component set, back to front.
+func get_variants(set_node: DesignNode) -> Array:
+	if set_node == null or not set_node.is_component_set():
+		return []
+	var page := find_page_of(set_node.id)
+	if page == null:
+		return []
+	return page.nodes.filter(func(n): return n.parent_id == set_node.id and n.is_component())
+
+
+## A set's variant properties, read from its variants' names, in the order
+## they first appear: [{"name": String, "values": Array}].
+func get_variant_props(set_node: DesignNode) -> Array:
+	var out := []
+	var index := {}
+	for v in get_variants(set_node):
+		var values := DesignNode.parse_variant_name(v.name)
+		for k in values:
+			if not index.has(k):
+				index[k] = out.size()
+				out.append({"name": k, "values": []})
+			var list: Array = out[index[k]]["values"]
+			if not list.has(values[k]):
+				list.append(values[k])
+	return out
+
+
+## The values of every variant property of `set_node` for variant `variant`
+## (properties missing from its name are "").
+func get_variant_values(set_node: DesignNode, variant: DesignNode) -> Dictionary:
+	var own := DesignNode.parse_variant_name(variant.name) if variant else {}
+	var out := {}
+	for prop in get_variant_props(set_node):
+		out[prop["name"]] = own.get(prop["name"], "")
+	return out
+
+
+## The variant an instance of the set gets by default: the top-left one.
+func get_default_variant(set_node: DesignNode) -> DesignNode:
+	var best: DesignNode = null
+	for v in get_variants(set_node):
+		if best == null or v.position.y < best.position.y - 0.5 or (absf(v.position.y - best.position.y) <= 0.5 and v.position.x < best.position.x):
+			best = v
+	return best
+
+
+## The variant of `set_node` whose values match `values`. When none matches
+## every value, the closest one that has `key`'s value (if given) is picked.
+func find_variant(set_node: DesignNode, values: Dictionary, key := "") -> DesignNode:
+	var best: DesignNode = null
+	var best_score := -1
+	for v in get_variants(set_node):
+		var own := get_variant_values(set_node, v)
+		if key != "" and values.has(key) and own.get(key) != values[key]:
+			continue
+		var score := 0
+		for k in values:
+			if own.get(k) == values[k]:
+				score += 1
+		if score > best_score:
+			best = v
+			best_score = score
+	return best
+
+
+## A main component or, for a component set, its default variant.
+func resolve_component(id: String) -> DesignNode:
+	var node := get_node_anywhere(id)
+	if node and node.is_component_set():
+		return get_default_variant(node)
+	return node if node and node.is_component() else null
+
+
 ## Id for the copy of main-component layer `source` inside `instance_id`.
 static func derived_id(instance_id: String, source: String) -> String:
 	return ("%s/%s" % [instance_id, source]).md5_text().substr(0, 16)
@@ -1013,6 +1280,11 @@ func _after_change(id: String) -> void:
 	var comp := get_component_ancestor(id)
 	if comp:
 		queue_component_sync(comp.id)
+	elif _by_id.has(id) and _by_id[id].is_component_set():
+		# Instances of the variants take the set's name.
+		for v in get_children(id):
+			if v.is_component():
+				queue_component_sync(v.id)
 
 
 ## Brings every instance of `component_id` up to date. Changes this causes in
@@ -1054,9 +1326,22 @@ func _sync_component(component_id: String) -> void:
 		return out)
 	for entry in get_instances_of(component_id):
 		var inst: DesignNode = entry["node"]
-		if inst.parent_id != "" and with_page(entry["page"], func(): return is_inside_instance(inst.id) or is_ancestor_of(component_id, inst.id)):
-			# Instances nested in another instance follow that instance's
-			# main component instead; one inside its own main cannot follow it.
+		if inst.parent_id != "" and with_page(entry["page"], func(): return is_ancestor_of(component_id, inst.id)):
+			# An instance inside its own main component cannot follow it.
+			continue
+		var outer: DesignNode = null
+		if inst.parent_id != "":
+			outer = with_page(entry["page"], func():
+				var found: DesignNode = null
+				for a in get_ancestors(inst.id):
+					if a.is_instance():
+						found = a
+				return found)
+		if outer != null:
+			# Instances nested in another instance are rebuilt by that
+			# instance (a swapped one from this component).
+			if outer.component_id != component_id and not _sync_queue.has(outer.component_id):
+				_sync_queue.append(outer.component_id)
 			continue
 		with_page(entry["page"], func(): _sync_instance(inst, main, main_data))
 
@@ -1068,8 +1353,12 @@ func _sync_instance(inst: DesignNode, main: DesignNode, main_data: Array) -> voi
 		return
 	# The instance itself: everything but its place, turn and overrides.
 	var root: Dictionary = main_data[0].duplicate()
-	for k in ["id", "x", "y", "rotation", "flip_x", "flip_y", "parent_id", "component_role", "component_id", "source_id", "overrides", "visible", "locked", "exports"]:
+	for k in ["id", "x", "y", "rotation", "flip_x", "flip_y", "parent_id", "component_role", "component_id", "source_id", "overrides", "visible", "locked", "exports", "component_props", "prop_refs"]:
 		root.erase(k)
+	# Instances of a variant go by the set's name.
+	var set_node := get_component_set_of(main)
+	if set_node:
+		root["name"] = set_node.name
 	for k in inst.overrides:
 		root.erase(k)
 	_set_if_different(inst, root)
@@ -1082,11 +1371,42 @@ func _sync_instance(inst: DesignNode, main: DesignNode, main_data: Array) -> voi
 			existing[n.source_id] = n
 		else:
 			stray.append(each)
+	var found := existing.duplicate()
+	# Main-component rows by id, to look up their containers.
+	var rows := {}
+	for i in range(1, main_data.size()):
+		rows[str(main_data[i]["id"])] = main_data[i]
+	# Nested instances swapped for another component (by an instance swap
+	# property or a swap made on this instance): their layers come from that
+	# component, synced below, instead of from the main component's copy.
+	var swapped := {}
+	var skipped := {}
+	for i in range(1, main_data.size()):
+		var md: Dictionary = main_data[i]
+		var src := str(md["id"])
+		if skipped.has(str(md.get("parent_id", ""))) or swapped.has(str(md.get("parent_id", ""))):
+			skipped[src] = true
+			continue
+		if str(md.get("component_role", "")) != DesignNode.ROLE_INSTANCE:
+			continue
+		var cid := str(md.get("component_id", ""))
+		var refs: Dictionary = md.get("prop_refs", {})
+		var vals := _row_prop_values(md, rows, found, inst)
+		if refs.has("component_id") and vals.has(refs["component_id"]):
+			cid = str(vals[refs["component_id"]])
+		var target: DesignNode = found.get(src)
+		if target and target.overrides.has("component_id"):
+			cid = target.component_id
+		var other := get_node_anywhere(cid)
+		if cid != str(md.get("component_id", "")) and other != null and other.is_component() and cid != main.id:
+			swapped[src] = cid
 	var map := {main.id: inst.id}
 	var wanted := []
 	for i in range(1, main_data.size()):
 		var md: Dictionary = main_data[i]
 		var src := str(md["id"])
+		if skipped.has(src):
+			continue
 		var data := _map_into_instance(md, main, inst)
 		data["parent_id"] = map.get(str(md.get("parent_id", "")), inst.id)
 		data["source_id"] = src
@@ -1094,6 +1414,14 @@ func _sync_instance(inst: DesignNode, main: DesignNode, main_data: Array) -> voi
 			data["component_role"] = ""
 			data["component_id"] = ""
 		data.erase("id")
+		# Component property values this instance (or a nested one) picked.
+		var vals := _row_prop_values(md, rows, found, inst)
+		var refs: Dictionary = md.get("prop_refs", {})
+		for key in refs:
+			if key != "component_id" and vals.has(refs[key]):
+				data[key] = bool(vals[refs[key]]) if key == "visible" else str(vals[refs[key]])
+		if swapped.has(src):
+			data["component_id"] = swapped[src]
 		var target: DesignNode = existing.get(src)
 		if target == null:
 			var node := DesignNode.from_dict(data)
@@ -1110,16 +1438,50 @@ func _sync_instance(inst: DesignNode, main: DesignNode, main_data: Array) -> voi
 			data.erase("overrides")
 			for k in target.overrides:
 				data.erase(k)
-			if target.is_group():
+			if target.fits_children():
 				for k in ["x", "y", "width", "height"]:
 					data.erase(k)
+			if swapped.has(src):
+				# Its look and size come from the component it was swapped for.
+				var placed := {}
+				for k in ["x", "y", "rotation", "flip_x", "flip_y", "parent_id", "source_id", "component_role", "component_id",
+						"visible", "locked", "layout_absolute", "constraint_h", "constraint_v"]:
+					if data.has(k):
+						placed[k] = data[k]
+				data = placed
 			_set_if_different(target, data)
 			map[src] = target.id
 		wanted.append(map[src])
+	# Layers inside swapped instances belong to them.
+	var owned := {}
+	for src in swapped:
+		for each in get_descendant_ids(map[src]):
+			owned[each] = true
 	for n in existing.values():
-		stray.append(n.id)
+		if not owned.has(n.id):
+			stray.append(n.id)
 	for each in stray:
-		remove_node(each)
+		if not owned.has(each):
+			remove_node(each)
+	for src in swapped:
+		var other := get_node_anywhere(swapped[src])
+		var other_page := find_page_of(other.id)
+		var other_data: Array = with_page(other_page, func():
+			var out := []
+			for each in [other.id] + get_descendant_ids(other.id):
+				out.append(get_node_by_id(each).to_dict())
+			return out)
+		var nested := get_node_by_id(map[src])
+		if nested:
+			_sync_instance(nested, other, other_data)
+	# Keep the swapped instances' layers right after them.
+	var full := []
+	for each in wanted:
+		full.append(each)
+		if swapped.has(get_node_by_id(each).source_id) and get_node_by_id(each).is_instance():
+			var tree := get_descendant_ids(each)
+			full += get_order().filter(func(x): return tree.has(x))
+	wanted = full
 	# Same stacking order as in the main component.
 	var order := get_order()
 	var inside := {}
@@ -1140,6 +1502,24 @@ func _set_if_different(node: DesignNode, data: Dictionary) -> void:
 	# another mode); the bindings are what has to match.
 	if DesignLibrary.unresolved(scratch.to_dict()) != DesignLibrary.unresolved(now):
 		set_node_props(node.id, data)
+
+
+## The component property values that apply to main-component row `md`
+## while syncing `inst`: those of the nearest nested instance above it when
+## that instance's values were changed inside `inst`, else (for rows of the
+## main component itself) the values `inst` picked.
+func _row_prop_values(md: Dictionary, rows: Dictionary, existing: Dictionary, inst: DesignNode) -> Dictionary:
+	var p: Dictionary = rows.get(str(md.get("parent_id", "")), {})
+	var guard := 0
+	while not p.is_empty() and guard < 1000:
+		if str(p.get("component_role", "")) == DesignNode.ROLE_INSTANCE:
+			var target: DesignNode = existing.get(str(p["id"]))
+			if target and target.overrides.has("prop_values"):
+				return target.prop_values
+			return {}
+		p = rows.get(str(p.get("parent_id", "")), {})
+		guard += 1
+	return inst.prop_values
 
 
 ## A main-component layer's data placed inside `inst`: the same offset from

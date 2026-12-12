@@ -27,6 +27,16 @@ extends RefCounted
 ## and resizing work like any other layer: changing the size without new
 ## points scales the path.
 ##
+## Boolean groups are containers too: they combine their children's shapes
+## with `boolean_op` (PathBoolean.OPS) and paint the result with their own
+## fill and stroke, while the children stay editable. Like a group, a boolean
+## group stores no rotation and DesignDocument fits its box to the result.
+##
+## A vector layer can hold several sub-paths (after flattening or a boolean
+## result): `path_subpaths` lists [vertex count, closed] for each, in order,
+## over the shared vertex arrays. It is empty for the usual single path, whose
+## closed flag is `path_closed`.
+##
 ## Frames and groups are containers: other layers point at them through
 ## `parent_id`. Every layer keeps absolute document coordinates, so moving a
 ## container means moving its descendants too (AppState does that). A group's
@@ -51,6 +61,16 @@ extends RefCounted
 ## keeps instances in step with their main component; the property keys an
 ## instance layer changed itself are listed in `overrides` and survive syncs.
 ##
+## A component set is a frame (role ROLE_COMPONENT_SET) whose children are
+## main components, its variants. A variant's name lists its variant
+## property values ("Size=Large, State=Hover"); the set's variant properties
+## are read from those names. Component properties (boolean, text and
+## instance swap) are defined in `component_props` on a main component, or
+## on the set for variants. Layers inside a main component bind their
+## visibility, text or (nested instances) main component to a property
+## through `prop_refs`, and an instance keeps the values it picked in
+## `prop_values` (property id -> value).
+##
 ## Paint lives in two stacks, `fills` and `strokes` (see Paint), painted
 ## bottom to top: solid colours, gradients and images (fills only; the image
 ## bytes live in the document's image store under the paint's hash).
@@ -70,8 +90,23 @@ const TYPE_VECTOR := "vector"
 const TYPE_TEXT := "text"
 const TYPE_FRAME := "frame"
 const TYPE_GROUP := "group"
-const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_POLYGON, TYPE_STAR, TYPE_VECTOR, TYPE_TEXT, TYPE_FRAME, TYPE_GROUP]
-const CONTAINER_TYPES := [TYPE_FRAME, TYPE_GROUP]
+const TYPE_SECTION := "section"
+const TYPE_SLICE := "slice"
+const TYPE_BOOLEAN := "boolean"
+const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_POLYGON, TYPE_STAR, TYPE_VECTOR, TYPE_TEXT, TYPE_FRAME, TYPE_GROUP, TYPE_SECTION, TYPE_SLICE, TYPE_BOOLEAN]
+const CONTAINER_TYPES := [TYPE_FRAME, TYPE_GROUP, TYPE_SECTION, TYPE_BOOLEAN]
+## Layers that can be turned into an editable vector path (Flatten, or
+## Enter / double-click to edit their points).
+const PATH_CONVERTIBLE_TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_POLYGON, TYPE_STAR]
+
+## How a mask layer hides the layers above it: by the opacity of what it
+## paints (alpha), by its outline alone (vector), or by its brightness
+## (luminance).
+const MASK_ALPHA := "alpha"
+const MASK_VECTOR := "vector"
+const MASK_LUMINANCE := "luminance"
+const MASK_TYPES := [MASK_ALPHA, MASK_VECTOR, MASK_LUMINANCE]
+const DEFAULT_SECTION_FILL := Color("#ffffff")
 
 ## Stroke end caps for lines, in the order the design panel lists them.
 const CAP_NONE := "none"
@@ -139,11 +174,21 @@ const LAYOUT_KEYS := ["layout_mode", "layout_wrap", "layout_gap", "layout_gap_au
 	"layout_sizing_h", "layout_sizing_v", "layout_absolute"]
 const ROLE_COMPONENT := "component"
 const ROLE_INSTANCE := "instance"
+const ROLE_COMPONENT_SET := "component_set"
+const ROLES := ["", ROLE_COMPONENT, ROLE_INSTANCE, ROLE_COMPONENT_SET]
+## Component property types (`component_props` entries).
+const PROP_BOOLEAN := "boolean"
+const PROP_TEXT := "text"
+const PROP_INSTANCE_SWAP := "instance_swap"
+const PROP_TYPES := [PROP_BOOLEAN, PROP_TEXT, PROP_INSTANCE_SWAP]
+## Layer keys a component property can drive (`prop_refs` keys), by type.
+const PROP_TARGET_KEYS := {PROP_BOOLEAN: "visible", PROP_TEXT: "text", PROP_INSTANCE_SWAP: "component_id"}
 ## Keys an instance layer never overrides: where it sits and how it is built
 ## always come from the main component (an instance's own box and transform
 ## are handled separately, see is_overridable()).
 const NON_OVERRIDABLE_KEYS := ["id", "type", "x", "y", "width", "height", "rotation", "flip_x", "flip_y",
-	"parent_id", "component_role", "component_id", "source_id", "overrides", "points", "closed", "auto_name"]
+	"parent_id", "component_role", "component_id", "source_id", "overrides", "points", "closed", "auto_name", "is_mask",
+	"component_props", "prop_refs"]
 
 const DEFAULT_FILL := Color("#d9d9d9")
 const DEFAULT_FRAME_FILL := Color("#ffffff")
@@ -227,6 +272,14 @@ var path_points := PackedVector2Array()
 var path_in := PackedVector2Array()
 var path_out := PackedVector2Array()
 var path_closed := false
+## Vector layers with more than one sub-path: [count, closed] for each.
+var path_subpaths: Array = []
+## Boolean groups only: one of PathBoolean.OPS.
+var boolean_op := PathBoolean.OP_UNION
+## Cached fill of a multi-path vector layer (relative to `position`).
+var _region: Dictionary = {}
+## Cached result of a boolean group (filled in by DesignDocument).
+var boolean_cache: Dictionary = {}
 var rotation := 0.0
 var flip_x := false
 var flip_y := false
@@ -274,6 +327,18 @@ var source_id := ""
 ## Instances and the layers inside them: property keys changed on this layer
 ## (kept when the instance syncs with its main component).
 var overrides: Array = []
+## Main components and component sets: property definitions, each
+## {"id", "name", "type" (PROP_TYPES), "default"}.
+var component_props: Array = []
+## Layers inside a main component: layer key ("visible", "text" or
+## "component_id") -> id of the component property that drives it.
+var prop_refs: Dictionary = {}
+## Instances: component property id -> the value this instance uses.
+var prop_values: Dictionary = {}
+## A mask hides everything outside it on the layers above it in the same
+## container (up to the next mask); it paints nothing itself.
+var is_mask := false
+var mask_type := MASK_ALPHA
 ## Export settings shown in the design panel's Export section. Each entry is a
 ## dictionary as made by DesignExporter.make_setting().
 var export_settings: Array = []
@@ -348,6 +413,21 @@ static func create(node_type: String) -> DesignNode:
 	elif node_type == TYPE_GROUP:
 		node.fill = Color(0, 0, 0, 0)
 		node.blend_mode = Paint.BLEND_PASS_THROUGH
+	elif node_type == TYPE_SECTION:
+		node.fill = DEFAULT_SECTION_FILL
+		node.blend_mode = Paint.BLEND_PASS_THROUGH
+		node.clip_content = false
+	elif node_type == TYPE_SLICE:
+		node.fills = []
+		node.strokes = []
+		node.export_settings = [DesignExporter.make_setting()]
+	return node
+
+
+## A boolean group combining its children with `op`.
+static func create_boolean(op: String) -> DesignNode:
+	var node := create(TYPE_BOOLEAN)
+	node.boolean_op = op if PathBoolean.OPS.has(op) else PathBoolean.OP_UNION
 	return node
 
 
@@ -413,10 +493,16 @@ func is_arrow() -> bool:
 
 ## Icon name for this layer in the layers panel.
 func get_icon() -> String:
+	if type == TYPE_BOOLEAN:
+		return "boolean_" + boolean_op
 	if is_component():
 		return "component"
+	if is_component_set():
+		return "component_set"
 	if is_instance():
 		return "instance"
+	if is_mask:
+		return "mask"
 	if has_image_fill():
 		return "image"
 	return "arrow" if is_arrow() else type
@@ -446,6 +532,12 @@ static func type_label(node_type: String) -> String:
 			return "Frame"
 		TYPE_GROUP:
 			return "Group"
+		TYPE_BOOLEAN:
+			return "Boolean group"
+		TYPE_SECTION:
+			return "Section"
+		TYPE_SLICE:
+			return "Slice"
 	return "Layer"
 
 
@@ -476,12 +568,45 @@ func is_container() -> bool:
 	return is_container_type(type)
 
 
+## True when a layer of `child_type` may sit inside this container. Sections
+## sit only on the page or inside other sections.
+func can_hold(child_type: String) -> bool:
+	if not is_container():
+		return false
+	return child_type != TYPE_SECTION or type == TYPE_SECTION
+
+
 func is_frame() -> bool:
 	return type == TYPE_FRAME
 
 
 func is_group() -> bool:
 	return type == TYPE_GROUP
+
+
+func is_boolean() -> bool:
+	return type == TYPE_BOOLEAN
+
+
+## Groups and boolean groups: containers whose box always fits their
+## contents and whose children scale with them.
+func fits_children() -> bool:
+	return type == TYPE_GROUP or type == TYPE_BOOLEAN
+
+
+## A titled region of the canvas that holds frames and other layers.
+func is_section() -> bool:
+	return type == TYPE_SECTION
+
+
+## An export-only region: it paints nothing and exports what lies under it.
+func is_slice() -> bool:
+	return type == TYPE_SLICE
+
+
+## True for a mask layer that is in effect (hidden masks mask nothing).
+func is_active_mask() -> bool:
+	return is_mask and visible and type != TYPE_SLICE and type != TYPE_SECTION
 
 
 ## True for frames that place their children with auto layout.
@@ -511,6 +636,11 @@ func is_component() -> bool:
 	return type == TYPE_FRAME and component_role == ROLE_COMPONENT
 
 
+## A component set (the frame holding a component's variants).
+func is_component_set() -> bool:
+	return type == TYPE_FRAME and component_role == ROLE_COMPONENT_SET
+
+
 ## An instance of a component.
 func is_instance() -> bool:
 	return type == TYPE_FRAME and component_role == ROLE_INSTANCE
@@ -531,6 +661,9 @@ static func stored_key(key: String) -> String:
 
 func is_overridable(key: String) -> bool:
 	if is_instance() and source_id == "" and (key == "width" or key == "height"):
+		return true
+	# A nested instance can be swapped for another component (or variant).
+	if is_instance() and source_id != "" and key == "component_id":
 		return true
 	return not NON_OVERRIDABLE_KEYS.has(key)
 
@@ -563,6 +696,98 @@ func is_vector() -> bool:
 	return type == TYPE_VECTOR
 
 
+## Sub-paths as [start index, vertex count, closed].
+func get_subpath_ranges() -> Array:
+	if path_subpaths.is_empty():
+		return [[0, path_points.size(), path_closed]]
+	var out := []
+	var start := 0
+	for entry in path_subpaths:
+		out.append([start, entry[0], entry[1]])
+		start += entry[0]
+	return out
+
+
+func has_subpaths() -> bool:
+	return path_subpaths.size() > 1
+
+
+## Segments as vertex index pairs [i, j], across all sub-paths.
+func get_segment_pairs() -> Array:
+	var out := []
+	for r in get_subpath_ranges():
+		var start: int = r[0]
+		var count: int = r[1]
+		for k in PathGeometry.segment_count(count, r[2]):
+			out.append([start + k, start + (k + 1) % count])
+	return out
+
+
+## The sub-path range [start, count, closed] holding vertex `index`.
+func subpath_of(index: int) -> Array:
+	for r in get_subpath_ranges():
+		if index >= r[0] and index < r[0] + r[1]:
+			return r
+	return [0, path_points.size(), path_closed]
+
+
+## Neighbouring vertices of `index` within its sub-path: [prev, next], -1
+## at the ends of an open sub-path.
+func path_neighbors(index: int) -> Array:
+	var r := subpath_of(index)
+	var start: int = r[0]
+	var count: int = r[1]
+	var k := index - start
+	var prev := start + k - 1 if k > 0 else (start + count - 1 if r[2] else -1)
+	var next := start + k + 1 if k < count - 1 else (start if r[2] else -1)
+	return [prev, next]
+
+
+## The path as a path set (see PathBoolean) in unrotated document
+## coordinates.
+func get_path_set() -> Array:
+	var out := []
+	var world := get_path_world_points()
+	for r in get_subpath_ranges():
+		var start: int = r[0]
+		var count: int = r[1]
+		out.append({"points": world.slice(start, start + count), "ins": path_in.slice(start, start + count),
+			"outs": path_out.slice(start, start + count), "closed": r[2]})
+	return out
+
+
+## Sub-path lists for a vertex list made by concatenating `paths`.
+static func subpaths_for(paths: Array) -> Array:
+	if paths.size() <= 1:
+		return []
+	return paths.map(func(sp): return [sp["points"].size(), bool(sp["closed"])])
+
+
+## Flattened sub-paths in unrotated document coordinates.
+func get_path_polylines() -> Array:
+	var out := []
+	for sp in get_path_set():
+		out.append(PathGeometry.flatten(sp["points"], sp["ins"], sp["outs"], sp["closed"]))
+	return out
+
+
+## The filled area of a multi-path vector layer, cached: {"rings", "fills"}
+## in unrotated document coordinates (non-zero rule).
+func get_path_region() -> Dictionary:
+	if _region.is_empty():
+		var local := PathBoolean.transform_paths(get_path_set(), Transform2D(0.0, -position))
+		var result := PathBoolean.combine([local], PathBoolean.OP_UNION)
+		_region = {"rings": result["rings"], "fills": PathBoolean.fill_polygons(result["rings"])}
+	var shift := Transform2D(0.0, position)
+	var rings := []
+	for ring in _region["rings"]:
+		rings.append(shift * ring)
+	var fills := []
+	for poly in _region["fills"]:
+		fills.append(shift * poly)
+	return {"rings": rings, "fills": fills}
+
+
 ## Vertices in document coordinates.
 func get_path_world_points() -> PackedVector2Array:
 	var out := PackedVector2Array()
@@ -571,16 +796,20 @@ func get_path_world_points() -> PackedVector2Array:
 	return out
 
 
-## The flattened curve in document coordinates.
+## The flattened curve in document coordinates (for several sub-paths, the
+## first one; see get_path_polylines()).
 func get_path_polyline() -> PackedVector2Array:
+	if has_subpaths():
+		return get_path_polylines()[0]
 	return PathGeometry.flatten(get_path_world_points(), path_in, path_out, path_closed)
 
 
 ## Properties for a vector layer whose vertices are given in document
 ## coordinates. Works out the position and size from the curve bounds and
 ## stores vertices relative to it. Use with DesignDocument.set_node_props().
-static func path_props(world_points: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool) -> Dictionary:
-	var b := PathGeometry.bounds(world_points, ins, outs, closed)
+## `subpaths` (see path_subpaths) splits the vertices into several sub-paths.
+static func path_props(world_points: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool, subpaths: Array = []) -> Dictionary:
+	var b := _multi_bounds(world_points, ins, outs, closed, subpaths)
 	var local := []
 	for i in world_points.size():
 		var p := world_points[i] - b.position
@@ -594,15 +823,53 @@ static func path_props(world_points: PackedVector2Array, ins: PackedVector2Array
 		"height": b.size.y,
 		"points": local,
 		"closed": closed,
+		"subpaths": subpaths.duplicate(true),
 	}
 
+
+static func _multi_bounds(pts: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool, subpaths: Array) -> Rect2:
+	if subpaths.size() <= 1:
+		return PathGeometry.bounds(pts, ins, outs, closed)
+	var out := Rect2()
+	var start := 0
+	for entry in subpaths:
+		var count: int = entry[0]
+		var b := PathGeometry.bounds(pts.slice(start, start + count), ins.slice(start, start + count), outs.slice(start, start + count), entry[1])
+		out = b if start == 0 else out.merge(b)
+		start += count
+	return out
+
+
+## Path properties for a path set (see PathBoolean) in unrotated document
+## coordinates.
+static func path_set_props(paths: Array) -> Dictionary:
+	var pts := PackedVector2Array()
+	var ins := PackedVector2Array()
+	var outs := PackedVector2Array()
+	for sp in paths:
+		pts.append_array(sp["points"])
+		ins.append_array(sp["ins"])
+		outs.append_array(sp["outs"])
+	var closed: bool = paths.all(func(sp): return sp["closed"]) if not paths.is_empty() else false
+	return path_props(pts, ins, outs, closed, subpaths_for(paths))
 
 ## Like path_props(), for new vertices of this layer given in its unrotated
 ## frame as it was when `ref_rect` was its box. For a rotated or flipped
 ## layer the box moves so that vertices that did not change stay where they
-## are drawn, even though the box (and so its pivot) changed.
-func path_props_keep(world_points: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool, ref_rect := Rect2()) -> Dictionary:
-	var props := path_props(world_points, ins, outs, closed)
+## are drawn, even though the box (and so its pivot) changed. Without
+## `subpaths`, the layer's own sub-paths are kept when the vertex count did
+## not change.
+func path_props_keep(world_points: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool, ref_rect := Rect2(), subpaths: Variant = null) -> Dictionary:
+	if subpaths == null:
+		subpaths = path_subpaths if world_points.size() == path_points.size() else []
+	var props := path_props(world_points, ins, outs, closed, subpaths)
+	return keep_frame(props, ref_rect)
+
+
+## Moves the box in `props` (from path_props()) so that, for a rotated or
+## flipped layer, unchanged geometry stays where it is drawn. See
+## path_props_keep().
+func keep_frame(props: Dictionary, ref_rect := Rect2()) -> Dictionary:
 	if not is_transformed():
 		return props
 	if ref_rect == Rect2():
@@ -660,6 +927,8 @@ func _scale_path(old_size: Vector2) -> void:
 		path_points[i] *= factor
 		path_in[i] *= factor
 		path_out[i] *= factor
+
+
 func get_center() -> Vector2:
 	return position + size * 0.5
 
@@ -854,6 +1123,17 @@ func hit_test(point: Vector2, tolerance: float) -> bool:
 		TYPE_VECTOR:
 			if not get_rect().grow(tolerance + stroke_width * 0.5).has_point(point):
 				return false
+			if has_subpaths():
+				var reach_all := tolerance + maxf(stroke_width * 0.5, 0.0)
+				var lines := get_path_polylines()
+				var ranges := get_subpath_ranges()
+				for k in lines.size():
+					var line: PackedVector2Array = lines[k]
+					var segs: int = line.size() if ranges[k][2] else line.size() - 1
+					for i in segs:
+						if Geometry2D.get_closest_point_to_segment(point, line[i], line[(i + 1) % line.size()]).distance_to(point) <= reach_all:
+							return true
+				return fill.a > 0.0 and PathBoolean.rings_contain(get_path_region()["rings"], point)
 			var pts := get_path_polyline()
 			if pts.size() == 1:
 				return pts[0].distance_to(point) <= tolerance
@@ -874,11 +1154,16 @@ func hit_test(point: Vector2, tolerance: float) -> bool:
 				return false
 			var d := (point - b.get_center()) / r
 			return d.length_squared() <= 1.0
-		TYPE_GROUP:
-			# A group is only hit through its children (see DesignDocument).
+		TYPE_GROUP, TYPE_BOOLEAN:
+			# Groups are only hit through their children, boolean groups
+			# through their result (see DesignDocument).
 			return false
-		TYPE_FRAME:
+		TYPE_FRAME, TYPE_SECTION:
 			return get_rect().has_point(point)
+		TYPE_SLICE:
+			# Slices paint nothing, so only their edge picks them.
+			var r := get_rect()
+			return r.grow(tolerance).has_point(point) and not r.grow(-tolerance).has_point(point)
 	return get_rect().grow(tolerance).has_point(point)
 
 
@@ -897,7 +1182,7 @@ func intersects_rect(rect: Rect2) -> bool:
 ## True for layers whose own box can be turned or flipped. Lines turn their
 ## end points instead, and groups turn their children.
 func has_own_rotation() -> bool:
-	return type != TYPE_LINE and type != TYPE_GROUP
+	return type != TYPE_LINE and type != TYPE_GROUP and type != TYPE_SECTION and type != TYPE_SLICE and type != TYPE_BOOLEAN
 
 
 ## Turns the layer about `pivot` by `degrees` (positive is counter-clockwise).
@@ -1010,10 +1295,19 @@ func to_dict() -> Dictionary:
 		"effect_style_id": effect_style_id,
 		"bound_variables": bound_variables.duplicate(),
 		"variable_modes": variable_modes.duplicate(),
+		"component_props": component_props.duplicate(true),
+		"prop_refs": prop_refs.duplicate(),
+		"prop_values": prop_values.duplicate(),
+		"is_mask": is_mask,
+		"mask_type": mask_type,
 	}
 	if type == TYPE_VECTOR:
 		d["points"] = _path_to_array()
 		d["closed"] = path_closed
+		if not path_subpaths.is_empty():
+			d["subpaths"] = path_subpaths.duplicate(true)
+	if type == TYPE_BOOLEAN:
+		d["boolean_op"] = boolean_op
 	if type == TYPE_TEXT:
 		d.merge({
 			"text": text,
@@ -1169,7 +1463,7 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 	if type != TYPE_FRAME:
 		layout_mode = LAYOUT_NONE
 	if data.has("component_role"):
-		component_role = _pick(data["component_role"], ["", ROLE_COMPONENT, ROLE_INSTANCE], "")
+		component_role = _pick(data["component_role"], ROLES, "")
 	if data.has("component_id"):
 		component_id = str(data["component_id"]) if data["component_id"] != null else ""
 	if data.has("source_id"):
@@ -1187,22 +1481,58 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		bound_variables = _string_map(data["bound_variables"], DesignLibrary.BINDABLE.keys())
 	if data.has("variable_modes"):
 		variable_modes = _string_map(data["variable_modes"])
+	if data.has("component_props"):
+		component_props = _sanitize_props(data["component_props"])
+	if data.has("prop_refs"):
+		prop_refs = {}
+		if data["prop_refs"] is Dictionary:
+			for k in data["prop_refs"]:
+				if PROP_TARGET_KEYS.values().has(str(k)) and str(data["prop_refs"][k]) != "":
+					prop_refs[str(k)] = str(data["prop_refs"][k])
+	if data.has("prop_values"):
+		prop_values = {}
+		if data["prop_values"] is Dictionary:
+			for k in data["prop_values"]:
+				var v: Variant = data["prop_values"][k]
+				if v is bool or v is String:
+					prop_values[str(k)] = v
+	if data.has("is_mask"):
+		is_mask = bool(data["is_mask"])
+	if data.has("mask_type"):
+		mask_type = _pick(data["mask_type"], MASK_TYPES, mask_type)
+	if type == TYPE_SECTION or type == TYPE_SLICE:
+		is_mask = false
+	if type == TYPE_SECTION:
+		clip_content = false
 	if type != TYPE_FRAME:
 		component_role = ""
 		component_id = ""
 	elif component_role != ROLE_INSTANCE:
 		component_id = ""
+	if component_role != ROLE_COMPONENT and component_role != ROLE_COMPONENT_SET:
+		component_props = []
+	if component_role != ROLE_INSTANCE:
+		prop_values = {}
 	if not has_own_rotation():
 		rotation = 0.0
 		flip_x = false
 		flip_y = false
 	if type != TYPE_LINE:
 		size = size.max(Vector2.ZERO)
+	if data.has("boolean_op"):
+		var op := str(data["boolean_op"])
+		boolean_op = op if PathBoolean.OPS.has(op) else PathBoolean.OP_UNION
 	if type == TYPE_VECTOR:
 		if data.has("points"):
 			_path_from_array(data["points"])
+			_region = {}
+			if data.has("subpaths"):
+				path_subpaths = _parse_subpaths(data["subpaths"], path_points.size())
+			elif _subpath_total() != path_points.size():
+				path_subpaths = []
 		elif size != old_size:
 			_scale_path(old_size)
+			_region = {}
 	if type == TYPE_TEXT:
 		if auto_name and data.has("text"):
 			name = name_for_text(text)
@@ -1233,6 +1563,50 @@ func has_links() -> bool:
 			if str(p.get("variable", "")) != "":
 				return true
 	return false
+
+
+## Component property definitions read from a file or a snapshot, with bad
+## entries dropped.
+static func _sanitize_props(value: Variant) -> Array:
+	var out := []
+	if not value is Array:
+		return out
+	var seen := {}
+	for e in value:
+		if not e is Dictionary or not PROP_TYPES.has(str(e.get("type", ""))):
+			continue
+		var pid := str(e.get("id", ""))
+		if pid == "" or seen.has(pid):
+			continue
+		seen[pid] = true
+		var t := str(e["type"])
+		var def: Variant = e.get("default", false if t == PROP_BOOLEAN else "")
+		def = bool(def) if t == PROP_BOOLEAN else str(def)
+		out.append({"id": pid, "name": str(e.get("name", "Property")), "type": t, "default": def})
+	return out
+
+
+## The variant property values in a variant name, as an ordered dictionary
+## ("Size=Large, State=Hover" -> {"Size": "Large", "State": "Hover"}). Parts
+## without "=" are skipped.
+static func parse_variant_name(variant_name: String) -> Dictionary:
+	var out := {}
+	for part in variant_name.split(","):
+		var i := part.find("=")
+		if i < 0:
+			continue
+		var k := part.substr(0, i).strip_edges()
+		if k != "" and not out.has(k):
+			out[k] = part.substr(i + 1).strip_edges()
+	return out
+
+
+## The variant name for property values (the inverse of parse_variant_name).
+static func format_variant_name(values: Dictionary) -> String:
+	var parts := []
+	for k in values:
+		parts.append("%s=%s" % [k, values[k]])
+	return ", ".join(parts)
 
 
 static func _pick(value: Variant, allowed: Array, fallback: String) -> String:
@@ -1458,6 +1832,33 @@ static func _parse_crop(value: Variant) -> Rect2:
 		if r.size.x > 0.0 and r.size.y > 0.0:
 			return r
 	return Rect2(0, 0, 1, 1)
+
+
+func _subpath_total() -> int:
+	var total := 0
+	for entry in path_subpaths:
+		total += int(entry[0])
+	return total if not path_subpaths.is_empty() else path_points.size()
+
+
+## Cleans a sub-path list read from a file: entries must add up to `total`
+## vertices, else the vertices form one path. One entry is the same as none.
+static func _parse_subpaths(raw: Variant, total: int) -> Array:
+	var out := []
+	if not (raw is Array):
+		return out
+	var sum := 0
+	for item in raw:
+		if not (item is Array) or item.is_empty():
+			return []
+		var count := int(item[0])
+		if count < 1:
+			return []
+		out.append([count, bool(item[1]) if item.size() > 1 else true])
+		sum += count
+	if sum != total or out.size() <= 1:
+		return []
+	return out
 
 
 static func _parse_cap(value: Variant) -> String:

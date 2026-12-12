@@ -26,7 +26,16 @@ func _draw() -> void:
 	draw_set_transform(offset, 0.0, Vector2(scale_factor, scale_factor))
 	# The list is depth-first, so frames paint before their children.
 	for node in document.nodes:
-		if node.is_group() or not document.is_effectively_visible(node):
+		if node.is_group() or node.is_slice() or node.is_mask or not document.is_effectively_visible(node):
+			continue
+		if document.get_ancestors(node.id).any(func(a): return a.is_boolean()):
+			continue
+		if node.is_boolean():
+			# The combined shape, in its top solid fill colour.
+			var c := Color(node.fill, node.fill.a * node.opacity)
+			if c.a > 0.0:
+				for poly in document.get_boolean_result(node)["fills"]:
+					draw_colored_polygon(poly, c)
 			continue
 		# Blend modes and frame clipping are left out at thumbnail size.
 		PaintRenderer.draw_node(self, node, scale_factor, document)
