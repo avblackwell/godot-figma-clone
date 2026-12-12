@@ -289,6 +289,66 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			_stroke_round(ci, Rect2(p.call(5.5, 5.5), Vector2(5, 5) * s), color, w, 1.0 * s)
 			for d in [Vector2(-1, -1), Vector2(1, -1), Vector2(1, 1), Vector2(-1, 1)]:
 				ci.draw_line(p.call(8, 8) + d * 4.0 * s, p.call(8, 8) + d * 5.8 * s, color, w, true)
+		"auto_layout":
+			# Two stacked bars inside a frame corner bracket.
+			ci.draw_rect(Rect2(p.call(4, 4), Vector2(8, 3) * s), color, false, w)
+			ci.draw_rect(Rect2(p.call(4, 9), Vector2(8, 3) * s), color, false, w)
+			ci.draw_polyline(PackedVector2Array([p.call(2, 5), p.call(2, 2), p.call(5, 2)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(14, 11), p.call(14, 14), p.call(11, 14)]), color, w, true)
+		"layout_vertical":
+			ci.draw_rect(Rect2(p.call(4, 2.5), Vector2(8, 4) * s), color, false, w)
+			ci.draw_rect(Rect2(p.call(4, 9.5), Vector2(8, 4) * s), color, false, w)
+		"layout_horizontal":
+			ci.draw_rect(Rect2(p.call(2.5, 4), Vector2(4, 8) * s), color, false, w)
+			ci.draw_rect(Rect2(p.call(9.5, 4), Vector2(4, 8) * s), color, false, w)
+		"layout_wrap":
+			for q in [Vector2(2.5, 2.5), Vector2(9.5, 2.5), Vector2(2.5, 9.5)]:
+				ci.draw_rect(Rect2(p.call(q.x, q.y), Vector2(4, 4) * s), color, false, w)
+			ci.draw_polyline(PackedVector2Array([p.call(11.5, 8.5), p.call(11.5, 13.5), p.call(9.5, 11.5)]), color, w, true)
+		"gap_h", "gap_v":
+			# Two blocks with a measured space between them.
+			var pts := [[Vector2(2, 3), Vector2(2, 13)], [Vector2(14, 3), Vector2(14, 13)], [Vector2(5, 8), Vector2(11, 8)]]
+			for seg in pts:
+				var a: Vector2 = seg[0]
+				var b: Vector2 = seg[1]
+				if icon == "gap_v":
+					a = Vector2(a.y, a.x)
+					b = Vector2(b.y, b.x)
+				ci.draw_line(p.call(a.x, a.y), p.call(b.x, b.y), color, w, true)
+		"gap_auto":
+			ci.draw_line(p.call(2, 4), p.call(2, 12), color, w, true)
+			ci.draw_line(p.call(14, 4), p.call(14, 12), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(6, 6), p.call(4, 8), p.call(6, 10)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(10, 6), p.call(12, 8), p.call(10, 10)]), color, w, true)
+			ci.draw_line(p.call(4, 8), p.call(12, 8), color, w, true)
+		"padding_h", "padding_v", "padding_left", "padding_top", "padding_right", "padding_bottom":
+			# A box with the padded sides drawn solid.
+			_stroke_rect(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), Color(color, 0.45), w * 0.8)
+			var sides: Array = {"padding_h": ["l", "r"], "padding_v": ["t", "b"], "padding_left": ["l"], "padding_top": ["t"],
+				"padding_right": ["r"], "padding_bottom": ["b"]}[icon]
+			for side in sides:
+				match side:
+					"l":
+						ci.draw_line(p.call(3, 3), p.call(3, 13), color, w * 1.6, true)
+					"r":
+						ci.draw_line(p.call(13, 3), p.call(13, 13), color, w * 1.6, true)
+					"t":
+						ci.draw_line(p.call(3, 3), p.call(13, 3), color, w * 1.6, true)
+					"b":
+						ci.draw_line(p.call(3, 13), p.call(13, 13), color, w * 1.6, true)
+		"padding_sides":
+			_stroke_rect(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), Color(color, 0.45), w * 0.8)
+			for q in [[Vector2(3, 6), Vector2(3, 10)], [Vector2(13, 6), Vector2(13, 10)], [Vector2(6, 3), Vector2(10, 3)], [Vector2(6, 13), Vector2(10, 13)]]:
+				ci.draw_line(p.call(q[0].x, q[0].y), p.call(q[1].x, q[1].y), color, w * 1.6, true)
+		"absolute":
+			# A dashed frame with a solid block pinned in its corner.
+			for i in 4:
+				var t := i / 4.0
+				ci.draw_line(p.call(2 + 12 * t, 2), p.call(2 + 12 * t + 1.6, 2), color, w, true)
+				ci.draw_line(p.call(2 + 12 * t, 14), p.call(2 + 12 * t + 1.6, 14), color, w, true)
+				ci.draw_line(p.call(2, 2 + 12 * t), p.call(2, 2 + 12 * t + 1.6), color, w, true)
+				ci.draw_line(p.call(14, 2 + 12 * t), p.call(14, 2 + 12 * t + 1.6), color, w, true)
+			ci.draw_rect(Rect2(p.call(8, 8), Vector2(4, 4) * s), color)
 		"close":
 			ci.draw_line(p.call(4.5, 4.5), p.call(11.5, 11.5), color, w, true)
 			ci.draw_line(p.call(11.5, 4.5), p.call(4.5, 11.5), color, w, true)

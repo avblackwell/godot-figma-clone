@@ -310,3 +310,140 @@ func _test_serialization() -> void:
 		old.erase(key)
 	var loaded := DesignNode.from_dict(old)
 	check(not loaded.has_auto_layout() and loaded.constraint_h == DesignNode.CONSTRAINT_MIN, "older files open without auto layout")
+
+
+func run_ui() -> void:
+	t._current = "auto layout UI"
+	print("• auto layout UI")
+	var main: Control = load("res://main.tscn").instantiate()
+	t.root.add_child(main)
+	await t.process_frame
+	await t.process_frame
+	var canvas: CanvasView = main.canvas
+	var state: AppState = main.state
+	var props: PropertiesPanel = main.properties
+	var doc := state.document
+	var o := canvas.world_to_screen(Vector2.ZERO)
+
+	# Three rectangles in a row, wrapped with Shift+A.
+	var ids := []
+	for i in 3:
+		state.set_tool(AppState.Tool.RECT)
+		t._drag(canvas, o + Vector2(20 + i * 60, 20), o + Vector2(60 + i * 60, 60))
+		ids.append(state.selection[0])
+	state.set_selection(ids)
+	check(t._key(main, KEY_A, false, true), "Shift+A handled")
+	var frame := doc.get_node_by_id(state.selection[0])
+	check(frame.has_auto_layout() and frame.is_horizontal_layout(), "Shift+A makes a horizontal auto layout frame")
+	check_eq(frame.layout_gap, 20.0, "gap taken from the spacing")
+	check_eq(doc.get_flow_children(frame).map(func(n): return n.id), ids, "flow left to right")
+	await t.process_frame
+	var al: AutoLayoutControls = props._auto_layout
+	check_eq(al._title.text, "Auto layout", "section titled Auto layout")
+	check(al.direction_row.visible and al.auto_rows.visible, "auto layout controls shown")
+	check(al._direction["horizontal"].active, "horizontal direction shown")
+	check_eq(al.fields["layout_gap"].value, 20.0, "gap field")
+	check(al.sizing_row.visible, "resizing menus shown")
+	check_eq(al._sizing_buttons[0].text, "Hug", "frame hugs its width")
+
+	# Panel edits.
+	al.set_direction("vertical")
+	check_eq(frame.layout_mode, DesignNode.LAYOUT_VERTICAL, "direction buttons switch to vertical")
+	var r0 := doc.get_node_by_id(ids[0])
+	var r1 := doc.get_node_by_id(ids[1])
+	check_eq(r1.position, r0.position + Vector2(0, 60), "children stacked")
+	var gap: NumberField = al.fields["layout_gap"]
+	gap.text = "8"
+	gap._commit_text()
+	check_eq(r1.position, r0.position + Vector2(0, 48), "gap typed in the panel")
+	var pad: NumberField = al.fields["padding_h"]
+	pad.text = "16"
+	pad._commit_text()
+	check_eq(r0.position.x, frame.position.x + 16, "horizontal padding")
+	check_eq(frame.size.x, 72.0, "frame hugs with padding")
+	t._key(main, KEY_Z, true)
+	check_eq(frame.padding_left, 0.0, "padding undone in one step")
+	al.alignment.picked.emit(DesignNode.LAYOUT_CENTER, DesignNode.LAYOUT_START)
+	check_eq(frame.layout_align_x, DesignNode.LAYOUT_CENTER, "alignment box sets alignment")
+
+	# Fill on a child through the resizing menu.
+	state.set_selection([frame.id])
+	al.choose_sizing(true, DesignNode.SIZING_FIXED)
+	state.set_props([frame.id], {"width": 200}, "Resize")
+	state.set_selection([r1.id])
+	await t.process_frame
+	check(al.sizing_choices(true).has(DesignNode.SIZING_FILL), "fill offered for children")
+	al.choose_sizing(true, DesignNode.SIZING_FILL)
+	check_eq(r1.size.x, 200.0, "child fills the width")
+	await t.process_frame
+	check_eq(al._sizing_buttons[0].text, "Fill", "resizing menu shows fill")
+	check(props._constraints.absolute_button.visible, "absolute position offered for auto layout children")
+	check(not props._constraints.row.visible, "no constraints for children in the flow")
+
+	# Arrow keys reorder; dragging reorders too.
+	t._key(main, KEY_DOWN)
+	check_eq(doc.get_flow_children(frame).map(func(n): return n.id), [ids[0], ids[2], ids[1]], "arrow down reorders")
+	t._key(main, KEY_Z, true)
+	var top := canvas.world_to_screen(r0.get_bounds().get_center())
+	var below_last := canvas.world_to_screen(doc.get_node_by_id(ids[2]).get_bounds().get_center() + Vector2(0, 15))
+	state.clear_selection()
+	t._mouse(canvas, top, true)
+	t._move(canvas, top + Vector2(0, 10))
+	t._move(canvas, below_last)
+	check(doc.layout_floating.has(ids[0]), "dragged child floats")
+	check_eq(canvas._flow_target_id, frame.id, "drop indicator in its frame")
+	check_eq(doc.get_flow_children(frame).map(func(n): return n.id), [ids[1], ids[2], ids[0]], "siblings make room while dragging")
+	t._mouse(canvas, below_last, false)
+	check(doc.layout_floating.is_empty(), "nothing floats after the drop")
+	check_eq(r0.parent_id, frame.id, "dropped child stays in the frame")
+	check_eq(r0.position.y, doc.get_node_by_id(ids[2]).get_bounds().end.y + 8.0, "dropped child snaps into its new place")
+	t._key(main, KEY_Z, true)
+	check_eq(doc.get_flow_children(frame).map(func(n): return n.id), ids, "drag reorder undone in one step")
+
+	# Dragging a layer from the page into the flow.
+	state.set_tool(AppState.Tool.RECT)
+	t._drag(canvas, o + Vector2(400, 20), o + Vector2(430, 50))
+	var loose := doc.get_node_by_id(state.selection[0])
+	var into := canvas.world_to_screen(r0.get_bounds().get_center() + Vector2(0, 15))
+	t._drag(canvas, canvas.world_to_screen(loose.get_bounds().get_center()), into)
+	check_eq(loose.parent_id, frame.id, "dragging onto an auto layout frame adds to its flow")
+	check_eq(doc.get_flow_children(frame).find(loose), 1, "inserted where it was dropped")
+	t._key(main, KEY_Z, true)
+
+	# Remove with Alt+Shift+A.
+	state.set_selection([frame.id])
+	t._key(main, KEY_A, false, true, true)
+	check(not frame.has_auto_layout(), "Alt+Shift+A removes auto layout")
+	await t.process_frame
+	check_eq(al._title.text, "Layout", "section titled Layout again")
+
+	# Constraints for children of an ordinary frame.
+	state.set_selection([r0.id])
+	await t.process_frame
+	var cons: ConstraintsControls = props._constraints
+	check(cons.row.visible, "constraints shown for children of a frame")
+	cons.widget.picked.emit(true, DesignNode.CONSTRAINT_MAX)
+	check_eq(r0.constraint_h, DesignNode.CONSTRAINT_MAX, "constraint picked in the diagram")
+	cons.menus[1].item_selected.emit(2)
+	check_eq(r0.constraint_v, DesignNode.CONSTRAINT_STRETCH, "constraint picked in the menu")
+	await t.process_frame
+	check_eq(cons.menus[0].text, "Right", "menu shows the constraint")
+	# Resizing the frame on the canvas applies them; Ctrl skips them.
+	state.set_selection([frame.id])
+	var x_before := r0.position.x
+	var right_edge := canvas.world_to_screen(Vector2(frame.get_rect().end.x, frame.get_rect().get_center().y))
+	t._drag(canvas, right_edge, right_edge + Vector2(50, 0))
+	check_eq(r0.position.x, x_before + 50.0, "right constraint follows the frame's right side")
+	t._key(main, KEY_Z, true)
+	t._mouse(canvas, right_edge, true, false, false, true)
+	var mm := InputEventMouseMotion.new()
+	mm.position = right_edge + Vector2(50, 0)
+	mm.global_position = mm.position
+	mm.button_mask = MOUSE_BUTTON_MASK_LEFT
+	mm.ctrl_pressed = true
+	mm.command_or_control_autoremap = true
+	canvas._gui_input(mm)
+	t._mouse(canvas, right_edge + Vector2(50, 0), false, false, false, true)
+	check_eq(r0.position.x, x_before, "Ctrl-resize ignores constraints")
+	main.queue_free()
+	await t.process_frame
