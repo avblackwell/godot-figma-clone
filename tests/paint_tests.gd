@@ -28,6 +28,7 @@ func run() -> void:
 	t._test("stroke position geometry", _test_stroke_band)
 	t._test("blend mode surfaces", _test_plan)
 	t._test("paint stack undo", _test_undo)
+	t._test("paint export", _test_export)
 	await _test_ui()
 
 
@@ -362,3 +363,121 @@ func _test_ui() -> void:
 	check_eq(txt.text_style_values("fill").size(), 1, "new layer fills replace character colours")
 	main.queue_free()
 	await t.process_frame
+
+
+func _png(nodes: Array, node: DesignNode = null) -> Image:
+	var doc := DesignDocument.new()
+	for n in nodes:
+		doc.add_node(n)
+	var target := DesignExporter.layer_target(doc, node, []) if node else DesignExporter.page_target(doc, [])
+	return DesignExporter.render_image(target, 1.0)
+
+
+func _svg(node: DesignNode) -> String:
+	var doc := DesignDocument.new()
+	doc.add_node(node)
+	return DesignExporter.to_svg(DesignExporter.layer_target(doc, node, []))
+
+
+func _test_export() -> void:
+	var red := Color(1, 0, 0)
+	var blue := Color(0, 0, 1)
+	# Linear gradient from the left edge (red) to the right edge (blue).
+	var n := _rect()
+	var lin := Paint.gradient(Paint.LINEAR, red)
+	lin["stops"] = [{"position": 0.0, "color": "ff0000", "opacity": 1.0}, {"position": 1.0, "color": "0000ff", "opacity": 1.0}]
+	lin["handles"] = [[0.0, 0.5], [1.0, 0.5], [0.0, 1.0]]
+	n.fills = [lin]
+	var img := _png([n], n)
+	near(img.get_pixel(1, 25), red, "linear gradient starts at its first handle", 0.06)
+	near(img.get_pixel(98, 25), blue, "and ends at its second", 0.06)
+	near(img.get_pixel(50, 25), Color(0.5, 0, 0.5), "halfway is in between", 0.08)
+	check(_svg(n).contains("<linearGradient"), "SVG has a linear gradient")
+
+	# Radial: the centre is the first stop.
+	var rad := lin.duplicate(true)
+	rad["type"] = Paint.RADIAL
+	rad["handles"] = Paint.default_handles(Paint.RADIAL)
+	n.fills = [rad]
+	img = _png([n], n)
+	near(img.get_pixel(50, 25), red, "radial centre", 0.06)
+	near(img.get_pixel(50, 49), blue, "radial edge", 0.1)
+	check(_svg(n).contains("<radialGradient"), "SVG has a radial gradient")
+
+	# Angular and diamond become images in a pattern.
+	var ang := lin.duplicate(true)
+	ang["type"] = Paint.ANGULAR
+	ang["handles"] = Paint.default_handles(Paint.ANGULAR)
+	n.fills = [ang]
+	img = _png([n], n)
+	near(img.get_pixel(51, 48), red, "angular starts along its main axis", 0.1)
+	near(img.get_pixel(50, 1), Color(0.5, 0, 0.5), "half way round", 0.1)
+	near(img.get_pixel(98, 25), Color(0.75, 0, 0.25), "a quarter turn", 0.1)
+	check(_svg(n).contains("<pattern"), "angular gradient is a pattern")
+	var dia := ang.duplicate(true)
+	dia["type"] = Paint.DIAMOND
+	n.fills = [dia]
+	img = _png([n], n)
+	near(img.get_pixel(50, 25), red, "diamond centre", 0.06)
+	near(img.get_pixel(1, 1), blue, "diamond corner", 0.06)
+
+	# Stacked fills and fill blend modes.
+	n.fills = [Paint.solid(red), Paint.solid(blue, 0.5)]
+	img = _png([n], n)
+	near(img.get_pixel(50, 25), Color(0.5, 0, 0.5), "fills stack bottom to top", 0.06)
+	var green := Paint.solid(Color(0, 1, 0))
+	green["blend"] = "multiply"
+	n.fills = [Paint.solid(Color(1, 1, 0)), green]
+	img = _png([n], n)
+	near(img.get_pixel(50, 25), Color(0, 1, 0), "a fill's blend mode", 0.06)
+	check(_svg(n).contains("mix-blend-mode:multiply"), "SVG names the blend mode")
+	green["opacity"] = 0.5
+	n.fills = [Paint.solid(Color(1, 1, 0)), green]
+	near(_png([n], n).get_pixel(50, 25), Color(0.5, 1, 0), "a blended fill keeps its opacity", 0.06)
+
+	# Stroke position.
+	n.fills = [Paint.solid(red)]
+	n.strokes = [Paint.solid(blue)]
+	n.stroke_width = 4
+	n.stroke_align = Paint.STROKE_INSIDE
+	img = _png([n], n)
+	check_eq(img.get_size(), Vector2i(100, 50), "inside stroke keeps the size")
+	near(img.get_pixel(2, 25), blue, "inside stroke is inside the edge")
+	near(img.get_pixel(6, 25), red, "with the fill within")
+	n.stroke_align = Paint.STROKE_OUTSIDE
+	img = _png([n], n)
+	check_eq(img.get_size(), Vector2i(108, 58), "outside stroke grows the image")
+	near(img.get_pixel(2, 29), blue, "outside stroke is outside the edge")
+	near(img.get_pixel(5, 29), red, "the fill keeps its edge")
+	n.stroke_align = Paint.STROKE_CENTER
+	n.strokes = [lin.duplicate(true)]
+	img = _png([n], n)
+	near(img.get_pixel(1, 27), red, "a gradient stroke", 0.08)
+	near(img.get_pixel(100, 27), blue, "follows the layer's handles", 0.08)
+
+	# Layer blend modes act on the layers below.
+	var base := _rect()
+	base.fills = [Paint.solid(red)]
+	var top := _rect()
+	top.fills = [Paint.solid(blue)]
+	top.blend_mode = "screen"
+	img = _png([base, top])
+	near(img.get_pixel(50, 25), Color(1, 0, 1), "a layer's blend mode")
+
+	# Lines draw each stroke paint.
+	var line := DesignNode.create(DesignNode.TYPE_LINE)
+	line.position = Vector2(0, 10)
+	line.size = Vector2(100, 0)
+	line.stroke_width = 6
+	var ls := lin.duplicate(true)
+	line.strokes = [ls]
+	img = _png([line], line)
+	near(img.get_pixel(2, img.get_height() / 2), red, "line gradient start", 0.08)
+	near(img.get_pixel(97, img.get_height() / 2), blue, "line gradient end", 0.08)
+	var doc := DesignDocument.new()
+	var filled := _rect()
+	filled.fills = [lin.duplicate(true)]
+	doc.add_node(filled)
+	doc.add_node(line)
+	var svg := DesignExporter.to_svg(DesignExporter.page_target(doc, []))
+	check(svg.contains('id="grad1"') and svg.contains('id="grad2"') and svg.count('id="grad1"') == 1, "gradient ids are unique in a file")

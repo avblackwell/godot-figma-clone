@@ -2924,9 +2924,13 @@ func _test_export_render() -> void:
 	check_eq(_render_png(doc, r, "2x").get_size(), Vector2i(80, 60), "2x PNG size")
 	check_eq(_render_png(doc, r, "20w").get_size(), Vector2i(20, 15), "width-constrained PNG size")
 
-	# Strokes are centred, so they grow the exported area.
+	# Inside strokes stay in the shape; centred ones grow the exported area.
 	r.stroke = Color("#0000ff")
 	r.stroke_width = 4
+	check_eq(DesignExporter.layer_target(doc, r)["bounds"], Rect2(10, 20, 40, 30), "inside stroke keeps the bounds")
+	r.stroke_align = Paint.STROKE_OUTSIDE
+	check_eq(DesignExporter.layer_target(doc, r)["bounds"], Rect2(6, 16, 48, 38), "outside stroke grows the bounds by its weight")
+	r.stroke_align = Paint.STROKE_CENTER
 	check_eq(DesignExporter.layer_target(doc, r)["bounds"], Rect2(8, 18, 44, 34), "stroke grows the bounds")
 	img = _render_png(doc, r)
 	check_eq(img.get_size(), Vector2i(44, 34), "stroked PNG size")
@@ -3033,7 +3037,7 @@ func _test_export_layer_types() -> void:
 	vec.apply_dict(DesignNode.path_props(PackedVector2Array([Vector2(0, 0), Vector2(40, 0)]), PackedVector2Array([Vector2.ZERO, Vector2(-10, 20)]), PackedVector2Array([Vector2(10, 20), Vector2.ZERO]), false))
 	var vdoc := _export_doc([vec])
 	var vsvg := _render_svg(vdoc, vec)
-	check(vsvg.contains(" C") and vsvg.contains('stroke-linecap="round"'), "SVG path has the curve (%s)" % vsvg)
+	check(vsvg.contains(" C") and vsvg.contains('stroke-width="4"'), "SVG path has the curve (%s)" % vsvg)
 	check(_dark_pixels(_render_png(vdoc, vec)) > 20, "vector stroke rasterizes")
 
 	# Text goes out as outlines.
