@@ -45,6 +45,7 @@ func _run() -> void:
 	_test("moving layers between containers", _test_move_layers)
 	_test("copy, duplicate and delete subtrees", _test_subtree_clipboard)
 	_test("ordering and selecting inside containers", _test_nested_ordering)
+	_test("snapping and smart guides", _test_snapping)
 	_test("text layout and sizing", _test_text_layout)
 	_test("text serialization and undo", _test_text_model)
 	_test("text editing session", _test_text_session)
@@ -58,6 +59,7 @@ func _run() -> void:
 	await _test_ui()
 	await _test_containers_ui()
 	await _test_text_ui()
+	await _test_snapping_ui()
 	await _test_path_ui()
 	await _test_export_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
@@ -1395,6 +1397,50 @@ func _test_rotate_containers() -> void:
 
 # --- UI smoke test ----------------------------------------------------------
 
+func _test_snapping() -> void:
+	var a := Rect2(0, 0, 100, 100)
+	var b := Rect2(300, 0, 100, 50)
+	var sn := Snapping.new([a, b], 6.0)
+	# Edges and centres snap to edges and centres.
+	check_eq(sn.snap_move(Rect2(103, 200, 50, 50)), Vector2(-3, 0), "left edge snaps to the right edge of A")
+	check_eq(sn.snap_move(Rect2(22, 200, 50, 50)), Vector2(3, 0), "centre snaps to A's centre")
+	check_eq(sn.snap_move(Rect2(500, 47, 50, 50)), Vector2(0, 3), "top snaps to B's bottom and A's centre")
+	check_eq(sn.snap_move(Rect2(500, 200, 50, 50)), Vector2.ZERO, "nothing in reach")
+	check_eq(sn.snap_move(Rect2(103, 47, 50, 50), false, true), Vector2(0, 3), "a locked axis does not snap")
+	check_eq(sn.snap_point(Vector2(298, 52)), Vector2(300, 50), "points snap on both axes")
+	# Guides list every target that lines up, with crosses at the aligned points.
+	var guides := sn.guides_for_rect(Rect2(100, 200, 50, 100))
+	check_eq(guides.size(), 1, "one guide for the shared edge")
+	check_eq(guides[0]["axis"], Snapping.AXIS_X, "a vertical guide")
+	check_eq(guides[0]["value"], 100.0, "at x = 100")
+	check_eq([guides[0]["from"], guides[0]["to"]], [0.0, 300.0], "spanning both layers")
+	check_eq(guides[0]["marks"].size(), 4, "crosses at both layers' corners")
+	check_eq(sn.guides_for_rect(Rect2(100, 200, 50, 100), [Snapping.END], []).size(), 0, "parts filter the guides")
+	check_eq(sn.guides_for_point(Vector2(400, 25)).size(), 2, "a point on B's right edge and A's centre line")
+	# Equal spacing: A and C are 100 apart, so 100 after C is a snap spot.
+	var c := Rect2(200, 0, 50, 100)
+	var row := Snapping.new([a, c], 6.0)
+	check_eq(row.snap_move(Rect2(347, 10, 40, 40)), Vector2(3, 0), "snaps to the same gap after the last layer")
+	var hints := row.spacing_hints(Rect2(350, 10, 40, 40), Snapping.AXIS_X)
+	check_eq(hints.size(), 2, "both equal gaps are hinted")
+	check_eq(hints.map(func(h): return h["value"]), [100.0, 100.0], "each gap is 100")
+	check_eq(row.snap_move(Rect2(128, 10, 40, 40)), Vector2(2, 0), "centres in the gap between two layers")
+	check_eq(row.spacing_hints(Rect2(130, 10, 40, 40), Snapping.AXIS_X).size(), 2, "both sides hinted in the middle")
+	check_eq(row.spacing_hints(Rect2(340, 10, 40, 40), Snapping.AXIS_X).size(), 0, "no hint when the gaps differ")
+	check_eq(row.spacing_hints(Rect2(350, 500, 40, 40), Snapping.AXIS_X).size(), 0, "layers in another row do not count")
+	var chain := Snapping.new([a, c, Rect2(350, 0, 50, 50)], 6.0)
+	check_eq(chain.spacing_hints(Rect2(500, 0, 20, 20), Snapping.AXIS_X).size(), 3, "a chain of equal gaps is hinted")
+	# Measuring with Alt.
+	var m := Snapping.measure(Rect2(0, 0, 100, 100), Rect2(150, 0, 50, 30))
+	check_eq(m["lines"].size(), 1, "one distance to a layer beside the selection")
+	check_eq(m["lines"][0]["value"], 50.0, "the gap is 50")
+	check_eq(m["extensions"].size(), 1, "dashed extension when the line misses the other layer")
+	m = Snapping.measure(Rect2(10, 20, 30, 40), Rect2(0, 0, 100, 100))
+	check_eq(m["lines"].map(func(l): return l["value"]), [10.0, 60.0, 20.0, 40.0], "four distances inside a containing layer")
+	m = Snapping.measure(Rect2(0, 0, 50, 50), Rect2(100, 100, 50, 50))
+	check_eq(m["lines"].size(), 2, "diagonal neighbours get a distance on each axis")
+
+
 func _mouse(canvas: Control, pos: Vector2, pressed: bool, shift := false, double := false, ctrl := false, alt := false) -> void:
 	var ev := InputEventMouseButton.new()
 	ev.button_index = MOUSE_BUTTON_LEFT
@@ -1922,6 +1968,99 @@ func _test_ui_rotation(main: Control, canvas: CanvasView, state: AppState) -> vo
 func _click(canvas: Control, pos: Vector2, shift := false) -> void:
 	_mouse(canvas, pos, true, shift)
 	_mouse(canvas, pos, false, shift)
+
+
+func _test_snapping_ui() -> void:
+	_current = "smart guides UI"
+	print("• smart guides UI")
+	var main: Control = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	await process_frame
+	var sc: CanvasView = main.canvas
+	var ss: AppState = main.state
+	ss.add_new_nodes([_rect(0, 0, 100, 100), _rect(200, 3, 50, 50)], "Sample")
+	var anchor: DesignNode = ss.document.nodes[0]
+	var mover: DesignNode = ss.document.nodes[1]
+	ss.clear_selection()
+	var o := sc.world_to_screen(Vector2.ZERO)
+	_mouse(sc, o + Vector2(225, 28), true)
+	_move(sc, o + Vector2(215, 28))
+	_move(sc, o + Vector2(128, 28))
+	check_eq(mover.position, Vector2(100, 0), "dragging snaps to the other layer's edges")
+	check(sc.get_guides().size() >= 2, "guides show while snapped")
+	_mouse(sc, o + Vector2(128, 28), false)
+	check(sc.get_guides().is_empty(), "guides go away on release")
+	# Ctrl turns snapping off for the drag.
+	_mouse(sc, o + Vector2(125, 25), true)
+	var ev := InputEventMouseMotion.new()
+	ev.ctrl_pressed = true
+	for p in [o + Vector2(130, 25), o + Vector2(128, 27)]:
+		ev.position = p
+		sc._gui_input(ev)
+	check_eq(mover.position, Vector2(103, 2), "Ctrl drag does not snap")
+	_mouse(sc, o + Vector2(128, 27), false)
+	# Drawing snaps the start and end points.
+	ss.set_tool(AppState.Tool.RECT)
+	_drag(sc, o + Vector2(-3, 203), o + Vector2(98, 298))
+	var drawn: DesignNode = ss.document.nodes[2]
+	check_eq(drawn.get_bounds(), Rect2(0, 203, 100, 95), "drawing snaps to the left and right edges above")
+	# Resizing snaps the dragged edge.
+	ss.set_selection([drawn.id])
+	var right_edge := sc.world_to_screen(Vector2(100, 250))
+	_drag(sc, right_edge, right_edge + Vector2(55, 0))
+	check(is_equal_approx(drawn.get_bounds().end.x, 153.0), "the right edge snaps to the layer above (%s)" % drawn.get_bounds().end.x)
+	# Alt measures from the selection to the layer under the pointer.
+	ss.set_selection([mover.id])
+	sc._set_alt_held(true)
+	var hover := InputEventMouseMotion.new()
+	hover.alt_pressed = true
+	hover.position = o + Vector2(50, 50)
+	sc._gui_input(hover)
+	check(sc.get_measure_target() == anchor, "Alt over a layer measures to it")
+	sc._set_alt_held(false)
+	check(sc.get_measure_target() == null, "releasing Alt stops measuring")
+
+	# Inside a frame, children snap to the frame's edges and centre.
+	ss.set_tool(AppState.Tool.FRAME)
+	_drag(sc, o + Vector2(400, 0), o + Vector2(700, 300))
+	var frame: DesignNode = ss.document.get_node_by_id(ss.selection[0])
+	check(frame.is_frame(), "frame drawn")
+	ss.set_tool(AppState.Tool.RECT)
+	_drag(sc, o + Vector2(450, 50), o + Vector2(500, 100))
+	var child: DesignNode = ss.document.get_node_by_id(ss.selection[0])
+	check_eq(child.parent_id, frame.id, "rectangle drawn inside the frame")
+	_drag(sc, o + Vector2(475, 75), o + Vector2(548, 148))
+	check_eq(child.get_bounds().get_center(), frame.get_bounds().get_center(), "child snaps to the frame's centre")
+	sc._set_alt_held(true)
+	hover.position = o + Vector2(650, 250)
+	sc._gui_input(hover)
+	check(sc.get_measure_target() == frame, "Alt inside the parent frame measures to it")
+	sc._set_alt_held(false)
+
+	# Grouped layers do not snap to their own group.
+	ss.set_selection([anchor.id, mover.id])
+	ss.group_selected()
+	ss.set_selection([mover.id])
+	var snapper := sc._make_snapper([mover.id])
+	var group_node: DesignNode = ss.document.get_node_by_id(mover.parent_id)
+	check(group_node != null and group_node.is_group(), "layers grouped")
+	check(not snapper.targets.has(group_node.get_bounds()), "the group around a dragged layer is not a target")
+	check(snapper.targets.has(anchor.get_bounds()), "its sibling still is")
+
+	# Without pixel grid snapping, positions keep fractions.
+	check(_key(main, KEY_APOSTROPHE, true, true), "Ctrl+Shift+' handled")
+	check(not sc.snap_to_pixel_grid, "snap to pixel grid off")
+	main.run_command("toggle_snap_objects")
+	check(not sc.snap_to_objects, "snap to objects off")
+	sc.zoom_at(o, 2.0)
+	ss.set_selection([drawn.id])
+	var ap := sc.world_to_screen(drawn.get_bounds().get_center())
+	_drag(sc, ap, ap + Vector2(7, 0))
+	check_eq(drawn.position.x, 3.5, "half-pixel move without pixel snapping")
+	await process_frame
+	main.queue_free()
+	await process_frame
 
 
 func _test_containers_ui() -> void:

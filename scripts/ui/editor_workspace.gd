@@ -175,6 +175,12 @@ func run_command(command: String) -> void:
 		"toggle_pixel_grid":
 			canvas.show_pixel_grid = not canvas.show_pixel_grid
 			_update_view_menu()
+		"toggle_snap_pixel":
+			canvas.snap_to_pixel_grid = not canvas.snap_to_pixel_grid
+			_update_view_menu()
+		"toggle_snap_objects":
+			canvas.snap_to_objects = not canvas.snap_to_objects
+			_update_view_menu()
 		"toggle_minimize":
 			set_minimized(not minimized)
 		"toggle_ui":
@@ -397,7 +403,7 @@ func _main_menu() -> PopupMenu:
 	for entry in [
 		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "export", "-", "close_tab", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find"]],
-		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_minimize", "toggle_ui"]],
+		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui"]],
 		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_bigger", "text_smaller"]],
 		["Object", ["frame_selection", "group", "ungroup", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
 	]:
@@ -500,8 +506,8 @@ func _build_right_header() -> Control:
 func _update_view_menu() -> void:
 	if _view_menu == null:
 		return
-	Commands.fill_menu(_view_menu, ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "-", "zoom_50", "zoom_100", "zoom_200", "-", "toggle_pixel_grid", "toggle_rulers", "toggle_outlines"])
-	var checks := {"toggle_pixel_grid": canvas.show_pixel_grid if canvas else true, "toggle_rulers": canvas.show_rulers if canvas else false, "toggle_outlines": canvas.outline_mode if canvas else false}
+	Commands.fill_menu(_view_menu, ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "-", "zoom_50", "zoom_100", "zoom_200", "-", "toggle_pixel_grid", "toggle_rulers", "toggle_outlines", "-", "toggle_snap_pixel", "toggle_snap_objects"])
+	var checks := {"toggle_snap_pixel": canvas.snap_to_pixel_grid if canvas else true, "toggle_snap_objects": canvas.snap_to_objects if canvas else true, "toggle_pixel_grid": canvas.show_pixel_grid if canvas else true, "toggle_rulers": canvas.show_rulers if canvas else false, "toggle_outlines": canvas.outline_mode if canvas else false}
 	for i in _view_menu.item_count:
 		var c = _view_menu.get_item_metadata(i)
 		if c is String and checks.has(c):
