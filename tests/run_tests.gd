@@ -63,6 +63,7 @@ func _run() -> void:
 	_test("export of every layer type", _test_export_layer_types)
 	_test("export settings are saved and undoable", _test_export_model)
 	_test("auto layout and constraints", load("res://tests/auto_layout_tests.gd").new(self).run_unit)
+	_test("auto layout options", load("res://tests/auto_layout_options_tests.gd").new(self).run_unit)
 	_test("components and instances", func(): load("res://tests/component_tests.gd").new(self).run())
 	load("res://tests/library_tests.gd").new(self).run_unit()
 	_test("variants and component properties", func(): load("res://tests/variant_tests.gd").new(self).run())
@@ -73,6 +74,8 @@ func _run() -> void:
 	_boolean_tests = load("res://tests/boolean_tests.gd").new(self)
 	_boolean_tests.run_unit()
 	_test("version history", func(): load("res://tests/version_tests.gd").new(self).run())
+	_test("rough edges", func(): load("res://tests/rough_edges_tests.gd").new(self).run())
+	load("res://tests/image_adjust_tests.gd").new(self).run()
 	load("res://tests/text_polish_tests.gd").new(self).run()
 	await _test_ui()
 	await _test_containers_ui()
@@ -85,6 +88,7 @@ func _run() -> void:
 	_test("effects in exports", _test_effects_export)
 	await _test_effects_ui()
 	await load("res://tests/auto_layout_tests.gd").new(self).run_ui()
+	await load("res://tests/auto_layout_options_tests.gd").new(self).run_ui()
 	_current = "components UI"
 	print("• components UI")
 	await load("res://tests/component_tests.gd").new(self).run_ui()
@@ -96,6 +100,10 @@ func _run() -> void:
 	_current = "prototyping UI"
 	print("• prototyping UI")
 	await load("res://tests/prototype_tests.gd").new(self).run_ui()
+	_test("interactive components and variable actions", func(): load("res://tests/interactive_tests.gd").new(self).run())
+	_current = "interactive components and variable actions UI"
+	print("• interactive components and variable actions UI")
+	await load("res://tests/interactive_tests.gd").new(self).run_ui()
 	await load("res://tests/library_tests.gd").new(self).run_ui()
 	_current = "masks, sections and slices UI"
 	print("• masks, sections and slices UI")
@@ -115,6 +123,8 @@ func _run() -> void:
 	print("• dev mode UI")
 	await load("res://tests/dev_mode_tests.gd").new(self).run_ui()
 	await load("res://tests/svg_tests.gd").new(self).run_ui()
+	await load("res://tests/rough_edges_tests.gd").new(self).run_ui()
+	await load("res://tests/image_adjust_tests.gd").new(self).run_ui()
 	await load("res://tests/text_polish_tests.gd").new(self).run_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
@@ -1443,12 +1453,13 @@ func _test_rotate_containers() -> void:
 	s.set_selection([group.id])
 	s.rotate_selected(90.0)
 	var gr := s.document.get_node_by_id(group.id)
-	check_eq(gr.rotation, 0.0, "groups store no rotation")
+	check_near(gr.rotation, 90.0, "groups keep their angle")
 	check_near(s.document.get_node_by_id(g1.id).rotation, 90.0, "group children turn")
 	check_near(gr.get_bounds(), Rect2(200, 0, 100, 100), "group refits its turned children")
 	s.flip_selected(true)
 	check(s.document.get_node_by_id(g1.id).flip_x, "flipping a group flips its children")
 	check(not gr.flip_x, "groups store no flip")
+	check_near(gr.rotation, -90.0, "flipping a group turns its angle the other way")
 	s.free()
 
 

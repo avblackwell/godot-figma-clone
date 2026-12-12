@@ -21,6 +21,22 @@ extends RefCounted
 ##   overlay_background  dim the screen behind the overlay with
 ##                overlay_background_color ("#rrggbbaa")
 ##   scroll_offset  Scroll to: [x, y] added to the target's position
+##   reset_components  Navigate to: the destination's interactive components
+##                go back to the variants they started with
+##   variable     Set variable: the variable to change
+##   value        Set variable: the new value, an expression (see
+##                PrototypeExpression; variables are written {id})
+##   collection, mode  Set variable mode: the collection and the mode it
+##                switches to on the page
+##   condition    Conditional: an expression; if_actions run when it is
+##                true, else_actions otherwise (each a list of actions)
+##   more_actions further actions run after this one, in order
+##
+## The action keys (everything but trigger, delay, key and more_actions)
+## make up one action; an interaction is its trigger plus its first action,
+## and more_actions holds the rest. Change to switches the instance the
+## layer belongs to (an instance of a variant) to another variant of the
+## same component set.
 ##
 ## Frames also carry `overflow` (which way they scroll when their content is
 ## bigger than they are), their children `scroll_fixed` (stay put while the
@@ -47,9 +63,19 @@ const OPEN_LINK := "open_link"
 const OPEN_OVERLAY := "open_overlay"
 const SWAP_OVERLAY := "swap_overlay"
 const CLOSE_OVERLAY := "close_overlay"
-const ACTIONS := [NONE, NAVIGATE, BACK, SCROLL_TO, OPEN_LINK, OPEN_OVERLAY, SWAP_OVERLAY, CLOSE_OVERLAY]
+const CHANGE_TO := "change_to"
+const SET_VARIABLE := "set_variable"
+const SET_VARIABLE_MODE := "set_variable_mode"
+const CONDITIONAL := "conditional"
+const ACTIONS := [NONE, NAVIGATE, BACK, SCROLL_TO, OPEN_LINK, OPEN_OVERLAY, SWAP_OVERLAY, CLOSE_OVERLAY,
+	CHANGE_TO, SET_VARIABLE, SET_VARIABLE_MODE, CONDITIONAL]
 ## Actions that point at a frame (drawn as connections on the canvas).
 const FRAME_ACTIONS := [NAVIGATE, OPEN_OVERLAY, SWAP_OVERLAY]
+## Actions drawn as connections: frames, and the variants Change to shows.
+const CONNECTION_ACTIONS := [NAVIGATE, OPEN_OVERLAY, SWAP_OVERLAY, CHANGE_TO]
+## Actions that run while other actions (Conditional) may hold.
+const MAX_NESTING := 4
+const MAX_ACTIONS := 32
 
 const INSTANT := "instant"
 const DISSOLVE := "dissolve"
@@ -64,6 +90,8 @@ const TRANSITIONS := [INSTANT, DISSOLVE, SMART_ANIMATE, MOVE_IN, MOVE_OUT, PUSH,
 const DIRECTIONAL := [MOVE_IN, MOVE_OUT, PUSH, SLIDE_IN, SLIDE_OUT]
 ## Transitions an overlay can open with.
 const OVERLAY_TRANSITIONS := [INSTANT, DISSOLVE, MOVE_IN, MOVE_OUT, SLIDE_IN, SLIDE_OUT]
+## Transitions a variant change can play.
+const VARIANT_TRANSITIONS := [INSTANT, DISSOLVE, SMART_ANIMATE]
 
 ## The way the moving screen travels: "left" comes in from the right edge.
 const LEFT := "left"
@@ -136,19 +164,45 @@ static func create(destination := "", trigger := ON_CLICK) -> Dictionary:
 	})
 
 
+## A new On click, Change to `variant_id` interaction, smart animated.
+static func create_change_to(variant_id: String, trigger := ON_CLICK) -> Dictionary:
+	return normalize({
+		"trigger": trigger, "action": CHANGE_TO, "destination": variant_id,
+		"transition": SMART_ANIMATE, "easing": EASE_OUT, "duration": DEFAULT_DURATION,
+	})
+
+
 ## A clean copy of `raw` with every key present and in range, or {} if
 ## `raw` is not an interaction.
 static func normalize(raw: Variant) -> Dictionary:
 	if not (raw is Dictionary):
 		return {}
-	var action := _pick(raw.get("action", NONE), ACTIONS, NONE)
-	var transitions := OVERLAY_TRANSITIONS if action == OPEN_OVERLAY or action == SWAP_OVERLAY else TRANSITIONS
-	var offset: Variant = raw.get("overlay_offset", [0, 0])
-	var scroll_offset: Variant = raw.get("scroll_offset", [0, 0])
-	return {
+	var out := {
 		"trigger": _pick(raw.get("trigger", ON_CLICK), TRIGGERS, ON_CLICK),
 		"delay": clampf(_num(raw.get("delay", DEFAULT_DELAY)), 0.0, MAX_DELAY),
 		"key": int(_num(raw.get("key", 0))),
+	}
+	out.merge(normalize_action(raw), true)
+	out["more_actions"] = normalize_actions(raw.get("more_actions", []), 0, MAX_ACTIONS - 1)
+	return out
+
+
+## A clean copy of one action (the action keys of `raw`). `depth` counts the
+## Conditionals around it.
+static func normalize_action(raw: Variant, depth := 0) -> Dictionary:
+	if not (raw is Dictionary):
+		raw = {}
+	var action := _pick(raw.get("action", NONE), ACTIONS, NONE)
+	if action == CONDITIONAL and depth >= MAX_NESTING:
+		action = NONE
+	var transitions := TRANSITIONS
+	if action == OPEN_OVERLAY or action == SWAP_OVERLAY:
+		transitions = OVERLAY_TRANSITIONS
+	elif action == CHANGE_TO:
+		transitions = VARIANT_TRANSITIONS
+	var offset: Variant = raw.get("overlay_offset", [0, 0])
+	var scroll_offset: Variant = raw.get("scroll_offset", [0, 0])
+	var out := {
 		"action": action,
 		"destination": str(raw.get("destination", "")) if raw.get("destination") != null else "",
 		"transition": _pick(raw.get("transition", INSTANT), transitions, INSTANT),
@@ -156,6 +210,7 @@ static func normalize(raw: Variant) -> Dictionary:
 		"duration": clampf(_num(raw.get("duration", DEFAULT_DURATION)), 1.0, MAX_DURATION),
 		"easing": _pick(raw.get("easing", EASE_OUT), EASINGS, EASE_OUT),
 		"preserve_scroll": bool(raw.get("preserve_scroll", false)),
+		"reset_components": bool(raw.get("reset_components", false)),
 		"url": str(raw.get("url", "")),
 		"overlay_position": _pick(raw.get("overlay_position", OVERLAY_CENTER), OVERLAY_POSITIONS, OVERLAY_CENTER),
 		"overlay_offset": _pair(offset),
@@ -163,7 +218,107 @@ static func normalize(raw: Variant) -> Dictionary:
 		"overlay_background": bool(raw.get("overlay_background", false)),
 		"overlay_background_color": DesignNode.parse_color(raw.get("overlay_background_color", ""), DEFAULT_OVERLAY_BACKGROUND).to_html(true),
 		"scroll_offset": _pair(scroll_offset),
+		"variable": _text(raw.get("variable", "")),
+		"value": _text(raw.get("value", "")),
+		"collection": _text(raw.get("collection", "")),
+		"mode": _text(raw.get("mode", "")),
+		"condition": _text(raw.get("condition", "")),
+		"if_actions": [],
+		"else_actions": [],
 	}
+	if action == CONDITIONAL:
+		out["if_actions"] = normalize_actions(raw.get("if_actions", []), depth + 1)
+		out["else_actions"] = normalize_actions(raw.get("else_actions", []), depth + 1)
+	return out
+
+
+## Clean copies of a list of actions (at most `limit`).
+static func normalize_actions(raw: Variant, depth := 0, limit := MAX_ACTIONS) -> Array:
+	var out := []
+	if raw is Array:
+		for item in raw:
+			if out.size() >= limit:
+				break
+			if item is Dictionary:
+				out.append(normalize_action(item, depth))
+	return out
+
+
+## Keys that belong to an interaction's trigger, not to its first action.
+const TRIGGER_KEYS := ["trigger", "delay", "key", "more_actions"]
+
+
+## The action part of interaction `interaction` (its first action).
+static func first_action(interaction: Dictionary) -> Dictionary:
+	var out := {}
+	for k in interaction:
+		if not TRIGGER_KEYS.has(k):
+			out[k] = interaction[k]
+	return out
+
+
+## The actions an interaction runs, in order: its own, then more_actions.
+static func actions_of(interaction: Dictionary) -> Array:
+	return [first_action(interaction)] + Array(interaction.get("more_actions", []))
+
+
+## `interaction` with its actions replaced by `actions` (the first one goes
+## into the interaction itself). An empty list leaves no action.
+static func with_actions(interaction: Dictionary, actions: Array) -> Dictionary:
+	var out := {}
+	for k in TRIGGER_KEYS:
+		if interaction.has(k):
+			out[k] = interaction[k]
+	out.merge(normalize_action(actions[0] if not actions.is_empty() else {}), true)
+	out["more_actions"] = actions.slice(1)
+	return normalize(out)
+
+
+## Every action in `interaction`, including those inside Conditionals,
+## depth first.
+static func all_actions(interaction: Dictionary) -> Array:
+	var out := []
+	_collect(actions_of(interaction), out)
+	return out
+
+
+## Every action of every interaction in `list`.
+static func all_actions_of_list(list: Array) -> Array:
+	var out := []
+	for i in list:
+		out.append_array(all_actions(i))
+	return out
+
+
+static func _collect(list: Array, out: Array) -> void:
+	for a in list:
+		out.append(a)
+		if str(a.get("action", "")) == CONDITIONAL:
+			_collect(a.get("if_actions", []), out)
+			_collect(a.get("else_actions", []), out)
+
+
+## A copy of `interaction` with every destination found in `ids` (old id ->
+## new id) replaced, inside Conditionals too.
+static func remap_destinations(interaction: Dictionary, ids: Dictionary) -> Dictionary:
+	var out := interaction.duplicate(true)
+	_remap_in(out, ids)
+	var more: Array = out.get("more_actions", [])
+	for a in more:
+		_remap_in(a, ids)
+	return out
+
+
+static func _remap_in(action: Dictionary, ids: Dictionary) -> void:
+	if ids.has(str(action.get("destination", ""))):
+		action["destination"] = ids[str(action["destination"])]
+	for key in ["if_actions", "else_actions"]:
+		for a in action.get(key, []):
+			_remap_in(a, ids)
+
+
+static func _text(v: Variant) -> String:
+	return str(v) if v != null else ""
 
 
 static func normalize_list(raw: Variant) -> Array:
@@ -196,7 +351,23 @@ static func _pick(value: Variant, allowed: Array, fallback: String) -> String:
 
 
 static func needs_destination(action: String) -> bool:
-	return action in [NAVIGATE, OPEN_OVERLAY, SWAP_OVERLAY, SCROLL_TO]
+	return action in [NAVIGATE, OPEN_OVERLAY, SWAP_OVERLAY, SCROLL_TO, CHANGE_TO]
+
+
+## Actions that play an animation.
+static func is_animated(action: String) -> bool:
+	return action in [NAVIGATE, BACK, SCROLL_TO, OPEN_OVERLAY, SWAP_OVERLAY, CLOSE_OVERLAY, CHANGE_TO]
+
+
+## The transitions `action` can play.
+static func transitions_for(action: String) -> Array:
+	if is_overlay_action(action):
+		return OVERLAY_TRANSITIONS
+	if action == CHANGE_TO:
+		return VARIANT_TRANSITIONS
+	if action == SCROLL_TO:
+		return [INSTANT, SMART_ANIMATE]
+	return TRANSITIONS
 
 
 static func is_overlay_action(action: String) -> bool:
@@ -333,6 +504,14 @@ static func action_label(action: String) -> String:
 			return "Swap overlay"
 		CLOSE_OVERLAY:
 			return "Close overlay"
+		CHANGE_TO:
+			return "Change to"
+		SET_VARIABLE:
+			return "Set variable"
+		SET_VARIABLE_MODE:
+			return "Set variable mode"
+		CONDITIONAL:
+			return "Conditional"
 	return action
 
 
@@ -460,16 +639,36 @@ static func normalize_device(device: Variant) -> String:
 
 
 ## A one-line summary of an interaction for its row in the Prototype tab,
-## e.g. "On click → Screen 2". `names` maps layer ids to names.
+## e.g. "On click → Screen 2". `names` maps layer, variable, collection and
+## mode ids to names. Further actions show as "+1".
 static func summary(interaction: Dictionary, names: Dictionary) -> String:
-	var action := str(interaction["action"])
 	var trigger := trigger_label(str(interaction["trigger"]))
+	var actions := actions_of(interaction).filter(func(a): return a["action"] != NONE)
+	if actions.is_empty():
+		return trigger
+	var text := "%s → %s" % [trigger, action_summary(actions[0], names)]
+	if actions.size() > 1:
+		text += "  +%d" % (actions.size() - 1)
+	return text
+
+
+## A short description of one action, e.g. "Change to: Hover".
+static func action_summary(a: Dictionary, names: Dictionary) -> String:
+	var action := str(a["action"])
 	var what := action_label(action)
 	if needs_destination(action):
-		var dest := str(interaction["destination"])
+		var dest := str(a["destination"])
 		what = str(names.get(dest, "None")) if dest != "" else "None"
 		if action != NAVIGATE:
-			what = "%s: %s" % [action_label(action).replace(" to", ""), what]
+			what = "%s: %s" % [action_label(action).replace(" to", "") if action != CHANGE_TO else "Change to", what]
 	elif action == OPEN_LINK:
-		what = str(interaction["url"]) if str(interaction["url"]) != "" else "Open link"
-	return "%s → %s" % [trigger, what] if action != NONE else trigger
+		what = str(a["url"]) if str(a["url"]) != "" else "Open link"
+	elif action == SET_VARIABLE:
+		var v := str(a["variable"])
+		what = "Set %s" % (str(names.get(v, "variable")) if v != "" else "variable")
+	elif action == SET_VARIABLE_MODE:
+		var m := str(a["mode"])
+		what = "Set mode: %s" % (str(names.get(m, "None")) if m != "" else "None")
+	elif action == CONDITIONAL:
+		what = "If %s" % PrototypeExpression.to_display(str(a["condition"]), names) if str(a["condition"]) != "" else "Conditional"
+	return what

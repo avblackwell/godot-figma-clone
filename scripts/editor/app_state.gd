@@ -845,7 +845,7 @@ static func transform_subtrees(before: Dictionary, root_after: Dictionary, use_c
 			var from := rect_of(parent_before)
 			var to := rect_of(after[parent_id])
 			if str(parent_before["type"]) in [DesignNode.TYPE_GROUP, DesignNode.TYPE_BOOLEAN]:
-				d.merge(map_props(before[id], from, to), true)
+				d.merge(map_in_group(before[id], parent_before, after[parent_id]), true)
 			elif str(parent_before["type"]) == DesignNode.TYPE_SECTION and not from.size.is_equal_approx(to.size):
 				# Resizing a section leaves what is inside it where it is.
 				pass
@@ -863,6 +863,29 @@ static func transform_subtrees(before: Dictionary, root_after: Dictionary, use_c
 				d["y"] = float(d["y"]) + to.position.y - from.position.y
 		after[id] = d
 	return after
+
+
+## A group child's data (`child`) mapped as its group goes from
+## `group_before` to `group_after`. A turned group scales its children in
+## its own frame, so layers that turn with it stay true rectangles.
+static func map_in_group(child: Dictionary, group_before: Dictionary, group_after: Dictionary) -> Dictionary:
+	var from := rect_of(group_before)
+	var to := rect_of(group_after)
+	var a0 := float(group_before.get("rotation", 0.0))
+	var a1 := float(group_after.get("rotation", a0))
+	if is_zero_approx(a0) and is_zero_approx(a1):
+		return map_props(child, from, to)
+	var node := DesignNode.from_dict(child)
+	if node == null:
+		return map_props(child, from, to)
+	node.rotate_about(from.get_center(), -a0)
+	var local: Dictionary = child.duplicate()
+	local.merge(node.to_dict(), true)
+	local.merge(map_props(local, from, to), true)
+	var placed := DesignNode.from_dict(local)
+	placed.rotate_about(to.get_center(), a1)
+	local.merge(placed.to_dict(), true)
+	return local
 
 
 ## True when a child (as snapshot data) follows its constraints as its parent
@@ -1135,11 +1158,7 @@ static func _copy_dicts(data: Array, parent_id: String, offset: Vector2) -> Arra
 		# Interactions that point inside the copied layers point at the
 		# copies; a copy is never another flow starting point.
 		if not node.interactions.is_empty():
-			var list := node.interactions.duplicate(true)
-			for i in list:
-				if new_ids.has(i["destination"]):
-					i["destination"] = new_ids[i["destination"]]
-			node.interactions = list
+			node.interactions = node.interactions.map(func(i): return Prototype.remap_destinations(i, new_ids))
 		node.flow_name = ""
 		node.flow_description = ""
 		out.append(node)
@@ -2174,6 +2193,50 @@ func sizing_options(node: DesignNode, horizontal: bool) -> Array:
 	if document.is_in_flow(node) and DesignDocument.can_fill(node):
 		out.append(DesignNode.SIZING_FILL)
 	return out
+
+
+## True when the layer can have a min and max size: auto layout frames and
+## the layers auto layout places.
+func can_limit_size(node: DesignNode) -> bool:
+	return not node.is_transformed() and (node.has_auto_layout() or document.is_in_flow(node))
+
+
+## Selected layers that can take a min or max size.
+func get_limitable_nodes() -> Array:
+	return get_selected_nodes().filter(func(n): return not n.locked and can_limit_size(n))
+
+
+## Sets one size limit ("min_width", "max_width", "min_height" or
+## "max_height") on the selected layers that can have one, as one undo step.
+## A value below zero removes it. Without `value` each layer starts from its
+## current size, as adding a limit from the resizing menu does.
+func set_size_limit(key: String, value := NAN) -> void:
+	var nodes := get_limitable_nodes()
+	if nodes.is_empty():
+		return
+	var before := capture()
+	var horizontal := key.ends_with("width")
+	for node in nodes:
+		var v := value
+		if is_nan(v):
+			v = roundf(node.get_bounds().size.x if horizontal else node.get_bounds().size.y)
+		elif v < 0.0:
+			v = DesignNode.NO_LIMIT
+		document.set_node_props(node.id, {key: v})
+	var removing := not is_nan(value) and value < 0.0
+	commit_structure(("Remove " if removing else "Set ") + key.replace("_", " "), before)
+
+
+## Removes the min and max size along one axis from the selected layers.
+func clear_size_limits(horizontal: bool) -> void:
+	var nodes := get_selected_nodes().filter(func(n): return not n.locked)
+	if nodes.is_empty():
+		return
+	var before := capture()
+	var keys := ["min_width", "max_width"] if horizontal else ["min_height", "max_height"]
+	for node in nodes:
+		document.set_node_props(node.id, {keys[0]: DesignNode.NO_LIMIT, keys[1]: DesignNode.NO_LIMIT})
+	commit_structure("Remove min and max " + ("width" if horizontal else "height"), before)
 
 
 ## Sets one constraint (horizontal or vertical) on the selected layers.
@@ -3304,6 +3367,17 @@ func connect_layers(source_id: String, dest_id: String) -> bool:
 	var dest := document.get_node_by_id(dest_id)
 	if source == null or dest == null or not dest.is_frame() or source_id == dest_id:
 		return false
+	var set_node := change_to_set(source_id)
+	if dest.is_component() and set_node != null and document.get_component_set_of(dest) == set_node:
+		# Between variants of one set: an interactive component.
+		var changes := source.interactions.duplicate(true)
+		for i in changes.size():
+			if changes[i]["trigger"] == Prototype.ON_CLICK and changes[i]["action"] == Prototype.CHANGE_TO:
+				changes[i]["destination"] = dest_id
+				edit_interactions(func(_l): return changes, "Change connection", false, [source_id])
+				return true
+		edit_interactions(func(l): l.append(Prototype.create_change_to(dest_id)); return l, "Add connection", false, [source_id])
+		return true
 	var list := source.interactions.duplicate(true)
 	for i in list.size():
 		if list[i]["trigger"] == Prototype.ON_CLICK and Prototype.FRAME_ACTIONS.has(list[i]["action"]):
@@ -3312,6 +3386,24 @@ func connect_layers(source_id: String, dest_id: String) -> bool:
 			return true
 	edit_interactions(func(l): l.append(Prototype.create(dest_id)); return l, "Add connection", false, [source_id])
 	return true
+
+
+## The component set whose variants a Change to on layer `node_id` can
+## switch to: the set of the variant it is or sits in, or of the instance it
+## sits in. null when there is none.
+func change_to_set(node_id: String) -> DesignNode:
+	var node := document.get_node_by_id(node_id)
+	if node == null:
+		return null
+	for each in [node] + document.get_ancestors(node_id):
+		var found: DesignNode = null
+		if each.is_component():
+			found = document.get_component_set_of(each)
+		elif each.is_instance():
+			found = get_instance_set(each)
+		if found:
+			return found
+	return null
 
 
 ## Where Present mode starts: the top-level frame of the selection, else
@@ -3447,6 +3539,8 @@ static func style_key_for(prop_key: String) -> String:
 			return "stroke_style_id"
 		"effects":
 			return "effect_style_id"
+		"layout_grids":
+			return "grid_style_id"
 		"text":
 			return "text_style_id"
 	return "fill_style_id"
@@ -3454,7 +3548,7 @@ static func style_key_for(prop_key: String) -> String:
 
 ## A name for a new style of `kind` that no style uses yet.
 func next_style_name(kind: String) -> String:
-	var base: String = {DesignLibrary.KIND_PAINT: "Color", DesignLibrary.KIND_TEXT: "Text", DesignLibrary.KIND_EFFECT: "Effect"}.get(kind, "Style")
+	var base := DesignLibrary.kind_label(kind)
 	var taken := {}
 	for st in document.library.styles:
 		taken[st["name"]] = true
@@ -3470,9 +3564,7 @@ func next_style_name(kind: String) -> String:
 ## new style's id.
 func create_style(style_key: String, style_name := "") -> String:
 	var kind := DesignLibrary.kind_for_key(style_key)
-	var ids := get_editable_ids()
-	if kind == DesignLibrary.KIND_TEXT:
-		ids = ids.filter(func(id): return document.get_node_by_id(id).type == DesignNode.TYPE_TEXT)
+	var ids := get_editable_ids().filter(func(id): return DesignLibrary.key_applies(style_key, document.get_node_by_id(id).type))
 	if style_name.strip_edges() == "":
 		style_name = next_style_name(kind)
 	var value: Variant
@@ -3480,6 +3572,8 @@ func create_style(style_key: String, style_name := "") -> String:
 		value = DesignLibrary.style_value_from(DesignNode.create(DesignNode.TYPE_TEXT if kind == DesignLibrary.KIND_TEXT else DesignNode.TYPE_RECT).to_dict(), kind, style_key)
 		if kind == DesignLibrary.KIND_EFFECT:
 			value = [DesignEffect.create()]
+		elif kind == DesignLibrary.KIND_GRID:
+			value = [LayoutGrid.create()]
 	else:
 		value = DesignLibrary.style_value_from(document.get_node_by_id(ids[0]).to_dict(), kind, style_key)
 	var style := DesignLibrary.make_style(kind, style_name, value)
@@ -3506,9 +3600,7 @@ func apply_style(style_id: String, style_key: String) -> void:
 	var style := document.library.get_style(style_id)
 	if style.is_empty():
 		return
-	var ids := get_editable_ids()
-	if style_key == "text_style_id":
-		ids = ids.filter(func(id): return document.get_node_by_id(id).type == DesignNode.TYPE_TEXT)
+	var ids := get_editable_ids().filter(func(id): return DesignLibrary.key_applies(style_key, document.get_node_by_id(id).type))
 	var before := snapshot(ids)
 	var after := {}
 	for id in before:
@@ -4346,41 +4438,14 @@ func swap_instance(inst_id: String, comp_id: String, action := "Swap instance") 
 
 
 ## Points the layers inside `inst` at the layers they will copy once it is
-## an instance of `comp`, matched by name and place, so their changes carry
-## over. Unmatched layers are left to be replaced.
+## an instance of `comp` (see DesignDocument.remap_instance_sources()).
 func _remap_sources(inst: DesignNode, comp: DesignNode) -> void:
-	var src_root := comp
-	if inst.source_id != "":
-		# A nested instance going back to the component its main-component
-		# layer uses copies that layer's layers.
-		var orig := document.get_node_anywhere(inst.source_id)
-		if orig and orig.is_instance() and orig.component_id == comp.id:
-			src_root = orig
-	var page := document.find_page_of(src_root.id)
-	var targets: Dictionary = document.with_page(page, func(): return _name_paths(src_root.id))
-	var mine := _name_paths(inst.id)
-	for path in mine:
-		var node := document.get_node_by_id(mine[path])
-		var target: DesignNode = document.get_node_anywhere(targets.get(path, ""))
-		var new_source := target.id if target and target.type == node.type else ""
-		if node.source_id != new_source:
-			document.set_node_props(node.id, {"source_id": new_source})
+	document.remap_instance_sources(inst, comp)
 
 
-## Every layer below `root_id` on the active page by its path of names from
-## there ("Card/Title#2" for the second layer named Title).
+## Every layer below `root_id` on the active page by its path of names.
 func _name_paths(root_id: String) -> Dictionary:
-	var out := {}
-	var walk := func(parent_id: String, prefix: String, self_ref: Callable) -> void:
-		var seen := {}
-		for child in document.get_children(parent_id):
-			var k: int = seen.get(child.name, 0) + 1
-			seen[child.name] = k
-			var path: String = prefix + child.name + ("#%d" % k if k > 1 else "")
-			out[path] = child.id
-			self_ref.call(child.id, path + "/", self_ref)
-	walk.call(root_id, "", walk)
-	return out
+	return document.name_paths(root_id)
 
 
 ## What an instance can be swapped for (and the choices of an instance swap

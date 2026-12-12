@@ -7,8 +7,21 @@ extends VBoxContainer
 ##
 ## With several frames selected the rows edit all of them when their grids
 ## match; otherwise the section says the grids are mixed and + replaces them.
+##
+## The styles button picks or creates a grid style. While the frames use one,
+## the section shows the style's name instead of the rows, with a button to
+## detach it.
+
+## The styles button was pressed or the style row clicked.
+signal style_requested(anchor: Vector2)
+signal style_edit_requested(style_id: String, anchor: Vector2)
 
 var state: AppState
+## Grid style every selected frame uses, or "".
+var style_id := ""
+var _style_button: ToolbarButton
+var _style_row: HBoxContainer
+var _style_name: Button
 var _rows: VBoxContainer
 var _mixed_label: Label
 var _add_button: ToolbarButton
@@ -37,10 +50,43 @@ func setup(p_state: AppState) -> void:
 	title.theme_type_variation = "SectionLabel"
 	title.size_flags_horizontal = SIZE_EXPAND_FILL
 	header.add_child(title)
+	_style_button = ToolbarButton.new("styles", "Grid styles", Vector2(24, 24))
+	_style_button.pressed.connect(func(): style_requested.emit(_anchor()))
+	header.add_child(_style_button)
 	_add_button = ToolbarButton.new("plus", "Add layout guide", Vector2(24, 24))
 	_add_button.pressed.connect(add_grid)
 	header.add_child(_add_button)
 	box.add_child(header)
+
+	_style_row = HBoxContainer.new()
+	_style_row.add_theme_constant_override("separation", 2)
+	var field := PanelContainer.new()
+	field.size_flags_horizontal = SIZE_EXPAND_FILL
+	field.add_theme_stylebox_override("panel", UiTheme.box(UiTheme.FIELD, 5, 2, 1))
+	_style_row.add_child(field)
+	var inner := HBoxContainer.new()
+	field.add_child(inner)
+	var preview := Button.new()
+	preview.flat = true
+	preview.focus_mode = FOCUS_NONE
+	preview.custom_minimum_size = Vector2(24, 24)
+	preview.tooltip_text = "Edit style"
+	preview.draw.connect(func(): Icons.draw(preview, "style_grid", Rect2(4, 4, 16, 16), UiTheme.TEXT))
+	preview.pressed.connect(func(): style_edit_requested.emit(style_id, _anchor()))
+	inner.add_child(preview)
+	_style_name = Button.new()
+	_style_name.flat = true
+	_style_name.focus_mode = FOCUS_NONE
+	_style_name.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	_style_name.clip_text = true
+	_style_name.size_flags_horizontal = SIZE_EXPAND_FILL
+	_style_name.pressed.connect(func(): style_requested.emit(_anchor()))
+	inner.add_child(_style_name)
+	var detach := ToolbarButton.new("unlink", "Detach style", Vector2(24, 24))
+	detach.pressed.connect(func(): state.detach_style("grid_style_id"))
+	_style_row.add_child(detach)
+	_style_row.visible = false
+	box.add_child(_style_row)
 
 	_mixed_label = Label.new()
 	_mixed_label.text = "Click + to replace mixed layout guides"
@@ -57,7 +103,12 @@ func setup(p_state: AppState) -> void:
 
 	state.selection_changed.connect(_on_selection_changed)
 	state.document.changed.connect(_queue_refresh)
+	state.document.library_changed.connect(_queue_refresh)
 	_refresh()
+
+
+func _anchor() -> Vector2:
+	return get_global_rect().position
 
 
 # --- Reading ----------------------------------------------------------------
@@ -116,6 +167,14 @@ func _refresh() -> void:
 	var editable := not _editable_frames().is_empty()
 	_add_button.disabled = not editable
 	_add_button.queue_redraw()
+	var frames := _frames()
+	var first := str(frames[0].grid_style_id)
+	style_id = first if first != "" and frames.all(func(n): return n.grid_style_id == first) and state.document.library.has_style(first) else ""
+	_style_row.visible = style_id != ""
+	_add_button.visible = style_id == ""
+	if style_id != "":
+		_style_name.text = str(state.document.library.get_style(style_id)["name"])
+		grids = []
 	_mixed_label.visible = grids == null
 	var list: Array = grids if grids != null else []
 	# Rebuild rows only when the list's shape changes, so typing and hovering

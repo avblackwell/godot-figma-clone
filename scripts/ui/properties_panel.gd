@@ -412,6 +412,7 @@ func _build_selection_section() -> void:
 	_picker.image_scale_committed.connect(_on_image_scale)
 	_picker.image_choose_requested.connect(_choose_fill_image)
 	_picker.image_crop_requested.connect(_on_crop_requested)
+	_picker.adjust_started.connect(func(): _picker_merge = false)
 	_picker.visibility_changed.connect(func():
 		if not _picker.visible:
 			state.set_paint_focus({}))
@@ -436,6 +437,8 @@ func _build_selection_section() -> void:
 	layout_grid_section = LayoutGridSection.new()
 	_selection_section.add_child(layout_grid_section)
 	layout_grid_section.setup(state)
+	layout_grid_section.style_requested.connect(func(anchor): _open_style_picker("grid_style_id", anchor))
+	layout_grid_section.style_edit_requested.connect(func(id, anchor): style_editor.open(id, anchor))
 
 
 ## `section` in the selection part of the panel, in a margin with a
@@ -1310,7 +1313,7 @@ func _image_info(paint: Dictionary) -> Dictionary:
 	if not Paint.is_image(paint):
 		return {}
 	var hash := str(paint.get("image", ""))
-	return {"texture": state.document.get_image_thumbnail(hash) if hash != "" else null}
+	return {"texture": state.document.get_image_thumbnail(hash, Paint.get_filters(paint)) if hash != "" else null}
 
 
 func _on_picker_paint(paint: Dictionary) -> void:
@@ -1546,7 +1549,8 @@ func _bind_fields() -> void:
 	_bindable(_line_height_field, ["line_height"])
 	_bindable(_stroke_section.weight_field(), ["stroke_width"])
 	var auto: Dictionary = _auto_layout.fields
-	for key in ["layout_gap", "layout_counter_gap", "padding_left", "padding_top", "padding_right", "padding_bottom"]:
+	for key in ["layout_gap", "layout_counter_gap", "padding_left", "padding_top", "padding_right", "padding_bottom",
+			"min_width", "max_width", "min_height", "max_height"]:
 		if auto.has(key):
 			_bindable(auto[key], [key])
 	if auto.has("padding_h"):

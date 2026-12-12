@@ -54,6 +54,9 @@ static func scale_data(data: Dictionary, factor: float, anchor: Vector2) -> Dict
 	for key in LENGTH_KEYS:
 		if d.has(key):
 			d[key] = float(d[key]) * k
+	for key in ["min_width", "max_width", "min_height", "max_height"]:
+		if d.has(key) and float(d[key]) >= 0.0:
+			d[key] = float(d[key]) * k
 	if d.has("points"):
 		var scaled := []
 		for v in d["points"]:

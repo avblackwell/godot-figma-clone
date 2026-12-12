@@ -236,7 +236,7 @@ static func typography(doc: DesignDocument, node: DesignNode) -> Array:
 ## The styles the layer uses: [{"kind", "name", "role"}].
 static func used_styles(doc: DesignDocument, node: DesignNode) -> Array:
 	var out := []
-	var roles := {"fill_style_id": "Fill", "stroke_style_id": "Stroke", "text_style_id": "Text", "effect_style_id": "Effect"}
+	var roles := {"fill_style_id": "Fill", "stroke_style_id": "Stroke", "text_style_id": "Text", "effect_style_id": "Effect", "grid_style_id": "Grid"}
 	for key in DesignLibrary.STYLE_KEYS:
 		var id := str(node.get(key))
 		if id == "" or not doc.library.has_style(id):
@@ -378,6 +378,9 @@ static func css(doc: DesignDocument, node: DesignNode, opts := {}) -> String:
 		lines.append("position: %s;" % ("absolute" if parent else "relative"))
 	lines.append("width: %s;" % _bound_len(doc, node, "width", r.size.x, unit))
 	lines.append("height: %s;" % _bound_len(doc, node, "height", r.size.y, unit))
+	for pair in [["min_width", "min-width"], ["max_width", "max-width"], ["min_height", "min-height"], ["max_height", "max-height"]]:
+		if float(node.get(pair[0])) >= 0.0:
+			lines.append("%s: %s;" % [pair[1], _bound_len(doc, node, pair[0], float(node.get(pair[0])), unit)])
 	if not in_flow and parent:
 		lines.append("left: %s;" % L.call(r.position.x))
 		lines.append("top: %s;" % L.call(r.position.y))
@@ -394,7 +397,9 @@ static func css(doc: DesignDocument, node: DesignNode, opts := {}) -> String:
 		var main := node.layout_align_x if horizontal else node.layout_align_y
 		var cross := node.layout_align_y if horizontal else node.layout_align_x
 		lines.append("justify-content: %s;" % ("space-between" if node.layout_gap_auto else _align_css(main)))
-		lines.append("align-items: %s;" % _align_css(cross))
+		lines.append("align-items: %s;" % ("baseline" if horizontal and node.layout_align_baseline else _align_css(cross)))
+		if node.layout_wrap and node.layout_counter_gap_auto:
+			lines.append("align-content: space-between;")
 		var pads := [["padding_top", node.padding_top], ["padding_right", node.padding_right], ["padding_bottom", node.padding_bottom], ["padding_left", node.padding_left]]
 		var pad_text := PackedStringArray()
 		for pd in pads:
@@ -404,7 +409,7 @@ static func css(doc: DesignDocument, node: DesignNode, opts := {}) -> String:
 		lines.append("padding: %s;" % " ".join(pad_text))
 		if not node.layout_gap_auto:
 			lines.append("gap: %s;" % _bound_len(doc, node, "layout_gap", node.layout_gap, unit))
-		if node.layout_wrap:
+		if node.layout_wrap and not node.layout_counter_gap_auto:
 			lines.append("row-gap: %s;" % _bound_len(doc, node, "layout_counter_gap", node.layout_counter_gap, unit) if horizontal else "column-gap: %s;" % _bound_len(doc, node, "layout_counter_gap", node.layout_counter_gap, unit))
 
 	# Paint.
