@@ -1315,14 +1315,14 @@ func _adopt_enclosed(frame: DesignNode) -> void:
 ## Components, instances and the layers inside them are outlined in the
 ## component colour.
 func _outline_color(node: DesignNode) -> Color:
-	if node.is_component() or node.is_instance() or state.document.is_inside_instance(node.id):
+	if node.is_component() or node.is_component_set() or node.is_instance() or state.document.is_inside_instance(node.id):
 		return UiTheme.COMPONENT
 	return ACCENT
 
 
 ## Width of the icon in front of a component's or instance's name label.
 func _label_icon_width(frame: DesignNode) -> float:
-	return FRAME_LABEL_SIZE + 3.0 if frame.is_component() or frame.is_instance() else 0.0
+	return FRAME_LABEL_SIZE + 3.0 if frame.is_component() or frame.is_component_set() or frame.is_instance() else 0.0
 
 
 ## Layers with a name label on the canvas, back to front: sections and
@@ -1470,6 +1470,7 @@ func _draw() -> void:
 	_draw_frame_labels(_labelled_nodes())
 	if not outline_mode:
 		_draw_slices()
+	_draw_component_sets()
 	if show_pixel_grid and zoom >= PIXEL_GRID_MIN_ZOOM:
 		_draw_pixel_grid()
 	_draw_overlay()
@@ -1671,6 +1672,18 @@ func _draw_stroke(node: DesignNode, alpha: float, clip: PackedVector2Array) -> v
 			for part: PackedVector2Array in parts:
 				if part.size() >= 3:
 					PaintRenderer.draw_fill(_ci, paint, part, u2w, alpha, 1.0 / zoom)
+
+
+## Component sets are always outlined with a dashed line in the component
+## colour, like a container on the canvas rather than part of the design.
+func _draw_component_sets() -> void:
+	for node in state.document.nodes:
+		if not node.is_component_set() or not node.visible:
+			continue
+		var r := _bounds_to_screen(node.get_bounds())
+		var corners := [r.position, Vector2(r.end.x, r.position.y), r.end, Vector2(r.position.x, r.end.y)]
+		for i in 4:
+			draw_dashed_line(corners[i], corners[(i + 1) % 4], UiTheme.COMPONENT, 1.0, 5.0)
 
 
 func _draw_frame_labels(labelled: Array) -> void:

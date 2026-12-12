@@ -146,7 +146,7 @@ func set_node_props(id: String, props: Dictionary) -> void:
 	node.apply_dict(props, false)
 	if node.parent_id != old_parent and not _is_valid_parent(node, node.parent_id):
 		node.parent_id = old_parent
-	if tracked:
+	if tracked and not _syncing:
 		_track_overrides(node, props, old_data)
 	node_changed.emit(id)
 	if node.parent_id != old_parent:
@@ -161,6 +161,14 @@ func set_node_props(id: String, props: Dictionary) -> void:
 	if node.parent_id != old_parent:
 		_after_change(old_parent)
 	_after_change(id)
+	if node.is_instance() and not _syncing and sync_enabled and (props.has("prop_values") or props.has("component_id")):
+		# A new property value or main component: rebuild the instance (from
+		# its outermost instance, which owns the layers inside).
+		var outer := node
+		for a in get_ancestors(id):
+			if a.is_instance():
+				outer = a
+		queue_component_sync(outer.component_id)
 
 
 # --- Hierarchy --------------------------------------------------------------
@@ -1025,6 +1033,114 @@ func get_instances_of(component_id: String) -> Array:
 	return out
 
 
+## The component set that variant `comp` belongs to, or null.
+func get_component_set_of(comp: DesignNode) -> DesignNode:
+	if comp == null or not comp.is_component() or comp.parent_id == "":
+		return null
+	var page := find_page_of(comp.id)
+	if page == null:
+		return null
+	var parent: DesignNode = page.by_id.get(comp.parent_id)
+	return parent if parent and parent.is_component_set() else null
+
+
+## The layer that holds the component property definitions of main component
+## `comp`: its set for a variant, else the component itself.
+func get_props_holder(comp: DesignNode) -> DesignNode:
+	var set_node := get_component_set_of(comp)
+	return set_node if set_node else comp
+
+
+## Component property definitions that apply to main component `comp` (or
+## to a component set).
+func get_prop_defs(comp: DesignNode) -> Array:
+	if comp == null:
+		return []
+	var holder := comp if comp.is_component_set() else get_props_holder(comp)
+	return holder.component_props if holder else []
+
+
+## A property definition by id among `defs`, or {}.
+static func find_prop_def(defs: Array, pid: String) -> Dictionary:
+	for d in defs:
+		if d["id"] == pid:
+			return d
+	return {}
+
+
+## The variants (main components) of a component set, back to front.
+func get_variants(set_node: DesignNode) -> Array:
+	if set_node == null or not set_node.is_component_set():
+		return []
+	var page := find_page_of(set_node.id)
+	if page == null:
+		return []
+	return page.nodes.filter(func(n): return n.parent_id == set_node.id and n.is_component())
+
+
+## A set's variant properties, read from its variants' names, in the order
+## they first appear: [{"name": String, "values": Array}].
+func get_variant_props(set_node: DesignNode) -> Array:
+	var out := []
+	var index := {}
+	for v in get_variants(set_node):
+		var values := DesignNode.parse_variant_name(v.name)
+		for k in values:
+			if not index.has(k):
+				index[k] = out.size()
+				out.append({"name": k, "values": []})
+			var list: Array = out[index[k]]["values"]
+			if not list.has(values[k]):
+				list.append(values[k])
+	return out
+
+
+## The values of every variant property of `set_node` for variant `variant`
+## (properties missing from its name are "").
+func get_variant_values(set_node: DesignNode, variant: DesignNode) -> Dictionary:
+	var own := DesignNode.parse_variant_name(variant.name) if variant else {}
+	var out := {}
+	for prop in get_variant_props(set_node):
+		out[prop["name"]] = own.get(prop["name"], "")
+	return out
+
+
+## The variant an instance of the set gets by default: the top-left one.
+func get_default_variant(set_node: DesignNode) -> DesignNode:
+	var best: DesignNode = null
+	for v in get_variants(set_node):
+		if best == null or v.position.y < best.position.y - 0.5 or (absf(v.position.y - best.position.y) <= 0.5 and v.position.x < best.position.x):
+			best = v
+	return best
+
+
+## The variant of `set_node` whose values match `values`. When none matches
+## every value, the closest one that has `key`'s value (if given) is picked.
+func find_variant(set_node: DesignNode, values: Dictionary, key := "") -> DesignNode:
+	var best: DesignNode = null
+	var best_score := -1
+	for v in get_variants(set_node):
+		var own := get_variant_values(set_node, v)
+		if key != "" and values.has(key) and own.get(key) != values[key]:
+			continue
+		var score := 0
+		for k in values:
+			if own.get(k) == values[k]:
+				score += 1
+		if score > best_score:
+			best = v
+			best_score = score
+	return best
+
+
+## A main component or, for a component set, its default variant.
+func resolve_component(id: String) -> DesignNode:
+	var node := get_node_anywhere(id)
+	if node and node.is_component_set():
+		return get_default_variant(node)
+	return node if node and node.is_component() else null
+
+
 ## Id for the copy of main-component layer `source` inside `instance_id`.
 static func derived_id(instance_id: String, source: String) -> String:
 	return ("%s/%s" % [instance_id, source]).md5_text().substr(0, 16)
@@ -1036,6 +1152,11 @@ func _after_change(id: String) -> void:
 	var comp := get_component_ancestor(id)
 	if comp:
 		queue_component_sync(comp.id)
+	elif _by_id.has(id) and _by_id[id].is_component_set():
+		# Instances of the variants take the set's name.
+		for v in get_children(id):
+			if v.is_component():
+				queue_component_sync(v.id)
 
 
 ## Brings every instance of `component_id` up to date. Changes this causes in
@@ -1074,9 +1195,22 @@ func _sync_component(component_id: String) -> void:
 		return out)
 	for entry in get_instances_of(component_id):
 		var inst: DesignNode = entry["node"]
-		if inst.parent_id != "" and with_page(entry["page"], func(): return is_inside_instance(inst.id) or is_ancestor_of(component_id, inst.id)):
-			# Instances nested in another instance follow that instance's
-			# main component instead; one inside its own main cannot follow it.
+		if inst.parent_id != "" and with_page(entry["page"], func(): return is_ancestor_of(component_id, inst.id)):
+			# An instance inside its own main component cannot follow it.
+			continue
+		var outer: DesignNode = null
+		if inst.parent_id != "":
+			outer = with_page(entry["page"], func():
+				var found: DesignNode = null
+				for a in get_ancestors(inst.id):
+					if a.is_instance():
+						found = a
+				return found)
+		if outer != null:
+			# Instances nested in another instance are rebuilt by that
+			# instance (a swapped one from this component).
+			if outer.component_id != component_id and not _sync_queue.has(outer.component_id):
+				_sync_queue.append(outer.component_id)
 			continue
 		with_page(entry["page"], func(): _sync_instance(inst, main, main_data))
 
@@ -1088,8 +1222,12 @@ func _sync_instance(inst: DesignNode, main: DesignNode, main_data: Array) -> voi
 		return
 	# The instance itself: everything but its place, turn and overrides.
 	var root: Dictionary = main_data[0].duplicate()
-	for k in ["id", "x", "y", "rotation", "flip_x", "flip_y", "parent_id", "component_role", "component_id", "source_id", "overrides", "visible", "locked", "exports"]:
+	for k in ["id", "x", "y", "rotation", "flip_x", "flip_y", "parent_id", "component_role", "component_id", "source_id", "overrides", "visible", "locked", "exports", "component_props", "prop_refs"]:
 		root.erase(k)
+	# Instances of a variant go by the set's name.
+	var set_node := get_component_set_of(main)
+	if set_node:
+		root["name"] = set_node.name
 	for k in inst.overrides:
 		root.erase(k)
 	_set_if_different(inst, root)
@@ -1102,11 +1240,42 @@ func _sync_instance(inst: DesignNode, main: DesignNode, main_data: Array) -> voi
 			existing[n.source_id] = n
 		else:
 			stray.append(each)
+	var found := existing.duplicate()
+	# Main-component rows by id, to look up their containers.
+	var rows := {}
+	for i in range(1, main_data.size()):
+		rows[str(main_data[i]["id"])] = main_data[i]
+	# Nested instances swapped for another component (by an instance swap
+	# property or a swap made on this instance): their layers come from that
+	# component, synced below, instead of from the main component's copy.
+	var swapped := {}
+	var skipped := {}
+	for i in range(1, main_data.size()):
+		var md: Dictionary = main_data[i]
+		var src := str(md["id"])
+		if skipped.has(str(md.get("parent_id", ""))) or swapped.has(str(md.get("parent_id", ""))):
+			skipped[src] = true
+			continue
+		if str(md.get("component_role", "")) != DesignNode.ROLE_INSTANCE:
+			continue
+		var cid := str(md.get("component_id", ""))
+		var refs: Dictionary = md.get("prop_refs", {})
+		var vals := _row_prop_values(md, rows, found, inst)
+		if refs.has("component_id") and vals.has(refs["component_id"]):
+			cid = str(vals[refs["component_id"]])
+		var target: DesignNode = found.get(src)
+		if target and target.overrides.has("component_id"):
+			cid = target.component_id
+		var other := get_node_anywhere(cid)
+		if cid != str(md.get("component_id", "")) and other != null and other.is_component() and cid != main.id:
+			swapped[src] = cid
 	var map := {main.id: inst.id}
 	var wanted := []
 	for i in range(1, main_data.size()):
 		var md: Dictionary = main_data[i]
 		var src := str(md["id"])
+		if skipped.has(src):
+			continue
 		var data := _map_into_instance(md, main, inst)
 		data["parent_id"] = map.get(str(md.get("parent_id", "")), inst.id)
 		data["source_id"] = src
@@ -1114,6 +1283,14 @@ func _sync_instance(inst: DesignNode, main: DesignNode, main_data: Array) -> voi
 			data["component_role"] = ""
 			data["component_id"] = ""
 		data.erase("id")
+		# Component property values this instance (or a nested one) picked.
+		var vals := _row_prop_values(md, rows, found, inst)
+		var refs: Dictionary = md.get("prop_refs", {})
+		for key in refs:
+			if key != "component_id" and vals.has(refs[key]):
+				data[key] = bool(vals[refs[key]]) if key == "visible" else str(vals[refs[key]])
+		if swapped.has(src):
+			data["component_id"] = swapped[src]
 		var target: DesignNode = existing.get(src)
 		if target == null:
 			var node := DesignNode.from_dict(data)
@@ -1133,13 +1310,47 @@ func _sync_instance(inst: DesignNode, main: DesignNode, main_data: Array) -> voi
 			if target.is_group():
 				for k in ["x", "y", "width", "height"]:
 					data.erase(k)
+			if swapped.has(src):
+				# Its look and size come from the component it was swapped for.
+				var placed := {}
+				for k in ["x", "y", "rotation", "flip_x", "flip_y", "parent_id", "source_id", "component_role", "component_id",
+						"visible", "locked", "layout_absolute", "constraint_h", "constraint_v"]:
+					if data.has(k):
+						placed[k] = data[k]
+				data = placed
 			_set_if_different(target, data)
 			map[src] = target.id
 		wanted.append(map[src])
+	# Layers inside swapped instances belong to them.
+	var owned := {}
+	for src in swapped:
+		for each in get_descendant_ids(map[src]):
+			owned[each] = true
 	for n in existing.values():
-		stray.append(n.id)
+		if not owned.has(n.id):
+			stray.append(n.id)
 	for each in stray:
-		remove_node(each)
+		if not owned.has(each):
+			remove_node(each)
+	for src in swapped:
+		var other := get_node_anywhere(swapped[src])
+		var other_page := find_page_of(other.id)
+		var other_data: Array = with_page(other_page, func():
+			var out := []
+			for each in [other.id] + get_descendant_ids(other.id):
+				out.append(get_node_by_id(each).to_dict())
+			return out)
+		var nested := get_node_by_id(map[src])
+		if nested:
+			_sync_instance(nested, other, other_data)
+	# Keep the swapped instances' layers right after them.
+	var full := []
+	for each in wanted:
+		full.append(each)
+		if swapped.has(get_node_by_id(each).source_id) and get_node_by_id(each).is_instance():
+			var tree := get_descendant_ids(each)
+			full += get_order().filter(func(x): return tree.has(x))
+	wanted = full
 	# Same stacking order as in the main component.
 	var order := get_order()
 	var inside := {}
@@ -1158,6 +1369,24 @@ func _set_if_different(node: DesignNode, data: Dictionary) -> void:
 	scratch.apply_dict(data, false)
 	if scratch.to_dict() != now:
 		set_node_props(node.id, data)
+
+
+## The component property values that apply to main-component row `md`
+## while syncing `inst`: those of the nearest nested instance above it when
+## that instance's values were changed inside `inst`, else (for rows of the
+## main component itself) the values `inst` picked.
+func _row_prop_values(md: Dictionary, rows: Dictionary, existing: Dictionary, inst: DesignNode) -> Dictionary:
+	var p: Dictionary = rows.get(str(md.get("parent_id", "")), {})
+	var guard := 0
+	while not p.is_empty() and guard < 1000:
+		if str(p.get("component_role", "")) == DesignNode.ROLE_INSTANCE:
+			var target: DesignNode = existing.get(str(p["id"]))
+			if target and target.overrides.has("prop_values"):
+				return target.prop_values
+			return {}
+		p = rows.get(str(p.get("parent_id", "")), {})
+		guard += 1
+	return inst.prop_values
 
 
 ## A main-component layer's data placed inside `inst`: the same offset from

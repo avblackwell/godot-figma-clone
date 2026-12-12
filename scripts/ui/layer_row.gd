@@ -54,7 +54,7 @@ func _draw() -> void:
 		return
 	var selected := panel.state.is_selected(node_id)
 	var r := Rect2(Vector2(6, 1), size - Vector2(12, 2))
-	var linked := node.is_component() or node.is_instance()
+	var linked := node.is_component() or node.is_component_set() or node.is_instance()
 	if selected:
 		draw_style_box(UiTheme.box(UiTheme.COMPONENT_SOFT if linked else UiTheme.ACCENT_SOFT, 5), r)
 	elif panel.is_inside_selection(node_id):
