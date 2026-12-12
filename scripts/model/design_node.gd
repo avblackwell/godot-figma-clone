@@ -43,6 +43,14 @@ extends RefCounted
 ## need nothing special. Children of ordinary frames carry constraints
 ## (`constraint_h`, `constraint_v`) that say how they follow the frame when it
 ## is resized.
+
+##
+## Components and instances are frames with a `component_role`. A main
+## component is an ordinary frame that instances copy. An instance points at
+## its main component through `component_id`, and each layer inside an
+## instance points at the layer it copies through `source_id`. DesignDocument
+## keeps instances in step with their main component; the property keys an
+## instance layer changed itself are listed in `overrides` and survive syncs.
 ##
 ## A layer's fill is either a solid colour or an image. With an image fill,
 ## `fill_image` holds the image's hash in the document's image store and the
@@ -125,6 +133,13 @@ const CONSTRAINTS := [CONSTRAINT_MIN, CONSTRAINT_MAX, CONSTRAINT_STRETCH, CONSTR
 const LAYOUT_KEYS := ["layout_mode", "layout_wrap", "layout_gap", "layout_gap_auto", "layout_counter_gap",
 	"padding_left", "padding_top", "padding_right", "padding_bottom", "layout_align_x", "layout_align_y",
 	"layout_sizing_h", "layout_sizing_v", "layout_absolute"]
+const ROLE_COMPONENT := "component"
+const ROLE_INSTANCE := "instance"
+## Keys an instance layer never overrides: where it sits and how it is built
+## always come from the main component (an instance's own box and transform
+## are handled separately, see is_overridable()).
+const NON_OVERRIDABLE_KEYS := ["id", "type", "x", "y", "width", "height", "rotation", "flip_x", "flip_y",
+	"parent_id", "component_role", "component_id", "source_id", "overrides", "points", "closed", "auto_name"]
 
 const DEFAULT_FILL := Color("#d9d9d9")
 const DEFAULT_FRAME_FILL := Color("#ffffff")
@@ -198,6 +213,16 @@ var layout_absolute := false
 ## and bottom.
 var constraint_h := CONSTRAINT_MIN
 var constraint_v := CONSTRAINT_MIN
+## Frames only: "" for a plain frame, ROLE_COMPONENT or ROLE_INSTANCE.
+var component_role := ""
+## Instances only: id of the main component.
+var component_id := ""
+## Layers inside an instance: id of the layer in the main component that this
+## layer copies.
+var source_id := ""
+## Instances and the layers inside them: property keys changed on this layer
+## (kept when the instance syncs with its main component).
+var overrides: Array = []
 ## Export settings shown in the design panel's Export section. Each entry is a
 ## dictionary as made by DesignExporter.make_setting().
 var export_settings: Array = []
@@ -281,6 +306,10 @@ func is_arrow() -> bool:
 
 ## Icon name for this layer in the layers panel.
 func get_icon() -> String:
+	if is_component():
+		return "component"
+	if is_instance():
+		return "instance"
 	if has_image_fill():
 		return "image"
 	return "arrow" if is_arrow() else type
@@ -370,6 +399,23 @@ func get_sizing(horizontal: bool) -> String:
 	if stored == SIZING_HUG and not has_auto_layout():
 		return SIZING_FIXED
 	return stored
+## A main component.
+func is_component() -> bool:
+	return type == TYPE_FRAME and component_role == ROLE_COMPONENT
+
+
+## An instance of a component.
+func is_instance() -> bool:
+	return type == TYPE_FRAME and component_role == ROLE_INSTANCE
+
+
+## True when `key` may differ from the main component on this layer. An
+## instance's own position and transform are always its own (not overrides);
+## its size is an override.
+func is_overridable(key: String) -> bool:
+	if is_instance() and source_id == "" and (key == "width" or key == "height"):
+		return true
+	return not NON_OVERRIDABLE_KEYS.has(key)
 
 
 func has_fill() -> bool:
@@ -840,6 +886,10 @@ func to_dict() -> Dictionary:
 		"layout_absolute": layout_absolute,
 		"constraint_h": constraint_h,
 		"constraint_v": constraint_v,
+		"component_role": component_role,
+		"component_id": component_id,
+		"source_id": source_id,
+		"overrides": overrides.duplicate(),
 	}
 	if type == TYPE_VECTOR:
 		d["points"] = _path_to_array()
@@ -1001,6 +1051,23 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		constraint_v = _pick(data["constraint_v"], CONSTRAINTS, constraint_v)
 	if type != TYPE_FRAME:
 		layout_mode = LAYOUT_NONE
+	if data.has("component_role"):
+		component_role = _pick(data["component_role"], ["", ROLE_COMPONENT, ROLE_INSTANCE], "")
+	if data.has("component_id"):
+		component_id = str(data["component_id"]) if data["component_id"] != null else ""
+	if data.has("source_id"):
+		source_id = str(data["source_id"]) if data["source_id"] != null else ""
+	if data.has("overrides"):
+		overrides = []
+		if data["overrides"] is Array:
+			for k in data["overrides"]:
+				if not overrides.has(str(k)):
+					overrides.append(str(k))
+	if type != TYPE_FRAME:
+		component_role = ""
+		component_id = ""
+	elif component_role != ROLE_INSTANCE:
+		component_id = ""
 	if not has_own_rotation():
 		rotation = 0.0
 		flip_x = false

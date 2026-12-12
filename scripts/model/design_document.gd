@@ -119,6 +119,7 @@ func add_node(node: DesignNode, index := -1) -> void:
 	node_added.emit(node)
 	_refit_groups_from(node.parent_id)
 	changed.emit()
+	_after_change(node.id)
 
 
 func remove_node(id: String) -> int:
@@ -131,6 +132,7 @@ func remove_node(id: String) -> int:
 	node_removed.emit(id)
 	_refit_groups_from(parent)
 	changed.emit()
+	_after_change(parent)
 	return index
 
 
@@ -139,9 +141,13 @@ func set_node_props(id: String, props: Dictionary) -> void:
 	if node == null:
 		return
 	var old_parent := node.parent_id
+	var tracked := node.is_instance() or node.source_id != ""
+	var old_data := node.to_dict() if tracked else {}
 	node.apply_dict(props, false)
 	if node.parent_id != old_parent and not _is_valid_parent(node, node.parent_id):
 		node.parent_id = old_parent
+	if tracked:
+		_track_overrides(node, props, old_data)
 	node_changed.emit(id)
 	if node.parent_id != old_parent:
 		_refit_groups_from(old_parent)
@@ -152,6 +158,9 @@ func set_node_props(id: String, props: Dictionary) -> void:
 		_layout_frame(node)
 	_refit_groups_from(node.parent_id)
 	changed.emit()
+	if node.parent_id != old_parent:
+		_after_change(old_parent)
+	_after_change(id)
 
 
 # --- Hierarchy --------------------------------------------------------------
@@ -439,6 +448,8 @@ func set_order(order: Array) -> void:
 	relayout_all()
 	order_changed.emit()
 	changed.emit()
+	for id in nodes.filter(func(n): return n.is_component()).map(func(n): return n.id):
+		_after_change(id)
 
 
 ## Sets a page's export settings (the active page when `page_id` is "").
@@ -694,6 +705,9 @@ func load_dict(data: Variant) -> Error:
 	for page in pages:
 		if page.id == saved_current:
 			current_page = page
+	set_block_signals(true)
+	sync_all_components()
+	set_block_signals(false)
 	pages_changed.emit()
 	current_page_changed.emit()
 	reset.emit()
@@ -851,3 +865,305 @@ func load_from_file(path: String) -> Error:
 	if json.parse(text) != OK:
 		return ERR_PARSE_ERROR
 	return load_dict(json.data)
+
+
+# --- Components ---------------------------------------------------------------
+#
+# Instances follow their main component: whenever a layer inside a main
+# component changes, every instance of it (on any page) is rebuilt from the
+# main component's layers, keeping the properties each instance layer has
+# overridden. Syncing is a pure function of the main component and the
+# overrides, so it is never recorded for undo: undoing an edit to the main
+# component syncs the instances back. Layers that syncing creates get ids
+# derived from their instance and source, so redoing an edit recreates them
+# with the same ids and later undo steps that name them still apply.
+
+## Set to false to stop instances from following their main components.
+var sync_enabled := true
+var _sync_queue: Array = []
+var _syncing := false
+var _batch := 0
+
+
+## Holds instance syncing until the matching end_batch(), so a run of edits
+## (such as re-inserting a main component and then its layers) syncs once,
+## after the main component is whole again.
+func begin_batch() -> void:
+	_batch += 1
+
+
+func end_batch() -> void:
+	_batch = maxi(_batch - 1, 0)
+	if _batch == 0 and not _sync_queue.is_empty():
+		var pending := _sync_queue.duplicate()
+		_sync_queue.clear()
+		for id in pending:
+			queue_component_sync(id)
+
+
+## Any layer by id, looking at the active page first, then every other page.
+func get_node_anywhere(id: String) -> DesignNode:
+	if id == "":
+		return null
+	if _by_id.has(id):
+		return _by_id[id]
+	for page in pages:
+		if page.by_id.has(id):
+			return page.by_id[id]
+	return null
+
+
+## Runs `fn` with `page` as the active page, without telling listeners (the
+## views only ever show the page that is really active).
+func with_page(page: DesignPage, fn: Callable) -> Variant:
+	if page == null or page == current_page:
+		return fn.call()
+	var saved := current_page
+	var was_blocking := is_blocking_signals()
+	set_block_signals(true)
+	current_page = page
+	var result: Variant = fn.call()
+	current_page = saved
+	set_block_signals(was_blocking)
+	return result
+
+
+## The nearest instance above `id` on the active page (not `id` itself).
+func get_instance_ancestor(id: String) -> DesignNode:
+	for a in get_ancestors(id):
+		if a.is_instance():
+			return a
+	return null
+
+
+## True for a layer inside an instance (whose structure and geometry come
+## from the main component).
+func is_inside_instance(id: String) -> bool:
+	return get_instance_ancestor(id) != null
+
+
+## The main component that `id` is or sits inside, on the active page.
+func get_component_ancestor(id: String) -> DesignNode:
+	var node := get_node_by_id(id)
+	if node and node.is_component():
+		return node
+	for a in get_ancestors(id):
+		if a.is_component():
+			return a
+	return null
+
+
+## Every main component in the document as {"page": DesignPage, "node":
+## DesignNode}, page by page, back to front.
+func get_components() -> Array:
+	var out := []
+	for page in pages:
+		for node in page.nodes:
+			if node.is_component():
+				out.append({"page": page, "node": node})
+	return out
+
+
+## Every instance of component `component_id`, on every page, as {"page",
+## "node"}.
+func get_instances_of(component_id: String) -> Array:
+	var out := []
+	for page in pages:
+		for node in page.nodes:
+			if node.is_instance() and node.component_id == component_id:
+				out.append({"page": page, "node": node})
+	return out
+
+
+## Id for the copy of main-component layer `source` inside `instance_id`.
+static func derived_id(instance_id: String, source: String) -> String:
+	return ("%s/%s" % [instance_id, source]).md5_text().substr(0, 16)
+
+
+func _after_change(id: String) -> void:
+	if not sync_enabled or id == "":
+		return
+	var comp := get_component_ancestor(id)
+	if comp:
+		queue_component_sync(comp.id)
+
+
+## Brings every instance of `component_id` up to date. Changes this causes in
+## other components (instances nested inside them) are synced in turn.
+func queue_component_sync(component_id: String) -> void:
+	if not _sync_queue.has(component_id):
+		_sync_queue.append(component_id)
+	if _syncing or _batch > 0:
+		return
+	_syncing = true
+	var guard := 0
+	while not _sync_queue.is_empty() and guard < 500:
+		_sync_component(_sync_queue.pop_front())
+		guard += 1
+	_sync_queue.clear()
+	_syncing = false
+
+
+## Syncs every component that has instances (after loading a file).
+func sync_all_components() -> void:
+	for entry in get_components():
+		queue_component_sync(entry["node"].id)
+
+
+func _sync_component(component_id: String) -> void:
+	var main_page := find_page_of(component_id)
+	if main_page == null:
+		return
+	var main: DesignNode = main_page.by_id[component_id]
+	if not main.is_component():
+		return
+	var main_data: Array = with_page(main_page, func():
+		var out := []
+		for each in [component_id] + get_descendant_ids(component_id):
+			out.append(get_node_by_id(each).to_dict())
+		return out)
+	for entry in get_instances_of(component_id):
+		var inst: DesignNode = entry["node"]
+		if inst.parent_id != "" and with_page(entry["page"], func(): return is_inside_instance(inst.id) or is_ancestor_of(component_id, inst.id)):
+			# Instances nested in another instance follow that instance's
+			# main component instead; one inside its own main cannot follow it.
+			continue
+		with_page(entry["page"], func(): _sync_instance(inst, main, main_data))
+
+
+## Rebuilds the layers of `inst` from `main_data` (the main component and its
+## descendants as to_dict() data, tree order) on the active page.
+func _sync_instance(inst: DesignNode, main: DesignNode, main_data: Array) -> void:
+	if not _by_id.has(inst.id):
+		return
+	# The instance itself: everything but its place, turn and overrides.
+	var root: Dictionary = main_data[0].duplicate()
+	for k in ["id", "x", "y", "rotation", "flip_x", "flip_y", "parent_id", "component_role", "component_id", "source_id", "overrides", "visible", "locked", "exports"]:
+		root.erase(k)
+	for k in inst.overrides:
+		root.erase(k)
+	_set_if_different(inst, root)
+	# Existing copies by the main-component layer they copy.
+	var existing := {}
+	var stray := []
+	for each in get_descendant_ids(inst.id):
+		var n := get_node_by_id(each)
+		if n.source_id != "" and not existing.has(n.source_id):
+			existing[n.source_id] = n
+		else:
+			stray.append(each)
+	var map := {main.id: inst.id}
+	var wanted := []
+	for i in range(1, main_data.size()):
+		var md: Dictionary = main_data[i]
+		var src := str(md["id"])
+		var data := _map_into_instance(md, main, inst)
+		data["parent_id"] = map.get(str(md.get("parent_id", "")), inst.id)
+		data["source_id"] = src
+		if str(md.get("component_role", "")) != DesignNode.ROLE_INSTANCE:
+			data["component_role"] = ""
+			data["component_id"] = ""
+		data.erase("id")
+		var target: DesignNode = existing.get(src)
+		if target == null:
+			var node := DesignNode.from_dict(data)
+			if node == null:
+				continue
+			node.id = derived_id(inst.id, src)
+			if get_node_anywhere(node.id) != null:
+				node.id = DesignNode.generate_id()
+			node.overrides = []
+			add_node(node)
+			map[src] = node.id
+		else:
+			existing.erase(src)
+			data.erase("overrides")
+			for k in target.overrides:
+				data.erase(k)
+			if target.is_group():
+				for k in ["x", "y", "width", "height"]:
+					data.erase(k)
+			_set_if_different(target, data)
+			map[src] = target.id
+		wanted.append(map[src])
+	for n in existing.values():
+		stray.append(n.id)
+	for each in stray:
+		remove_node(each)
+	# Same stacking order as in the main component.
+	var order := get_order()
+	var inside := {}
+	for each in get_descendant_ids(inst.id):
+		inside[each] = true
+	var current := order.filter(func(each): return inside.has(each))
+	if current != wanted:
+		var rest := order.filter(func(each): return not inside.has(each))
+		var at := rest.find(inst.id) + 1
+		set_order(rest.slice(0, at) + wanted + rest.slice(at))
+
+
+func _set_if_different(node: DesignNode, data: Dictionary) -> void:
+	var now := node.to_dict()
+	var scratch := DesignNode.from_dict(now)
+	scratch.apply_dict(data, false)
+	if scratch.to_dict() != now:
+		set_node_props(node.id, data)
+
+
+## A main-component layer's data placed inside `inst`: the same offset from
+## the instance's top-left corner as from the main component's, turned and
+## flipped with the instance.
+static func _map_into_instance(md: Dictionary, main: DesignNode, inst: DesignNode) -> Dictionary:
+	var n := DesignNode.from_dict(md)
+	if n == null:
+		return md.duplicate()
+	var mc := main.get_center()
+	if main.is_transformed():
+		n.rotate_about(mc, -main.rotation)
+		if main.flip_x:
+			n.flip_about(mc, true)
+		if main.flip_y:
+			n.flip_about(mc, false)
+	n.position += inst.position - main.position
+	if inst.is_transformed():
+		var ic := inst.get_center()
+		if inst.flip_x:
+			n.flip_about(ic, true)
+		if inst.flip_y:
+			n.flip_about(ic, false)
+		n.rotate_about(ic, inst.rotation)
+	var out := md.duplicate()
+	var d := n.to_dict()
+	for k in ["x", "y", "width", "height", "rotation", "flip_x", "flip_y"]:
+		out[k] = d[k]
+	return out
+
+
+## Data of the main-component layer that `node` copies (for an instance, its
+## main component), or {} when it is not on any page.
+func get_source_data(node: DesignNode) -> Dictionary:
+	var src := get_node_anywhere(node.source_id if node.source_id != "" else node.component_id)
+	return src.to_dict() if src else {}
+
+
+## Updates `node.overrides` for the keys in `props` that changed: a key is
+## overridden while its value differs from the main component's.
+func _track_overrides(node: DesignNode, props: Dictionary, old_data: Dictionary) -> void:
+	var keys := props.keys().filter(func(k): return node.is_overridable(str(k)))
+	if node.type == DesignNode.TYPE_TEXT and props.has("text") and node.auto_name:
+		keys.append("name")
+	if keys.is_empty():
+		return
+	var now := node.to_dict()
+	var changed_keys := keys.filter(func(k): return old_data.get(k) != now.get(k))
+	if changed_keys.is_empty():
+		return
+	var main_data := get_source_data(node)
+	if main_data.is_empty():
+		return
+	for k in changed_keys:
+		var differs: bool = now.get(k) != main_data.get(k)
+		if differs and not node.overrides.has(k):
+			node.overrides.append(k)
+		elif not differs:
+			node.overrides.erase(k)

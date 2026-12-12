@@ -389,7 +389,7 @@ func pick_child_at(point: Vector2, tolerance: float) -> DesignNode:
 func _entered_containers() -> Dictionary:
 	var out := {}
 	for node in document.get_children(""):
-		if node.is_frame():
+		if node.is_frame() and not node.is_instance():
 			out[node.id] = true
 	for id in selection:
 		for a in document.get_ancestors(id):
@@ -407,7 +407,7 @@ func _frame_at_in(child_map: Dictionary, parent_id: String, point: Vector2, excl
 	var list: Array = child_map.get(parent_id, [])
 	for i in range(list.size() - 1, -1, -1):
 		var node: DesignNode = list[i]
-		if not node.is_container() or not node.visible or node.locked or exclude.has(node.id):
+		if not node.is_container() or not node.visible or node.locked or exclude.has(node.id) or node.is_instance():
 			continue
 		if node.is_frame() and not node.get_bounds().has_point(point):
 			continue
@@ -446,7 +446,7 @@ func get_selected_nodes() -> Array:
 func get_editable_ids() -> Array:
 	var ids := []
 	for node in get_selected_nodes():
-		if not document.is_effectively_locked(node):
+		if not document.is_effectively_locked(node) and not document.is_inside_instance(node.id):
 			ids.append(node.id)
 	return ids
 
@@ -491,7 +491,7 @@ func get_editing_node() -> DesignNode:
 ## Starts editing the points of a vector layer (Enter or double-click).
 func enter_path_edit(id: String, points: Array = []) -> bool:
 	var node := document.get_node_by_id(id)
-	if node == null or not node.is_vector() or node.locked:
+	if node == null or not node.is_vector() or node.locked or document.is_inside_instance(id):
 		return false
 	if selection != [id]:
 		set_selection([id])
@@ -667,6 +667,13 @@ func apply_live(snap: Dictionary) -> void:
 func commit_props(action: String, before: Dictionary, after: Dictionary, already_applied := false, merge := false) -> void:
 	if before.is_empty() or before == after:
 		return
+	var kept := _keep_instance_geometry(before, after)
+	if kept != after:
+		after = kept
+		if already_applied:
+			_apply_snapshot(after)
+	if before == after:
+		return
 	undo_redo.create_action(action, UndoRedo.MERGE_ENDS if merge else UndoRedo.MERGE_DISABLE)
 	undo_redo.add_do_method(on_page(_apply_snapshot.bind(after)))
 	undo_redo.add_undo_method(on_page(_apply_snapshot.bind(before)))
@@ -684,9 +691,38 @@ func set_props(ids: Array, props: Dictionary, action: String, merge := false) ->
 	commit_props(action, before, after, false, merge)
 
 
+## Layers inside an instance take their place and shape from the main
+## component, so edits to those keys are dropped, unless the edit moves a
+## container around them (moving or turning the instance itself).
+func _keep_instance_geometry(before: Dictionary, after: Dictionary) -> Dictionary:
+	var out := after
+	for id in after:
+		if not before.has(id) or not document.is_inside_instance(id):
+			continue
+		if document.get_ancestors(id).any(func(a): return after.has(a.id)):
+			continue
+		var node := document.get_node_by_id(id)
+		var d: Dictionary = after[id].duplicate()
+		var touched := false
+		for k in d.keys():
+			if not node.is_overridable(str(k)) and before[id].has(k) and d[k] != before[id][k] and not (k in ["overrides", "auto_name"]):
+				if node.type == DesignNode.TYPE_TEXT and k in ["width", "height", "x", "y"] \
+						and DesignNode.TEXT_LAYOUT_KEYS.any(func(t): return t != "width" and t != "height" and d.has(t) and d[t] != before[id].get(t)):
+					continue # text boxes refit to their (overridden) text
+				d[k] = before[id][k]
+				touched = true
+		if touched:
+			if out == after:
+				out = after.duplicate()
+			out[id] = d
+	return out
+
+
 func _apply_snapshot(snap: Dictionary) -> void:
+	document.begin_batch()
 	for id in snap:
 		document.set_node_props(id, snap[id])
+	document.end_batch()
 
 
 ## Adds new layers on top and selects them.
@@ -726,7 +762,7 @@ func _commit_insert(action: String, entries: Array, execute: bool) -> void:
 
 ## Deletes layers with everything inside them. Groups left empty go too.
 func delete_nodes(ids: Array, action := "Delete") -> void:
-	ids = ids.filter(func(id): return document.has_node_id(id))
+	ids = ids.filter(func(id): return document.has_node_id(id) and not document.is_inside_instance(id))
 	if ids.is_empty():
 		return
 	var before := capture()
@@ -736,15 +772,29 @@ func delete_nodes(ids: Array, action := "Delete") -> void:
 		for each in [id] + document.get_descendant_ids(id, child_map):
 			if not remove.has(each):
 				remove.append(each)
+	document.begin_batch()
 	for id in remove:
 		document.remove_node(id)
 	_remove_empty_groups()
+	document.end_batch()
 	commit_structure(action, before)
 
 
 func _insert_entries(entries: Array) -> void:
+	document.begin_batch()
+	_insert_entries_now(entries)
+	document.end_batch()
+
+
+func _insert_entries_now(entries: Array) -> void:
 	# Entries are sorted by index, so inserting in order restores the stack.
 	for entry in entries:
+		var id := str(entry["data"].get("id", ""))
+		if document.has_node_id(id):
+			# Already recreated by an instance syncing with its main
+			# component: bring back the recorded state (its overrides).
+			document.set_node_props(id, entry["data"])
+			continue
 		document.add_node(DesignNode.from_dict(entry["data"]), entry["index"])
 
 
@@ -783,8 +833,11 @@ func insert_copies(ids: Array, offset: Vector2) -> Array:
 		for each in subtree:
 			data.append(document.get_node_by_id(each).to_dict())
 		var copies := _copy_dicts(data, node.parent_id, offset)
+		link_component_copies(copies)
+		document.begin_batch()
 		for i in copies.size():
 			document.add_node(copies[i], end + 1 + i)
+		document.end_batch()
 		out.append(copies[0].id)
 	return out
 
@@ -800,6 +853,7 @@ static func _copy_dicts(data: Array, parent_id: String, offset: Vector2) -> Arra
 		var node := DesignNode.from_dict(d)
 		if node == null:
 			continue
+		node.set_meta("copied_from", str(d.get("id", "")))
 		node.id = new_ids[str(d.get("id", ""))]
 		node.parent_id = new_ids.get(node.parent_id, parent_id)
 		node.position += offset
@@ -907,6 +961,9 @@ func duplicate_page(id: String) -> String:
 	if source == null:
 		return ""
 	var copy := source.duplicate_page(source.name + " copy")
+	for i in mini(copy.nodes.size(), source.nodes.size()):
+		copy.nodes[i].set_meta("copied_from", source.nodes[i].id)
+	link_component_copies(copy.nodes)
 	_commit_add_page(copy, document.page_index_of(id) + 1, "Duplicate page")
 	return copy.id
 
@@ -1031,6 +1088,12 @@ static func _diff_ops(a: Dictionary, b: Dictionary) -> Array:
 
 
 func _run_ops(ops: Array) -> void:
+	document.begin_batch()
+	_run_ops_now(ops)
+	document.end_batch()
+
+
+func _run_ops_now(ops: Array) -> void:
 	for op in ops:
 		match op[0]:
 			"remove":
@@ -1076,15 +1139,24 @@ func frame_selected() -> void:
 
 ## Puts the selected layers into `container`, which takes the place of the
 ## frontmost selected layer.
-func _wrap_selection(container: DesignNode, action: String, commit := true) -> void:
+func _wrap_selection(container: DesignNode, action: String) -> void:
 	var nodes := get_selected_nodes()
-	if nodes.is_empty():
+	if nodes.is_empty() or nodes.any(func(n): return document.is_inside_instance(n.id)):
 		return
+	var before := capture()
+	_wrap_nodes(container, nodes)
+	commit_structure(action, before)
+	set_selection([container.id])
+
+
+## Live part of _wrap_selection(): adds `container` in front of the frontmost
+## of `nodes` and moves them into it.
+func _wrap_nodes(container: DesignNode, nodes: Array) -> void:
 	var tree := document.get_tree_order()
 	nodes.sort_custom(func(a, b): return tree.find(a.id) < tree.find(b.id))
 	var front: DesignNode = nodes[nodes.size() - 1]
-	var before := capture()
-	container.name = document.next_name(container.type)
+	if container.name == "":
+		container.name = document.next_name(container.type)
 	container.parent_id = front.parent_id
 	if container.is_group():
 		container.position = get_selection_bounds(false).position
@@ -1096,15 +1168,12 @@ func _wrap_selection(container: DesignNode, action: String, commit := true) -> v
 		document.set_node_props(node.id, {"parent_id": container.id})
 	_normalize_order()
 	_remove_empty_groups()
-	if commit:
-		commit_structure(action, before)
-		set_selection([container.id])
 
 
 ## Ctrl+Shift+G: removes the selected groups and frames, keeping their
 ## children in their place.
 func ungroup_selected() -> void:
-	var containers := get_selected_nodes().filter(func(n): return n.is_container())
+	var containers := get_selected_nodes().filter(func(n): return n.is_container() and not n.is_instance() and not document.is_inside_instance(n.id))
 	if containers.is_empty():
 		return
 	var before := capture()
@@ -1137,10 +1206,11 @@ func move_layers(ids: Array, parent_id: String, anchor_id := "", above := true, 
 func move_layers_live(ids: Array, parent_id: String, anchor_id := "", above := true) -> Array:
 	if parent_id != "":
 		var parent := document.get_node_by_id(parent_id)
-		if parent == null or not parent.is_container():
+		if parent == null or not parent.is_container() or parent.is_instance() or document.is_inside_instance(parent_id):
 			return []
 	var roots := ids.filter(func(id):
 		return document.has_node_id(id) and id != parent_id and id != anchor_id \
+			and not document.is_inside_instance(id) and not _nests_in_own_component(id, parent_id) \
 			and not document.is_ancestor_of(id, parent_id) \
 			and not document.get_ancestors(id).any(func(a): return ids.has(a.id)))
 	if roots.is_empty():
@@ -1233,7 +1303,7 @@ func add_auto_layout() -> void:
 		frame.apply_dict(props, false)
 		# Sorted before wrapping, since the new layout moves them.
 		var sorted := AutoLayout.sort_along(nodes, frame.is_horizontal_layout())
-		_wrap_selection(frame, "", false)
+		_wrap_nodes(frame, nodes)
 		_sort_flow(frame.id, sorted)
 	commit_structure("Add auto layout", before)
 	set_selection([frame.id])
@@ -1545,7 +1615,7 @@ func paste() -> void:
 		return
 	var target := ""
 	var selected := get_selected_nodes()
-	if selected.size() == 1 and selected[0].is_frame():
+	if selected.size() == 1 and selected[0].is_frame() and not selected[0].is_instance() and not document.is_inside_instance(selected[0].id):
 		target = selected[0].id
 	var ids := {}
 	for item in items:
@@ -1554,14 +1624,19 @@ func paste() -> void:
 	var roots := []
 	# Copies remember their original container; resolve it per root.
 	var copies := _copy_dicts(items, "", Vector2.ZERO)
+	_keep_cut_component_ids(copies)
+	link_component_copies(copies)
+	document.begin_batch()
 	for i in copies.size():
 		var node: DesignNode = copies[i]
 		var original_parent := str(items[i].get("parent_id", ""))
 		if not ids.has(original_parent):
 			var parent := document.get_node_by_id(original_parent)
-			node.parent_id = target if target != "" else (original_parent if parent and parent.is_container() else "")
+			var usable := parent != null and parent.is_container() and not parent.is_instance() and not document.is_inside_instance(original_parent)
+			node.parent_id = target if target != "" else (original_parent if usable else "")
 			roots.append(node.id)
 		document.add_node(node)
+	document.end_batch()
 	_normalize_order()
 	commit_structure("Paste", before)
 	set_selection(roots)
@@ -1658,3 +1733,321 @@ func clipboard_has_layers() -> bool:
 		return _clipboard != ""
 	var text := DisplayServer.clipboard_get()
 	return text.contains(CLIPBOARD_FORMAT)
+
+
+# --- Components -----------------------------------------------------------------
+
+## True when the selection can become a component: nothing in it is inside an
+## instance or a component already, and it holds no main component.
+func can_create_component() -> bool:
+	var nodes := get_selected_nodes()
+	if nodes.is_empty():
+		return false
+	for node in nodes:
+		if node.is_component() or document.is_inside_instance(node.id):
+			return false
+		if document.get_ancestors(node.id).any(func(a): return a.is_component()):
+			return false
+		for each in document.get_descendant_ids(node.id):
+			if document.get_node_by_id(each).is_component():
+				return false
+	return true
+
+
+## Ctrl+Alt+K: turns the selection into one main component. A single frame
+## becomes the component itself, a group is replaced by a component holding
+## its layers, and anything else is wrapped in a new component that fits it.
+func create_component() -> void:
+	if not can_create_component():
+		return
+	var before := capture()
+	var id := _make_component(get_selected_nodes())
+	commit_structure("Create component", before)
+	set_selection([id])
+
+
+## Makes each selected layer its own main component.
+func create_multiple_components() -> void:
+	if not can_create_component():
+		return
+	var before := capture()
+	var ids := []
+	for node in get_selected_nodes():
+		ids.append(_make_component([node]))
+	commit_structure("Create components", before)
+	set_selection(ids)
+
+
+## Live: makes a component from `nodes` and returns its id.
+func _make_component(nodes: Array) -> String:
+	if nodes.size() == 1 and nodes[0].is_frame() and not nodes[0].is_instance():
+		document.set_node_props(nodes[0].id, {"component_role": DesignNode.ROLE_COMPONENT})
+		return nodes[0].id
+	var comp := DesignNode.create(DesignNode.TYPE_FRAME)
+	comp.component_role = DesignNode.ROLE_COMPONENT
+	comp.fill = Color(1, 1, 1, 0)
+	comp.clip_content = false
+	var bounds := Rect2()
+	for i in nodes.size():
+		bounds = nodes[i].get_bounds() if i == 0 else bounds.merge(nodes[i].get_bounds())
+	comp.position = bounds.position
+	comp.size = bounds.size
+	if nodes.size() == 1 and nodes[0].is_group():
+		# A group turns into a component that holds its layers.
+		var group: DesignNode = nodes[0]
+		comp.name = group.name
+		comp.parent_id = group.parent_id
+		document.add_node(comp, document.index_of(group.id) + 1)
+		for child in document.get_children(group.id):
+			document.set_node_props(child.id, {"parent_id": comp.id})
+		document.remove_node(group.id)
+		_normalize_order()
+		return comp.id
+	comp.name = nodes[0].name if nodes.size() == 1 else _next_component_name()
+	_wrap_nodes(comp, nodes)
+	return comp.id
+
+
+func _next_component_name() -> String:
+	var highest := 0
+	for entry in document.get_components():
+		var n: String = entry["node"].name
+		if n.begins_with("Component ") and n.substr(10).is_valid_int():
+			highest = maxi(highest, n.substr(10).to_int())
+	return "Component %d" % (highest + 1)
+
+
+## The main component of an instance (or of the instance a layer is in), on
+## any page, or null.
+func get_main_component(node: DesignNode) -> DesignNode:
+	if node == null:
+		return null
+	if not node.is_instance():
+		node = document.get_instance_ancestor(node.id)
+		if node == null:
+			return null
+	var main := document.get_node_anywhere(node.component_id)
+	return main if main and main.is_component() else null
+
+
+## Places a new instance of `component_id` centred on `center`, inside
+## `parent_id` (a frame, or "" for the page), and selects it. Returns its id.
+func create_instance(component_id: String, center: Vector2, parent_id := "") -> String:
+	var main := document.get_node_anywhere(component_id)
+	if main == null or not main.is_component():
+		return ""
+	if parent_id != "" and (_nests_in_own_component_id(component_id, parent_id) or document.get_node_by_id(parent_id) == null):
+		parent_id = ""
+	var inst := DesignNode.from_dict(main.to_dict())
+	inst.id = DesignNode.generate_id()
+	inst.component_role = DesignNode.ROLE_INSTANCE
+	inst.component_id = component_id
+	inst.source_id = ""
+	inst.overrides = []
+	inst.rotation = 0.0
+	inst.flip_x = false
+	inst.flip_y = false
+	inst.visible = true
+	inst.locked = false
+	inst.export_settings = []
+	inst.parent_id = parent_id
+	inst.position = (center - inst.size * 0.5).round()
+	var before := capture()
+	document.add_node(inst)
+	document.queue_component_sync(component_id)
+	_normalize_order()
+	commit_structure("Create instance", before)
+	set_selection([inst.id])
+	return inst.id
+
+
+## True when moving `id` into `parent_id` would put an instance inside its
+## own main component.
+func _nests_in_own_component(id: String, parent_id: String) -> bool:
+	if parent_id == "":
+		return false
+	var ids := [id] + document.get_descendant_ids(id)
+	for each in ids:
+		var n := document.get_node_by_id(each)
+		if n and n.is_instance() and _nests_in_own_component_id(n.component_id, parent_id):
+			return true
+	return false
+
+
+func _nests_in_own_component_id(component_id: String, parent_id: String) -> bool:
+	return parent_id == component_id or document.is_ancestor_of(component_id, parent_id)
+
+
+## Ctrl+Alt+B: turns the selected instances into plain frames that no longer
+## follow their main component. Instances nested inside stay instances.
+func detach_selected() -> void:
+	var targets := get_selected_nodes().filter(func(n): return n.is_instance() and not document.is_inside_instance(n.id))
+	if targets.is_empty():
+		return
+	var before := capture()
+	var nested := []
+	for inst in targets:
+		var inside := document.get_descendant_ids(inst.id)
+		document.set_node_props(inst.id, {"component_role": "", "component_id": "", "overrides": []})
+		for each in inside:
+			var node := document.get_node_by_id(each)
+			var owner := document.get_instance_ancestor(each)
+			if owner == null or not inside.has(owner.id):
+				var props := {"source_id": ""}
+				if not node.is_instance():
+					props["overrides"] = []
+				else:
+					nested.append(node.component_id)
+				document.set_node_props(each, props)
+			else:
+				document.set_node_props(each, {"source_id": _resolve_source(node.source_id, owner.component_id)})
+	for cid in nested:
+		document.queue_component_sync(cid)
+	commit_structure("Detach instance", before)
+	set_selection(targets.map(func(n): return n.id))
+
+
+## Follows a chain of source ids (a layer copied from a layer that is itself
+## a copy) until it reaches a layer inside component `component_id`.
+func _resolve_source(source: String, component_id: String) -> String:
+	var current := source
+	var guard := 0
+	while current != "" and guard < 64:
+		var page := document.find_page_of(current)
+		if page == null:
+			break
+		if current == component_id or document.with_page(page, func(): return document.is_ancestor_of(component_id, current)):
+			return current
+		current = page.by_id[current].source_id
+		guard += 1
+	return source
+
+
+## True when the instance `id` (or any layer inside it) has overrides.
+func has_overrides(id: String) -> bool:
+	var node := document.get_node_by_id(id)
+	if node == null:
+		return false
+	for each in [id] + document.get_descendant_ids(id):
+		if not document.get_node_by_id(each).overrides.is_empty():
+			return true
+	return false
+
+
+## Drops the overrides of the selected instances (with everything inside
+## them) or of selected layers inside instances, so they match their main
+## component again.
+func reset_selected_overrides() -> void:
+	var nodes := get_selected_nodes().filter(func(n): return n.is_instance() or document.is_inside_instance(n.id))
+	if nodes.is_empty():
+		return
+	var before := capture()
+	var sync := []
+	for node in nodes:
+		for each in [node.id] + document.get_descendant_ids(node.id):
+			if not document.get_node_by_id(each).overrides.is_empty():
+				document.set_node_props(each, {"overrides": []})
+		# The outermost instance decides what the layers are synced from.
+		var outer: DesignNode = node if node.is_instance() else null
+		for a in document.get_ancestors(node.id):
+			if a.is_instance():
+				outer = a
+		if outer and not sync.has(outer.component_id):
+			sync.append(outer.component_id)
+	for cid in sync:
+		document.queue_component_sync(cid)
+	commit_structure("Reset all changes", before)
+
+
+## Selects the main component of the selected instance, opening its page.
+## Returns false when there is none to go to.
+func go_to_main_component() -> bool:
+	var nodes := get_selected_nodes()
+	if nodes.size() != 1:
+		return false
+	var main := get_main_component(nodes[0])
+	if main == null:
+		return false
+	var page := document.find_page_of(main.id)
+	switch_page(page.id)
+	set_selection([main.id])
+	return true
+
+
+## After copying layers (with _copy_dicts, which records the id each copy was
+## made from): copies of main components become instances of them, and the
+## layers inside instances point at the right main-component layers. Copied
+## layers that left their instance stop pointing at anything.
+func link_component_copies(copies: Array) -> void:
+	var by_new := {}
+	for c in copies:
+		by_new[c.id] = c
+	var fresh := {}
+	for c in copies:
+		var old := str(c.get_meta("copied_from", ""))
+		var original := document.get_node_anywhere(old)
+		if c.is_component() and original != null and original.is_component():
+			c.component_role = DesignNode.ROLE_INSTANCE
+			c.component_id = old
+			c.source_id = ""
+			c.overrides = []
+			fresh[c.id] = true
+	for c in copies:
+		# Nearest copied ancestor that is a new instance or any instance.
+		var under_fresh := false
+		var owner: DesignNode = null
+		var p: DesignNode = by_new.get(c.parent_id)
+		var guard := 0
+		while p != null and guard < 1000:
+			if fresh.has(p.id):
+				under_fresh = true
+				break
+			if p.is_instance() and owner == null:
+				owner = p
+			p = by_new.get(p.parent_id)
+			guard += 1
+		if under_fresh:
+			c.source_id = str(c.get_meta("copied_from", ""))
+			c.overrides = []
+		elif owner != null and not fresh.has(c.id):
+			c.source_id = _resolve_source(c.source_id, owner.component_id)
+		elif not fresh.has(c.id):
+			c.source_id = ""
+			if not c.is_instance():
+				c.overrides = []
+
+
+## Pasting a main component whose original is gone (cut and paste) keeps its
+## ids, so instances of it keep following it.
+func _keep_cut_component_ids(copies: Array) -> void:
+	var rename := {}
+	var by_new := {}
+	for c in copies:
+		by_new[c.id] = c
+	for c in copies:
+		var old := str(c.get_meta("copied_from", ""))
+		if not c.is_component() or old == "" or document.get_node_anywhere(old) != null:
+			continue
+		rename[c.id] = old
+	if rename.is_empty():
+		return
+	# Layers inside a kept component keep their ids too, where they are free.
+	for c in copies:
+		if rename.has(c.id):
+			continue
+		var p: DesignNode = by_new.get(c.parent_id)
+		var guard := 0
+		while p != null and guard < 1000:
+			if rename.has(p.id):
+				var old := str(c.get_meta("copied_from", ""))
+				if old != "" and document.get_node_anywhere(old) == null:
+					rename[c.id] = old
+				break
+			p = by_new.get(p.parent_id)
+			guard += 1
+	for c in copies:
+		if rename.has(c.parent_id):
+			c.parent_id = rename[c.parent_id]
+	for c in copies:
+		if rename.has(c.id):
+			c.id = rename[c.id]

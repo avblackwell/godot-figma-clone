@@ -48,6 +48,7 @@ func run_unit() -> void:
 	_test_document_layout()
 	_test_nested_layout()
 	_test_serialization()
+	_test_components()
 
 
 func _test_compute() -> void:
@@ -447,3 +448,29 @@ func run_ui() -> void:
 	check_eq(r0.position.x, x_before, "Ctrl-resize ignores constraints")
 	main.queue_free()
 	await t.process_frame
+
+
+func _test_components() -> void:
+	var s := AppState.new()
+	t.root.add_child(s)
+	var doc := s.document
+	var added := _add(s, [_node("rect", 0, 0, 40, 20), _node("rect", 60, 0, 40, 30)])
+	s.set_selection(added.map(func(n): return n.id))
+	s.add_auto_layout()
+	var frame := doc.get_node_by_id(s.selection[0])
+	s.create_component()
+	var comp := doc.get_node_by_id(s.selection[0])
+	check(comp.has_auto_layout(), "an auto layout frame becomes a component with its layout")
+	var inst := doc.get_node_by_id(s.create_instance(comp.id, Vector2(500, 500)))
+	check(inst.has_auto_layout(), "instances share the auto layout")
+	var kids := doc.get_flow_children(inst)
+	check_eq(kids.size(), 2, "instance children are in its flow")
+	if kids.size() == 2:
+		check_eq(kids[1].position - inst.position, Vector2(60, 0), "instance children laid out like the main")
+	s.set_selection([comp.id])
+	s.set_layout_props({"layout_gap": 4}, "Gap")
+	kids = doc.get_flow_children(inst)
+	if kids.size() == 2:
+		check_eq(kids[1].position - inst.position, Vector2(44, 0), "a new gap on the main reaches the instance")
+	check_eq(inst.size, comp.size, "instance hugs like the main")
+	s.free()
