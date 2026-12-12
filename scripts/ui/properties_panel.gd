@@ -64,6 +64,8 @@ var _refresh_queued := false
 var _scrub_before := {}
 var _color_before := {}
 var _background_before := Color()
+## The Export section at the bottom of the panel (always shown).
+var export_section: ExportSection
 
 
 func setup(p_state: AppState) -> void:
@@ -80,6 +82,9 @@ func setup(p_state: AppState) -> void:
 
 	_build_page_section()
 	_build_selection_section()
+	export_section = ExportSection.new()
+	add_child(export_section)
+	export_section.setup(state)
 
 	state.selection_changed.connect(_queue_refresh)
 	state.document.changed.connect(_queue_refresh)

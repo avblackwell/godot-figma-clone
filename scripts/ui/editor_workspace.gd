@@ -6,6 +6,8 @@ extends Control
 
 ## The document name or unsaved-changes state changed.
 signal title_changed
+## The Export section asked to export these targets (see DesignExporter).
+signal export_requested(targets: Array)
 
 const RAIL_WIDTH := 48.0
 
@@ -373,6 +375,7 @@ func _build() -> void:
 	layers.setup(state)
 	pages.setup(state)
 	properties.setup(state)
+	properties.export_section.export_requested.connect(func(t): export_requested.emit(t))
 	properties.crop_requested.connect(canvas.begin_crop_edit)
 
 	_context_menu = Commands.make_menu([], _send)
@@ -392,7 +395,7 @@ func _header_margin() -> MarginContainer:
 func _main_menu() -> PopupMenu:
 	var menu := PopupMenu.new()
 	for entry in [
-		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "-", "close_tab", "quit"]],
+		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "export", "-", "close_tab", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_minimize", "toggle_ui"]],
 		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_bigger", "text_smaller"]],
@@ -449,7 +452,7 @@ func _build_file_header() -> Control:
 	_subtitle_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	titles.add_child(_subtitle_label)
 	title_button.add_child(titles)
-	var file_menu := Commands.make_menu(["new", "open", "-", "save", "save_as", "-", "close_tab"], _send)
+	var file_menu := Commands.make_menu(["new", "open", "-", "save", "save_as", "-", "export", "-", "close_tab"], _send)
 	title_button.add_child(file_menu)
 	title_button.pressed.connect(func(): _popup_below(file_menu, title_button))
 	row.add_child(title_button)

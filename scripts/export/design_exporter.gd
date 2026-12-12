@@ -1,0 +1,648 @@
+class_name DesignExporter
+extends RefCounted
+## Turns layers into PNG, JPG and SVG files.
+##
+## Every export goes through SVG: layers are written as SVG elements, and
+## bitmaps are rasterized from that SVG with Godot's built-in SVG renderer.
+## That keeps PNG and SVG output identical, needs no GPU (so it works in the
+## headless tests), and means a new layer type only has to describe itself in
+## SVG once, in node_to_svg(), and say how far it reaches in render_bounds().
+## A closed shape that provides DesignNode.get_outline() is already covered by
+## the generic path fallback.
+##
+## An export setting is a dictionary: {"scale": "2x", "suffix": "@2x",
+## "format": "PNG"}. Scale is "<n>x" (multiplier), "<n>w" (fixed width in
+## pixels) or "<n>h" (fixed height in pixels).
+
+const FORMAT_PNG := "PNG"
+const FORMAT_JPG := "JPG"
+const FORMAT_SVG := "SVG"
+const FORMATS := [FORMAT_PNG, FORMAT_JPG, FORMAT_SVG]
+const SCALE_PRESETS := ["0.5x", "0.75x", "1x", "1.5x", "2x", "3x", "4x", "512w", "512h"]
+const MIN_SCALE := 0.01
+const MAX_SCALE := 32.0
+## Largest bitmap side Godot's Image supports.
+const MAX_PIXELS := 16384
+const JPG_QUALITY := 0.92
+const PAGE_NAME := "Page 1"
+const INVALID_FILE_CHARS := ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"]
+
+
+# --- Settings ---------------------------------------------------------------
+
+static func make_setting(scale := "1x", suffix := "", format := FORMAT_PNG) -> Dictionary:
+	return {"scale": normalize_scale(scale), "suffix": suffix, "format": normalize_format(format)}
+
+
+## Cleans a list of settings read from a file or the clipboard.
+static func normalize_settings(raw: Variant) -> Array:
+	var out := []
+	if not (raw is Array):
+		return out
+	for item in raw:
+		if item is Dictionary:
+			out.append(make_setting(str(item.get("scale", "1x")), str(item.get("suffix", "")), str(item.get("format", FORMAT_PNG))))
+	return out
+
+
+## The setting the "+" button adds after `existing`: the first one is 1x PNG,
+## each next one goes up a whole step (2x, 3x…) with a matching suffix.
+static func next_setting(existing: Array) -> Dictionary:
+	if existing.is_empty():
+		return make_setting()
+	var last: Dictionary = existing[existing.size() - 1]
+	var parsed := parse_scale(last["scale"])
+	var n := 2
+	if parsed["mode"] == "x":
+		n = maxi(1, floori(parsed["value"])) + 1
+	return make_setting("%dx" % n, "@%dx" % n, last["format"])
+
+
+## {"mode": "x" | "w" | "h", "value": float}, or {} if `text` is not a scale.
+static func parse_scale(text: String) -> Dictionary:
+	var t := text.strip_edges().to_lower().replace(" ", "")
+	var mode := "x"
+	if t.ends_with("x") or t.ends_with("w") or t.ends_with("h"):
+		mode = t.right(1)
+		t = t.left(-1)
+	if not t.is_valid_float():
+		return {}
+	var v := t.to_float()
+	if v <= 0.0:
+		return {}
+	if mode == "x":
+		v = clampf(v, MIN_SCALE, MAX_SCALE)
+	else:
+		v = clampf(roundf(v), 1.0, MAX_PIXELS)
+	return {"mode": mode, "value": v}
+
+
+## "2" → "2x", "512W" → "512w"; anything unreadable becomes "1x".
+static func normalize_scale(text: String) -> String:
+	var p := parse_scale(text)
+	if p.is_empty():
+		return "1x"
+	return "%s%s" % [_num(p["value"]), p["mode"]]
+
+
+static func normalize_format(text: String) -> String:
+	var f := text.strip_edges().to_upper()
+	if f == "JPEG":
+		f = FORMAT_JPG
+	return f if FORMATS.has(f) else FORMAT_PNG
+
+
+static func extension(format: String) -> String:
+	return normalize_format(format).to_lower()
+
+
+## The multiplier a setting applies to content of `content_size`.
+static func scale_factor(scale: String, content_size: Vector2) -> float:
+	var p := parse_scale(scale)
+	if p.is_empty():
+		return 1.0
+	match p["mode"]:
+		"w":
+			return p["value"] / content_size.x if content_size.x > 0.0 else 1.0
+		"h":
+			return p["value"] / content_size.y if content_size.y > 0.0 else 1.0
+	return p["value"]
+
+
+static func sanitize_file_name(name: String) -> String:
+	var out := name.strip_edges()
+	for c in INVALID_FILE_CHARS:
+		out = out.replace(c, "_")
+	return out if out != "" else "Untitled"
+
+
+# --- Targets ----------------------------------------------------------------
+
+## One thing to export: a layer with everything inside it, or a whole page.
+## {"id", "document", "name", "roots", "child_map", "bounds", "background",
+## "settings"}:
+## `roots` are drawn back to front with their descendants from `child_map`
+## (parent id -> children, as DesignDocument.get_child_map() returns). The
+## page's id is "".
+static func layer_target(document: DesignDocument, node: DesignNode, settings: Array = []) -> Dictionary:
+	var child_map := document.get_child_map()
+	return {
+		"id": node.id,
+		"document": document,
+		"name": node.name if node.name != "" else DesignNode.type_label(node.type),
+		"roots": [node],
+		"child_map": child_map,
+		"bounds": render_bounds(node, child_map),
+		"background": Color(0, 0, 0, 0),
+		"settings": settings if not settings.is_empty() else node.export_settings,
+	}
+
+
+static func page_target(document: DesignDocument, settings: Array = []) -> Dictionary:
+	var child_map := document.get_child_map()
+	var roots: Array = child_map[""]
+	var page_name := document.current_page.name if document.current_page else PAGE_NAME
+	return {
+		"id": "",
+		"document": document,
+		"name": page_name if page_name != "" else PAGE_NAME,
+		"roots": roots,
+		"child_map": child_map,
+		"bounds": content_bounds(roots, child_map),
+		"background": document.background,
+		"settings": settings if not settings.is_empty() else document.export_settings,
+	}
+
+
+## The area a layer paints, including strokes and (for groups and frames that
+## do not clip) its children, in document coordinates.
+static func render_bounds(node: DesignNode, child_map := {}) -> Rect2:
+	var half := node.stroke_width * 0.5 if node.stroke.a > 0.0 and node.stroke_width > 0.0 else 0.0
+	match node.type:
+		DesignNode.TYPE_GROUP:
+			var kids := content_bounds(child_map.get(node.id, []), child_map)
+			return kids if kids.has_area() else node.get_bounds()
+		DesignNode.TYPE_FRAME:
+			var own := node.get_bounds().grow(half)
+			if node.clip_content:
+				return own
+			var kids := content_bounds(child_map.get(node.id, []), child_map)
+			return own.merge(kids) if kids.has_area() else own
+		DesignNode.TYPE_LINE:
+			var a := node.position
+			var b := node.get_end()
+			var dir := (b - a).normalized()
+			var n := Vector2(-dir.y, dir.x) * half if dir != Vector2.ZERO else Vector2.ZERO
+			var r := Rect2(a + n, Vector2.ZERO).expand(a - n).expand(b + n).expand(b - n)
+			if node.start_cap != DesignNode.CAP_NONE or node.end_cap != DesignNode.CAP_NONE:
+				var geo := node.get_line_geometry()
+				for shape in geo["strokes"] + geo["fills"] + [geo["shaft"]]:
+					for p in shape:
+						r = r.expand(p - Vector2(half, half)).expand(p + Vector2(half, half))
+			return r
+		DesignNode.TYPE_RECT, DesignNode.TYPE_ELLIPSE, DesignNode.TYPE_TEXT:
+			return node.get_bounds().grow(half)
+	var pts := node.get_outline()
+	if pts.is_empty():
+		return node.get_bounds().grow(half)
+	var out := Rect2(pts[0], Vector2.ZERO)
+	for p in pts:
+		out = out.expand(p)
+	return out.grow(half)
+
+
+## Union of the render bounds of the visible layers in `nodes`.
+static func content_bounds(nodes: Array, child_map := {}) -> Rect2:
+	var has_any := false
+	var out := Rect2()
+	for node in nodes:
+		if not node.visible:
+			continue
+		var r := render_bounds(node, child_map)
+		out = r if not has_any else out.merge(r)
+		has_any = true
+	return out
+
+
+## Files for `targets`: [{"file_name", "format", "data": PackedByteArray}].
+## File names are made unique by adding " 2", " 3"… before the extension.
+static func build_files(targets: Array) -> Array:
+	var files := []
+	var used := {}
+	for target in targets:
+		for setting in target["settings"]:
+			var format: String = normalize_format(setting.get("format", FORMAT_PNG))
+			var base := sanitize_file_name(str(target["name"]) + str(setting.get("suffix", "")))
+			var file_name := "%s.%s" % [base, extension(format)]
+			var n := 2
+			while used.has(file_name.to_lower()):
+				file_name = "%s %d.%s" % [base, n, extension(format)]
+				n += 1
+			used[file_name.to_lower()] = true
+			files.append({"file_name": file_name, "format": format, "data": render(target, setting)})
+	return files
+
+
+static func render(target: Dictionary, setting: Dictionary) -> PackedByteArray:
+	var bounds: Rect2 = target["bounds"]
+	var scale := scale_factor(str(setting.get("scale", "1x")), bounds.size)
+	var format := normalize_format(str(setting.get("format", FORMAT_PNG)))
+	if format == FORMAT_SVG:
+		return to_svg(target, scale).to_utf8_buffer()
+	var background: Color = target["background"]
+	if format == FORMAT_JPG and background.a < 1.0:
+		# JPG has no transparency; composite onto white like other tools do.
+		background = Color.WHITE.blend(background)
+	var img := render_image(target, scale, background)
+	if img == null:
+		return PackedByteArray()
+	return img.save_jpg_to_buffer(JPG_QUALITY) if format == FORMAT_JPG else img.save_png_to_buffer()
+
+
+# --- Raster -----------------------------------------------------------------
+
+## Pixel size of `bounds` at `scale` (at least 1x1, at most MAX_PIXELS).
+static func pixel_size(bounds: Rect2, scale: float) -> Vector2i:
+	var s := bounds.size * scale
+	return Vector2i(clampi(ceili(s.x - 0.001), 1, MAX_PIXELS), clampi(ceili(s.y - 0.001), 1, MAX_PIXELS))
+
+
+## Rasterizes a target. `background` replaces the target's own background.
+static func render_image(target: Dictionary, scale: float, background := Color(0, 0, 0, 0)) -> Image:
+	var bounds: Rect2 = target["bounds"]
+	if bounds.size.x * scale > MAX_PIXELS or bounds.size.y * scale > MAX_PIXELS:
+		scale = minf(MAX_PIXELS / maxf(bounds.size.x, 0.001), MAX_PIXELS / maxf(bounds.size.y, 0.001))
+	var px := pixel_size(bounds, scale)
+	# The view box covers exactly the pixel grid so the scale stays uniform.
+	var view := Rect2(bounds.position, Vector2(px) / scale)
+	var svg := _svg_document(target, view, Vector2(px), background)
+	var img := Image.new()
+	if img.load_svg_from_string(svg, 1.0) != OK:
+		push_error("Could not rasterize export")
+		return null
+	if img.get_size() != px:
+		img.resize(px.x, px.y, Image.INTERPOLATE_BILINEAR)
+	return img
+
+
+# --- SVG --------------------------------------------------------------------
+
+## A standalone SVG file for `target`, `scale` times its size in pixels.
+static func to_svg(target: Dictionary, scale := 1.0) -> String:
+	var bounds: Rect2 = target["bounds"]
+	return _svg_document(target, bounds, bounds.size * scale, target["background"])
+
+
+static func _svg_document(target: Dictionary, view: Rect2, out_size: Vector2, background: Color) -> String:
+	var lines := PackedStringArray()
+	lines.append('<svg xmlns="http://www.w3.org/2000/svg" width="%s" height="%s" viewBox="0 0 %s %s" fill="none">' % [
+		_num(out_size.x), _num(out_size.y), _num(view.size.x), _num(view.size.y)])
+	if background.a > 0.0:
+		lines.append('<rect width="%s" height="%s" fill="%s"%s/>' % [
+			_num(view.size.x), _num(view.size.y), _hex(background), _opacity_attr("fill-opacity", background.a)])
+	# Layers are written in document coordinates inside one translation.
+	var shifted := not view.position.is_zero_approx()
+	if shifted:
+		lines.append('<g transform="translate(%s %s)">' % [_num(-view.position.x), _num(-view.position.y)])
+	var ctx := {"clip": 0, "document": target.get("document"), "images": {}}
+	for node in target["roots"]:
+		_emit_tree(node, target["child_map"], lines, ctx)
+	if shifted:
+		lines.append("</g>")
+	lines.append("</svg>")
+	return "\n".join(lines) + "\n"
+
+
+## Writes a layer and its children. Groups become <g>, frames draw their fill,
+## then their (optionally clipped) children, then their stroke on top.
+static func _emit_tree(node: DesignNode, child_map: Dictionary, out: PackedStringArray, ctx: Dictionary) -> void:
+	if not node.visible:
+		return
+	if not node.is_container():
+		var el := node_to_svg(node, ctx)
+		if el != "":
+			out.append(el)
+		return
+	var wrap := node.opacity < 0.9995
+	if wrap:
+		out.append('<g%s>' % _opacity_attr("opacity", node.opacity))
+	if node.is_frame():
+		var fill := _shape_svg(node, ctx, true, false, false)
+		if fill != "":
+			out.append(fill)
+	var kids: Array = child_map.get(node.id, [])
+	var clipped := node.is_frame() and node.clip_content and not kids.is_empty()
+	if clipped:
+		var clip_id := _next_id(ctx, "clip")
+		out.append('<clipPath id="%s">%s%s/></clipPath>' % [clip_id, _geometry(node), _transform_attr(node)])
+		out.append('<g clip-path="url(#%s)">' % clip_id)
+	for child in kids:
+		_emit_tree(child, child_map, out, ctx)
+	if clipped:
+		out.append("</g>")
+	if node.is_frame():
+		var stroke := _shape_svg(node, ctx, false, true, false)
+		if stroke != "":
+			out.append(stroke)
+	if wrap:
+		out.append("</g>")
+
+
+## One layer (without children) as SVG in document coordinates. A new layer
+## type that is a closed shape is covered by _geometry()'s outline fallback;
+## add a branch here (and in _geometry() or render_bounds()) for anything
+## else.
+static func node_to_svg(node: DesignNode, ctx := {}) -> String:
+	match node.type:
+		DesignNode.TYPE_LINE:
+			return _line_svg(node)
+		DesignNode.TYPE_TEXT:
+			return _text_svg(node)
+		DesignNode.TYPE_GROUP:
+			return ""
+	return _shape_svg(node, ctx, true, true, true)
+
+
+## A closed shape with its fill (colour or image) and stroke. Opacity is left
+## out for frames, whose opacity wraps their children too.
+static func _shape_svg(node: DesignNode, ctx: Dictionary, with_fill: bool, with_stroke: bool, with_opacity: bool) -> String:
+	var geom := _geometry(node)
+	if geom == "":
+		return ""
+	var xf := _transform_attr(node)
+	var extra := ""
+	if node.is_vector() and node.stroke.a > 0.0 and node.stroke_width > 0.0:
+		extra = ' stroke-linecap="round" stroke-linejoin="round"'
+	if with_fill and node.fill_image != "" and node.fill.a > 0.0:
+		var image := _image_fill_svg(node, ctx, geom, with_opacity)
+		var stroke := _paint_attrs(node, false, with_stroke, with_opacity)
+		if stroke == "":
+			return image
+		return image + "\n" + geom + stroke + extra + xf + "/>"
+	var paint := _paint_attrs(node, with_fill, with_stroke, with_opacity)
+	if paint == "":
+		return ""
+	return geom + paint + extra + xf + "/>"
+
+
+## The unrotated shape as an unclosed SVG element (no paint, no transform),
+## or "" when it has no area to draw.
+static func _geometry(node: DesignNode) -> String:
+	var r := node.get_rect()
+	match node.type:
+		DesignNode.TYPE_RECT, DesignNode.TYPE_FRAME:
+			if r.size.x <= 0.0 or r.size.y <= 0.0:
+				return ""
+			var radius := minf(node.corner_radius, minf(r.size.x, r.size.y) * 0.5)
+			var rx := ' rx="%s"' % _num(radius) if radius > 0.0 else ""
+			return '<rect x="%s" y="%s" width="%s" height="%s"%s' % [_num(r.position.x), _num(r.position.y), _num(r.size.x), _num(r.size.y), rx]
+		DesignNode.TYPE_ELLIPSE:
+			if r.size.x <= 0.0 or r.size.y <= 0.0:
+				return ""
+			var c := r.get_center()
+			return '<ellipse cx="%s" cy="%s" rx="%s" ry="%s"' % [_num(c.x), _num(c.y), _num(r.size.x * 0.5), _num(r.size.y * 0.5)]
+		DesignNode.TYPE_VECTOR:
+			var pts := node.get_path_world_points()
+			if pts.size() < 2:
+				return ""
+			var d := "M%s %s" % [_num(pts[0].x), _num(pts[0].y)]
+			for i in PathGeometry.segment_count(pts.size(), node.path_closed):
+				var seg := PathGeometry.segment(pts, node.path_in, node.path_out, i)
+				var end: Vector2 = seg[3]
+				if PathGeometry.is_straight(seg):
+					d += " L%s %s" % [_num(end.x), _num(end.y)]
+				else:
+					d += " C%s %s %s %s %s %s" % [_num(seg[1].x), _num(seg[1].y), _num(seg[2].x), _num(seg[2].y), _num(end.x), _num(end.y)]
+			if node.path_closed:
+				d += " Z"
+			return '<path d="%s" fill-rule="evenodd"' % d
+	# Polygons, stars and any other closed shape: the unrotated outline.
+	if r.size.x <= 0.0 and r.size.y <= 0.0:
+		return ""
+	var outline := node.get_local_outline()
+	if outline.size() < 3:
+		return ""
+	var parts := PackedStringArray()
+	for i in outline.size():
+		parts.append("%s%s %s" % ["M" if i == 0 else "L", _num(outline[i].x), _num(outline[i].y)])
+	return '<path d="%sZ"' % " ".join(parts)
+
+
+## A line with its caps: the shaft and open caps are stroked, closed caps are
+## filled with the stroke colour.
+static func _line_svg(node: DesignNode) -> String:
+	if node.stroke.a <= 0.0 or node.stroke_width <= 0.0:
+		return ""
+	var paint := _paint_attrs(node, false, true, false)
+	var has_caps := node.start_cap != DesignNode.CAP_NONE or node.end_cap != DesignNode.CAP_NONE
+	if not has_caps:
+		var a := node.position
+		var b := node.get_end()
+		return '<line x1="%s" y1="%s" x2="%s" y2="%s"%s%s/>' % [_num(a.x), _num(a.y), _num(b.x), _num(b.y), paint, _opacity_attr("opacity", node.opacity)]
+	var geo := node.get_line_geometry()
+	var out := PackedStringArray()
+	out.append("<g%s>" % _opacity_attr("opacity", node.opacity))
+	var shaft: PackedVector2Array = geo["shaft"]
+	out.append('<line x1="%s" y1="%s" x2="%s" y2="%s"%s/>' % [_num(shaft[0].x), _num(shaft[0].y), _num(shaft[1].x), _num(shaft[1].y), paint])
+	for line in geo["strokes"]:
+		out.append('<polyline points="%s"%s stroke-linejoin="round"/>' % [_points(line), paint])
+	for poly in geo["fills"]:
+		out.append('<polygon points="%s" fill="%s"%s/>' % [_points(poly), _hex(node.stroke), _opacity_attr("fill-opacity", node.stroke.a)])
+	out.append("</g>")
+	return "\n".join(out)
+
+
+## An image fill: the image (or a tile pattern) clipped to the shape, laid
+## out in the layer's unrotated box and turned with the layer.
+static func _image_fill_svg(node: DesignNode, ctx: Dictionary, geom: String, with_opacity: bool) -> String:
+	var alpha := node.fill.a * (node.opacity if with_opacity else 1.0)
+	var doc: DesignDocument = ctx.get("document")
+	var href := _image_href(doc, node.fill_image, ctx)
+	if href == "":
+		# Missing image: a neutral placeholder, as on the canvas.
+		return geom + ' fill="#D9D9D9"%s%s/>' % [_opacity_attr("fill-opacity", alpha), _transform_attr(node)]
+	var shown := ImagePaint.image_rect(node.get_rect(), doc.get_image_size(node.fill_image), node.image_mode, node.image_rotation, node.image_scale, node.image_crop)
+	var clip_id := _next_id(ctx, "clip")
+	var out := PackedStringArray()
+	out.append('<clipPath id="%s">%s/></clipPath>' % [clip_id, geom])
+	out.append('<g%s>' % _transform_attr(node))
+	out.append('<g clip-path="url(#%s)"%s>' % [clip_id, _opacity_attr("opacity", alpha)])
+	var rot := posmod(node.image_rotation, 360)
+	if node.image_mode == ImagePaint.MODE_TILE:
+		var pattern_id := _next_id(ctx, "tile")
+		out.append('<pattern id="%s" patternUnits="userSpaceOnUse" x="%s" y="%s" width="%s" height="%s">%s</pattern>' % [
+			pattern_id, _num(shown.position.x), _num(shown.position.y), _num(shown.size.x), _num(shown.size.y),
+			_image_element(href, Rect2(Vector2.ZERO, shown.size), rot)])
+		var r := node.get_rect()
+		out.append('<rect x="%s" y="%s" width="%s" height="%s" fill="url(#%s)"/>' % [_num(r.position.x), _num(r.position.y), _num(r.size.x), _num(r.size.y), pattern_id])
+	else:
+		out.append(_image_element(href, shown, rot))
+	out.append("</g>")
+	out.append("</g>")
+	return "\n".join(out)
+
+
+## An <image> that covers `shown` after turning clockwise by `rot` degrees.
+static func _image_element(href: String, shown: Rect2, rot: int) -> String:
+	var sz := ImagePaint.rotated_size(shown.size, rot)
+	var c := shown.get_center()
+	var turn := " rotate(%d)" % rot if rot != 0 else ""
+	return '<image href="%s" x="%s" y="%s" width="%s" height="%s" preserveAspectRatio="none" transform="translate(%s %s)%s"/>' % [
+		href, _num(-sz.x * 0.5), _num(-sz.y * 0.5), _num(sz.x), _num(sz.y), _num(c.x), _num(c.y), turn]
+
+
+## A data: URL for a stored image (PNG and JPEG as they are, other formats
+## converted to PNG), cached per export. "" if the image is missing.
+static func _image_href(doc: DesignDocument, key: String, ctx: Dictionary) -> String:
+	if doc == null or not doc.has_image(key):
+		return ""
+	var cache: Dictionary = ctx.get("images", {})
+	if cache.has(key):
+		return cache[key]
+	var bytes: PackedByteArray = doc.images[key]
+	var mime := ""
+	if bytes.size() > 4 and bytes[0] == 0x89 and bytes[1] == 0x50:
+		mime = "image/png"
+	elif bytes.size() > 2 and bytes[0] == 0xFF and bytes[1] == 0xD8:
+		mime = "image/jpeg"
+	else:
+		var img := ImagePaint.decode(bytes)
+		if img == null:
+			return ""
+		bytes = img.save_png_to_buffer()
+		mime = "image/png"
+	var href := "data:%s;base64,%s" % [mime, Marshalls.raw_to_base64(bytes)]
+	cache[key] = href
+	ctx["images"] = cache
+	return href
+
+
+static func _next_id(ctx: Dictionary, prefix: String) -> String:
+	ctx[prefix] = int(ctx.get(prefix, 0)) + 1
+	return "%s%d" % [prefix, ctx[prefix]]
+
+
+static func _points(pts: PackedVector2Array) -> String:
+	var parts := PackedStringArray()
+	for p in pts:
+		parts.append("%s,%s" % [_num(p.x), _num(p.y)])
+	return " ".join(parts)
+
+
+## Text as glyph outlines, so it looks the same everywhere (including Godot's
+## own SVG rasterizer, which does not draw <text>). Glyphs are placed exactly
+## where the text layout puts them on the canvas.
+static func _text_svg(node: DesignNode) -> String:
+	if node.text == "" or node.fill.a <= 0.0:
+		return ""
+	var layout := node.get_text_layout()
+	var ts := TextServerManager.get_primary_interface()
+	var d := PackedStringArray()
+	for line in layout.lines:
+		var t: String = line["text"]
+		if t.strip_edges() == "":
+			continue
+		var origin := node.position + Vector2(float(line["x"]), float(line["baseline"]))
+		var carets: PackedFloat32Array = line["carets"]
+		var per_char: bool = layout.letter_spacing != 0.0 or line["justify"] or t.contains("\t")
+		if not per_char:
+			_glyph_path(ts, layout.font, t, origin, layout.scale, d)
+			continue
+		for i in t.length():
+			var c := t[i]
+			if c != " " and c != "\t":
+				_glyph_path(ts, layout.font, c, origin + Vector2(carets[i], 0.0), layout.scale, d)
+	if d.is_empty():
+		return ""
+	return '<path d="%s" fill="%s"%s%s%s/>' % [" ".join(d), _hex(node.fill), _opacity_attr("fill-opacity", node.fill.a),
+		_opacity_attr("opacity", node.opacity), _transform_attr(node)]
+
+
+## Appends the outlines of `text` shaped with `font` at FontLibrary.REF_SIZE,
+## scaled by `k` and placed with its baseline starting at `origin`.
+static func _glyph_path(ts: TextServer, font: Font, text: String, origin: Vector2, k: float, d: PackedStringArray) -> void:
+	var size := FontLibrary.REF_SIZE
+	var shaped := ts.create_shaped_text()
+	ts.shaped_text_add_string(shaped, text, font.get_rids(), size)
+	var pen := 0.0
+	for g in ts.shaped_text_get_glyphs(shaped):
+		var font_rid: RID = g["font_rid"]
+		if font_rid.is_valid():
+			var offset: Vector2 = g["offset"]
+			var at: Vector2 = origin + (Vector2(pen, 0.0) + offset) * k
+			var contours: Dictionary = ts.font_get_glyph_contours(font_rid, size, g["index"])
+			if not contours.is_empty():
+				_contours_to_path(contours["points"], contours["contours"], at, k, d)
+		pen += float(g["advance"]) * int(g.get("repeat", 1))
+	ts.free_rid(shaped)
+
+
+## Turns TextServer glyph contours (on-curve points, quadratic and cubic
+## control points) into SVG path commands.
+static func _contours_to_path(points: PackedVector3Array, ends: PackedInt32Array, at: Vector2, k: float, d: PackedStringArray) -> void:
+	var start := 0
+	for end in ends:
+		var pts := []
+		var tags := []
+		for i in range(start, end + 1):
+			pts.append(at + Vector2(points[i].x, points[i].y) * k)
+			tags.append(int(points[i].z))
+		start = end + 1
+		var n := pts.size()
+		if n < 2:
+			continue
+		# Start on an on-curve point (or between two quadratic controls).
+		var first := tags.find(TextServer.CONTOUR_CURVE_TAG_ON)
+		var begin: Vector2
+		if first < 0:
+			begin = (pts[0] + pts[1]) * 0.5
+			first = 0
+		else:
+			begin = pts[first]
+			first += 1
+		var cmd := "M%s %s" % [_num(begin.x), _num(begin.y)]
+		var i := 0
+		var count := n if tags.find(TextServer.CONTOUR_CURVE_TAG_ON) >= 0 else n
+		while i < count:
+			var idx := (first + i) % n
+			var p: Vector2 = pts[idx]
+			match tags[idx]:
+				TextServer.CONTOUR_CURVE_TAG_ON:
+					cmd += " L%s %s" % [_num(p.x), _num(p.y)]
+					i += 1
+				TextServer.CONTOUR_CURVE_TAG_OFF_CUBIC:
+					var c2: Vector2 = pts[(idx + 1) % n]
+					var e: Vector2 = pts[(idx + 2) % n] if i + 2 < count else begin
+					cmd += " C%s %s %s %s %s %s" % [_num(p.x), _num(p.y), _num(c2.x), _num(c2.y), _num(e.x), _num(e.y)]
+					i += 3
+				_:
+					var next_i := (idx + 1) % n
+					var e: Vector2
+					if i + 1 >= count:
+						e = begin
+					elif tags[next_i] == TextServer.CONTOUR_CURVE_TAG_ON:
+						e = pts[next_i]
+						i += 1
+					else:
+						e = (p + pts[next_i]) * 0.5
+					cmd += " Q%s %s %s %s" % [_num(p.x), _num(p.y), _num(e.x), _num(e.y)]
+					i += 1
+		d.append(cmd + " Z")
+
+
+static func _paint_attrs(node: DesignNode, with_fill := true, with_stroke := true, with_opacity := true) -> String:
+	var out := ""
+	if with_fill and node.fill.a > 0.0:
+		out += ' fill="%s"%s' % [_hex(node.fill), _opacity_attr("fill-opacity", node.fill.a)]
+	if with_stroke and node.stroke.a > 0.0 and node.stroke_width > 0.0:
+		out += ' stroke="%s"%s stroke-width="%s"' % [_hex(node.stroke), _opacity_attr("stroke-opacity", node.stroke.a), _num(node.stroke_width)]
+	if with_opacity and out != "":
+		out += _opacity_attr("opacity", node.opacity)
+	return out
+
+
+## The layer's rotation and flips, or "" when it has none.
+static func _transform_attr(node: DesignNode) -> String:
+	if not node.is_transformed():
+		return ""
+	var xf := node.get_transform()
+	return ' transform="matrix(%s %s %s %s %s %s)"' % [_num(xf.x.x), _num(xf.x.y), _num(xf.y.x), _num(xf.y.y), _num(xf.origin.x), _num(xf.origin.y)]
+
+
+static func _opacity_attr(attr: String, value: float) -> String:
+	return ' %s="%s"' % [attr, _num(value)] if value < 0.9995 else ""
+
+
+static func _hex(c: Color) -> String:
+	return "#" + c.to_html(false).to_upper()
+
+
+## Short number text: at most 3 decimals, no trailing zeros, no "-0".
+static func _num(v: float) -> String:
+	var r := snappedf(v, 0.001)
+	if is_zero_approx(r):
+		return "0"
+	var text := String.num(r, 3)
+	if text.contains("."):
+		text = text.rstrip("0").rstrip(".")
+	return text

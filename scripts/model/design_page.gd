@@ -9,6 +9,9 @@ var id := ""
 var name := ""
 var nodes: Array[DesignNode] = []
 var background := DesignDocument.DEFAULT_BACKGROUND
+## Export settings for the whole page (the Export section with nothing
+## selected). See DesignExporter.make_setting().
+var export_settings: Array = []
 ## id -> DesignNode for this page.
 var by_id := {}
 ## Last canvas view on this page. Editor state, not saved to the file.
@@ -32,6 +35,7 @@ func to_dict() -> Dictionary:
 		"id": id,
 		"name": name,
 		"background": background.to_html(true),
+		"exports": export_settings.duplicate(true),
 		"nodes": node_dicts,
 	}
 
@@ -46,6 +50,7 @@ static func from_dict(data: Dictionary, taken: Dictionary) -> DesignPage:
 		page.id = DesignNode.generate_id()
 	page.name = str(data.get("name", ""))
 	page.background = DesignNode.parse_color(data.get("background", ""), DesignDocument.DEFAULT_BACKGROUND)
+	page.export_settings = DesignExporter.normalize_settings(data.get("exports", []))
 	var raw: Variant = data.get("nodes", [])
 	var renamed := {}
 	if raw is Array:
@@ -74,6 +79,7 @@ static func from_dict(data: Dictionary, taken: Dictionary) -> DesignPage:
 func duplicate_page(new_name: String) -> DesignPage:
 	var copy := DesignPage.create(new_name)
 	copy.background = background
+	copy.export_settings = export_settings.duplicate(true)
 	var new_ids := {}
 	for node in nodes:
 		var n := node.clone_with_new_id()

@@ -132,6 +132,9 @@ var flip_y := false
 var parent_id := ""
 ## Frames only: hide the parts of children outside the frame.
 var clip_content := true
+## Export settings shown in the design panel's Export section. Each entry is a
+## dictionary as made by DesignExporter.make_setting().
+var export_settings: Array = []
 
 # Text layers only.
 var text := ""
@@ -717,6 +720,7 @@ func to_dict() -> Dictionary:
 		"flip_y": flip_y,
 		"parent_id": parent_id,
 		"clip_content": clip_content,
+		"exports": export_settings.duplicate(true),
 	}
 	if type == TYPE_VECTOR:
 		d["points"] = _path_to_array()
@@ -748,6 +752,8 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		type = str(data["type"])
 	if data.has("name"):
 		name = str(data["name"])
+	if data.has("exports"):
+		export_settings = DesignExporter.normalize_settings(data["exports"])
 	if data.has("x"):
 		position.x = float(data["x"])
 	if data.has("y"):

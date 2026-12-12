@@ -16,6 +16,7 @@ static func table() -> Dictionary:
 			"open": ["Open…", c | KEY_O],
 			"save": ["Save", c | KEY_S],
 			"save_as": ["Save as…", c | s | KEY_S],
+			"export": ["Export…", c | s | KEY_E],
 			"close_tab": ["Close tab", c | KEY_W],
 			"next_tab": ["Next tab", c | KEY_TAB],
 			"previous_tab": ["Previous tab", c | s | KEY_TAB],
@@ -147,6 +148,8 @@ static func for_event(k: InputEventKey) -> String:
 				return "save_as" if shift else "save"
 			KEY_O:
 				return "open"
+			KEY_E:
+				return "export" if shift else ""
 			KEY_N:
 				return "new"
 			KEY_W:

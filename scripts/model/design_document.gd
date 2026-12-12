@@ -19,6 +19,7 @@ signal node_removed(id: String)
 signal node_changed(id: String)
 signal order_changed
 signal background_changed
+signal export_settings_changed
 ## Pages were added, removed, renamed or reordered.
 signal pages_changed
 ## Another page became active. Followed by `reset` and `changed`, so views of
@@ -54,6 +55,12 @@ var background: Color:
 		return current_page.background
 	set(value):
 		current_page.background = value
+## Export settings of the active page.
+var export_settings: Array:
+	get:
+		return current_page.export_settings
+	set(value):
+		current_page.export_settings = value
 var _by_id: Dictionary:
 	get:
 		return current_page.by_id
@@ -296,6 +303,16 @@ func set_order(order: Array) -> void:
 	changed.emit()
 
 
+## Sets a page's export settings (the active page when `page_id` is "").
+func set_export_settings(settings: Array, page_id := "") -> void:
+	var page := current_page if page_id == "" else get_page(page_id)
+	if page == null:
+		return
+	page.export_settings = DesignExporter.normalize_settings(settings)
+	export_settings_changed.emit()
+	changed.emit()
+
+
 func set_background(color: Color) -> void:
 	background = color
 	background_changed.emit()
@@ -504,6 +521,7 @@ func load_dict(data: Variant) -> Error:
 	var raw: Variant = data.get("pages") if version >= 2 else [{
 		"name": PAGE_LABEL + " 1",
 		"background": data.get("background", ""),
+		"exports": data.get("exports", []),
 		"nodes": data.get("nodes", []),
 	}]
 	if not (raw is Array):
