@@ -17,6 +17,12 @@ signal tool_changed(tool: int)
 signal file_state_changed
 ## Point editing of a vector layer started, ended, or its selected points changed.
 signal path_edit_changed
+## Text editing on the canvas started or ended, or its caret, selection or
+## typing style changed.
+signal text_edit_changed
+
+## The text layer being edited on the canvas, if any (set by the canvas).
+var text_session: TextEditSession
 
 enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL, ARROW, POLYGON, STAR, IMAGE }
 
