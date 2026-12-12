@@ -20,6 +20,7 @@ var _status_label: Label
 var _zoom_button: Button
 var _move_button: ToolbarButton
 var _shape_button: ToolbarButton
+var _frame_button: ToolbarButton
 var _main_menu: PopupMenu
 var _zoom_menu: PopupMenu
 var _move_menu: PopupMenu
@@ -86,6 +87,12 @@ func _define_commands() -> void:
 		"send_to_back": ["Send to back", cmd | KEY_MASK_ALT | KEY_BRACKETLEFT],
 		"toggle_visible": ["Show/Hide", cmd | KEY_MASK_SHIFT | KEY_H],
 		"toggle_lock": ["Lock/Unlock", cmd | KEY_MASK_SHIFT | KEY_L],
+		"frame_selection": ["Frame selection", cmd | KEY_MASK_ALT | KEY_G],
+		"group": ["Group selection", cmd | KEY_G],
+		"ungroup": ["Ungroup", cmd | KEY_MASK_SHIFT | KEY_G],
+		"select_children": ["Select children", KEY_ENTER],
+		"select_parent": ["Select parent", KEY_MASK_SHIFT | KEY_ENTER],
+		"tool_frame": ["Frame", KEY_F],
 		"tool_move": ["Move", KEY_V],
 		"tool_hand": ["Hand tool", KEY_H],
 		"tool_rect": ["Rectangle", KEY_R],
@@ -128,10 +135,23 @@ func run_command(command: String) -> void:
 		"select_all":
 			state.select_all()
 		"deselect":
+			# Esc steps out: tool first, then out of containers, then clears.
 			if state.tool != AppState.Tool.MOVE:
 				state.set_tool(AppState.Tool.MOVE)
-			else:
+			elif not state.select_parent():
 				state.clear_selection()
+		"frame_selection":
+			state.frame_selected()
+		"group":
+			state.group_selected()
+		"ungroup":
+			state.ungroup_selected()
+		"select_children":
+			state.select_children()
+		"select_parent":
+			state.select_parent()
+		"tool_frame":
+			state.set_tool(AppState.Tool.FRAME)
 		"zoom_in":
 			canvas.zoom_in()
 		"zoom_out":
@@ -229,6 +249,8 @@ func handle_shortcut(event: InputEvent) -> bool:
 				command = "toggle_visible" if shift else ""
 			KEY_L:
 				command = "toggle_lock" if shift else ""
+			KEY_G:
+				command = "frame_selection" if alt else ("ungroup" if shift else "group")
 	else:
 		match k.keycode:
 			KEY_V:
@@ -241,6 +263,10 @@ func handle_shortcut(event: InputEvent) -> bool:
 				command = "tool_ellipse"
 			KEY_L:
 				command = "tool_line"
+			KEY_F, KEY_A:
+				command = "tool_frame"
+			KEY_ENTER, KEY_KP_ENTER:
+				command = "select_parent" if shift else "select_children"
 			KEY_DELETE, KEY_BACKSPACE:
 				command = "delete"
 			KEY_ESCAPE:
@@ -359,7 +385,7 @@ func _build_file_header() -> Control:
 		["File", ["new", "open", "-", "save", "save_as", "-", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "toggle_ui"]],
-		["Object", ["bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]],
+		["Object", ["frame_selection", "group", "ungroup", "-", "select_children", "select_parent", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]],
 	]:
 		var sub := _make_menu(entry[1])
 		_main_menu.add_submenu_node_item(entry[0], sub)
@@ -419,6 +445,10 @@ func _build_toolbar() -> PanelContainer:
 	move_more.add_child(_move_menu)
 	move_more.pressed.connect(func(): _popup_above(_move_menu, _move_button))
 
+	_frame_button = ToolbarButton.new("frame", "Frame (F)")
+	_frame_button.pressed.connect(func(): state.set_tool(AppState.Tool.FRAME))
+	row.add_child(_frame_button)
+
 	_shape_button = ToolbarButton.new("rect", "Rectangle (R)")
 	_shape_button.pressed.connect(func(): state.set_tool(state.last_shape_tool))
 	row.add_child(_shape_button)
@@ -459,7 +489,10 @@ func _show_context_menu(screen_position: Vector2) -> void:
 	_context_menu.clear()
 	var items := ["paste", "-", "select_all", "-", "zoom_fit"]
 	if not state.selection.is_empty():
-		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]
+		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "frame_selection", "group"]
+		if state.get_selected_nodes().any(func(n): return n.is_container()):
+			items.append("ungroup")
+		items += ["-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]
 	for c in items:
 		if c == "-":
 			_context_menu.add_separator()
@@ -478,7 +511,8 @@ func _update_tool_buttons() -> void:
 	var shape := state.last_shape_tool
 	_shape_button.icon_name = AppState.node_type_for_tool(shape)
 	_shape_button.tooltip_text = {AppState.Tool.RECT: "Rectangle (R)", AppState.Tool.ELLIPSE: "Ellipse (O)", AppState.Tool.LINE: "Line (L)"}[shape]
-	_shape_button.active = AppState.is_shape_tool(t)
+	_shape_button.active = t in [AppState.Tool.RECT, AppState.Tool.ELLIPSE, AppState.Tool.LINE]
+	_frame_button.active = t == AppState.Tool.FRAME
 
 
 func _update_zoom_label() -> void:
