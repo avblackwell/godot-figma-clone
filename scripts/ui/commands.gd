@@ -31,6 +31,7 @@ static func table() -> Dictionary:
 			"duplicate": ["Duplicate", c | KEY_D],
 			"delete": ["Delete", KEY_DELETE],
 			"select_all": ["Select all", c | KEY_A],
+			"rename": ["Rename selection", c | KEY_R],
 			"deselect": ["Select none", KEY_ESCAPE],
 			"find": ["Find layers…", c | KEY_F],
 			"quick_actions": ["Quick actions…", c | KEY_K],
@@ -86,6 +87,7 @@ static func table() -> Dictionary:
 			"align_bottom": ["Align bottom", a | KEY_S],
 			"tool_move": ["Move", KEY_V],
 			"tool_hand": ["Hand tool", KEY_H],
+			"tool_scale": ["Scale", KEY_K],
 			"tool_rect": ["Rectangle", KEY_R],
 			"tool_ellipse": ["Ellipse", KEY_O],
 			"tool_line": ["Line", KEY_L],
@@ -117,8 +119,22 @@ static func table() -> Dictionary:
 			"present": ["Present", c | a | KEY_ENTER],
 			"show_design": ["Show design panel", a | KEY_8],
 			"show_prototype": ["Show prototype panel", a | KEY_9],
+			"toggle_dev_mode": ["Dev Mode", s | KEY_D],
 		}
 	return _table
+
+
+## Commands that leave the document as it is, the only ones Dev Mode runs.
+const DEV_MODE_COMMANDS := ["new", "open", "save", "save_as", "export", "close_tab", "next_tab", "previous_tab",
+	"quit", "copy", "select_all", "deselect", "find", "quick_actions", "zoom_in", "zoom_out", "zoom_fit",
+	"zoom_selection", "zoom_50", "zoom_100", "zoom_200", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid",
+	"toggle_snap_pixel", "toggle_snap_objects", "toggle_minimize", "toggle_ui", "tool_move", "tool_hand",
+	"previous_page", "next_page", "select_children", "select_parent", "go_to_main", "assets", "present",
+	"toggle_dev_mode"]
+
+
+static func allowed_in_dev_mode(command: String) -> bool:
+	return DEV_MODE_COMMANDS.has(command)
 
 
 static func label(command: String) -> String:
@@ -212,6 +228,8 @@ static func for_event(k: InputEventKey) -> String:
 				return "select_all"
 			KEY_F:
 				return "find"
+			KEY_R:
+				return "" if shift or alt else "rename"
 			KEY_K:
 				if alt:
 					return "create_component"
@@ -279,6 +297,8 @@ static func for_event(k: InputEventKey) -> String:
 				return "align_bottom"
 		return ""
 	match code:
+		KEY_D:
+			return "toggle_dev_mode" if shift else ""
 		KEY_V:
 			return "flip_vertical" if shift else "tool_move"
 		KEY_H:
@@ -293,6 +313,8 @@ static func for_event(k: InputEventKey) -> String:
 			return "tool_pencil" if shift else "tool_pen"
 		KEY_T:
 			return "tool_text"
+		KEY_K:
+			return "" if shift else "tool_scale"
 		KEY_A:
 			return "add_auto_layout" if shift else "tool_frame"
 		KEY_F:

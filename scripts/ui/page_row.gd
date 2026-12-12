@@ -57,19 +57,21 @@ func _gui_input(event: InputEvent) -> void:
 	var mb := event as InputEventMouseButton
 	if mb.button_index == MOUSE_BUTTON_RIGHT:
 		accept_event()
+		if panel.state.dev_mode:
+			return
 		panel.show_page_menu(page_id, mb.global_position)
 		return
 	if mb.button_index != MOUSE_BUTTON_LEFT:
 		return
 	accept_event()
-	if mb.double_click:
+	if mb.double_click and not panel.state.dev_mode:
 		start_rename()
 		return
 	panel.row_clicked(page_id)
 
 
 func _get_drag_data(_at_position: Vector2) -> Variant:
-	if _rename_edit:
+	if _rename_edit or panel.state.dev_mode:
 		return null
 	var preview := Label.new()
 	preview.text = _page().name

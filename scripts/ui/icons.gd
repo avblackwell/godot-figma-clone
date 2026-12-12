@@ -20,6 +20,12 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			ci.draw_line(p.call(2.8, 8.2), p.call(5.0, 11.0), color, w, true)
 			var palm := PackedVector2Array([p.call(5, 11), p.call(5.8, 13.6), p.call(7.5, 14.8), p.call(10.5, 14.8), p.call(12.5, 12.5), p.call(12.5, 10)])
 			ci.draw_polyline(palm, color, w, true)
+		"scale":
+			# A small box growing into a bigger one, with an arrow across.
+			_stroke_rect(ci, Rect2(p.call(2.5, 8.5), Vector2(5, 5) * s), color, w)
+			ci.draw_polyline(PackedVector2Array([p.call(2.5, 6), p.call(2.5, 2.5), p.call(13.5, 2.5), p.call(13.5, 13.5), p.call(10, 13.5)]), color, w, true)
+			ci.draw_line(p.call(7, 9), p.call(11, 5), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(8, 5), p.call(11, 5), p.call(11, 8)]), color, w, true)
 		"rect":
 			_stroke_rect(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), color, w)
 		"ellipse":
@@ -473,6 +479,24 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 		"more":
 			for x in [4.0, 8.0, 12.0]:
 				ci.draw_circle(p.call(x, 8), 1.2 * s, color)
+		"code":
+			# Angle brackets around a slash, for Dev Mode and code.
+			ci.draw_polyline(PackedVector2Array([p.call(5, 4.5), p.call(1.8, 8), p.call(5, 11.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(11, 4.5), p.call(14.2, 8), p.call(11, 11.5)]), color, w, true)
+			ci.draw_line(p.call(9.2, 3.5), p.call(6.8, 12.5), color, w, true)
+		"copy":
+			# Two overlapping sheets.
+			_stroke_round(ci, Rect2(p.call(5.5, 5.5), Vector2(8, 8.5) * s), color, w, 1.5 * s)
+			ci.draw_polyline(PackedVector2Array([p.call(3, 10.5), p.call(2.5, 10.5), p.call(2.5, 2.5), p.call(10, 2.5), p.call(10, 3.2)]), color, w, true)
+		"download":
+			# An arrow down onto a tray.
+			ci.draw_line(p.call(8, 2.5), p.call(8, 10), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(4.8, 7), p.call(8, 10.2), p.call(11.2, 7)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(2.5, 10.5), p.call(2.5, 13.5), p.call(13.5, 13.5), p.call(13.5, 10.5)]), color, w, true)
+		"box_model":
+			# Nested boxes.
+			_stroke_rect(ci, Rect2(p.call(2, 2), Vector2(12, 12) * s), color, w)
+			_stroke_rect(ci, Rect2(p.call(5, 5), Vector2(6, 6) * s), color, w)
 		"close":
 			ci.draw_line(p.call(4.5, 4.5), p.call(11.5, 11.5), color, w, true)
 			ci.draw_line(p.call(11.5, 4.5), p.call(4.5, 11.5), color, w, true)

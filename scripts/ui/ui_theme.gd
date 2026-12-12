@@ -12,6 +12,11 @@ const FIELD := Color("#f5f5f5")
 const ACCENT := Color("#2b8cf2")
 const ACCENT_SOFT := Color("#e2f0fe")
 ## Components and instances: their icons, names and canvas outlines.
+## Dev Mode's own accent (its toggle and inspect highlights).
+const DEV := Color("#14a36b")
+const DEV_SOFT := Color("#e3f6ed")
+## Padding and gaps in Dev Mode's box model and canvas overlay.
+const SPACING := Color("#e2557a")
 const COMPONENT := Color("#8a4fe8")
 const COMPONENT_SOFT := Color("#efe6fd")
 const MENU := Color("#1f1f1f")
