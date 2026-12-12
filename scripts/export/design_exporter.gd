@@ -376,7 +376,7 @@ static func _emit_tree_content(node: DesignNode, child_map: Dictionary, out: Pac
 		var fill := _shape_svg(node, ctx, true, false, false)
 		if fill != "":
 			out.append(fill)
-	var kids: Array = child_map.get(node.id, [])
+	var kids: Array = DesignDocument.stacking_order(node, child_map.get(node.id, []))
 	var clipped := node.is_frame() and node.clip_content and not kids.is_empty()
 	if clipped:
 		var clip_id := _next_id(ctx, "clip")
@@ -660,7 +660,7 @@ static func _image_fill_svg(node: DesignNode, paint: Dictionary, ctx: Dictionary
 	var alpha := clampf(float(paint.get("opacity", 1.0)), 0.0, 1.0)
 	var doc: DesignDocument = ctx.get("document")
 	var key := str(paint.get("image", ""))
-	var href := _image_href(doc, key, ctx)
+	var href := _image_href(doc, key, ctx, Paint.get_filters(paint))
 	if href == "":
 		# Missing image: a neutral placeholder, as on the canvas.
 		return geom + ' fill="#D9D9D9"%s%s/>' % [_opacity_attr("fill-opacity", alpha), blend]
@@ -695,16 +695,25 @@ static func _image_element(href: String, shown: Rect2, rot: int) -> String:
 
 
 ## A data: URL for a stored image (PNG and JPEG as they are, other formats
-## converted to PNG), cached per export. "" if the image is missing.
-static func _image_href(doc: DesignDocument, key: String, ctx: Dictionary) -> String:
+## converted to PNG), cached per export. Adjustments in `filters` are baked
+## into a PNG, since SVG filters cannot match them everywhere. "" if the
+## image is missing.
+static func _image_href(doc: DesignDocument, key: String, ctx: Dictionary, filters := {}) -> String:
 	if doc == null or not doc.has_image(key):
 		return ""
 	var cache: Dictionary = ctx.get("images", {})
-	if cache.has(key):
-		return cache[key]
+	var cache_key := key + "|" + ImagePaint.filters_key(filters)
+	if cache.has(cache_key):
+		return cache[cache_key]
 	var bytes: PackedByteArray = doc.images[key]
 	var mime := ""
-	if bytes.size() > 4 and bytes[0] == 0x89 and bytes[1] == 0x50:
+	if ImagePaint.has_adjustments(filters):
+		var adjusted := doc.get_adjusted_image(key, filters)
+		if adjusted == null:
+			return ""
+		bytes = adjusted.save_png_to_buffer()
+		mime = "image/png"
+	elif bytes.size() > 4 and bytes[0] == 0x89 and bytes[1] == 0x50:
 		mime = "image/png"
 	elif bytes.size() > 2 and bytes[0] == 0xFF and bytes[1] == 0xD8:
 		mime = "image/jpeg"
@@ -715,7 +724,7 @@ static func _image_href(doc: DesignDocument, key: String, ctx: Dictionary) -> St
 		bytes = img.save_png_to_buffer()
 		mime = "image/png"
 	var href := "data:%s;base64,%s" % [mime, Marshalls.raw_to_base64(bytes)]
-	cache[key] = href
+	cache[cache_key] = href
 	ctx["images"] = cache
 	return href
 

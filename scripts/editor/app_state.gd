@@ -2172,6 +2172,50 @@ func sizing_options(node: DesignNode, horizontal: bool) -> Array:
 	return out
 
 
+## True when the layer can have a min and max size: auto layout frames and
+## the layers auto layout places.
+func can_limit_size(node: DesignNode) -> bool:
+	return not node.is_transformed() and (node.has_auto_layout() or document.is_in_flow(node))
+
+
+## Selected layers that can take a min or max size.
+func get_limitable_nodes() -> Array:
+	return get_selected_nodes().filter(func(n): return not n.locked and can_limit_size(n))
+
+
+## Sets one size limit ("min_width", "max_width", "min_height" or
+## "max_height") on the selected layers that can have one, as one undo step.
+## A value below zero removes it. Without `value` each layer starts from its
+## current size, as adding a limit from the resizing menu does.
+func set_size_limit(key: String, value := NAN) -> void:
+	var nodes := get_limitable_nodes()
+	if nodes.is_empty():
+		return
+	var before := capture()
+	var horizontal := key.ends_with("width")
+	for node in nodes:
+		var v := value
+		if is_nan(v):
+			v = roundf(node.get_bounds().size.x if horizontal else node.get_bounds().size.y)
+		elif v < 0.0:
+			v = DesignNode.NO_LIMIT
+		document.set_node_props(node.id, {key: v})
+	var removing := not is_nan(value) and value < 0.0
+	commit_structure(("Remove " if removing else "Set ") + key.replace("_", " "), before)
+
+
+## Removes the min and max size along one axis from the selected layers.
+func clear_size_limits(horizontal: bool) -> void:
+	var nodes := get_selected_nodes().filter(func(n): return not n.locked)
+	if nodes.is_empty():
+		return
+	var before := capture()
+	var keys := ["min_width", "max_width"] if horizontal else ["min_height", "max_height"]
+	for node in nodes:
+		document.set_node_props(node.id, {keys[0]: DesignNode.NO_LIMIT, keys[1]: DesignNode.NO_LIMIT})
+	commit_structure("Remove min and max " + ("width" if horizontal else "height"), before)
+
+
 ## Sets one constraint (horizontal or vertical) on the selected layers.
 func set_constraint(horizontal: bool, value: String) -> void:
 	var ids := get_editable_ids()

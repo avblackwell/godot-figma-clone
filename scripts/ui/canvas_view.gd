@@ -146,6 +146,7 @@ var _crop_id := ""
 var _ci: CanvasItem = self
 var _content: CanvasContent
 var _gradient: GradientHandles
+var layout_handles: LayoutHandles
 ## Prototype connections, flow tags and the connection handle.
 var prototype_overlay: PrototypeOverlay
 ## True while the Prototype tab is open: the canvas shows connections.
@@ -181,6 +182,7 @@ func setup(p_state: AppState) -> void:
 	state = p_state
 	_content = CanvasContent.new(self)
 	_gradient = GradientHandles.new(self)
+	layout_handles = LayoutHandles.new(self)
 	prototype_overlay = PrototypeOverlay.new(self)
 	guide_overlay = GuideOverlay.new(self)
 	state.paint_focus_changed.connect(queue_redraw)
@@ -189,6 +191,7 @@ func setup(p_state: AppState) -> void:
 	add_child(effects)
 	effects.setup(self)
 	state.document.changed.connect(queue_redraw)
+	state.document.image_textures_updated.connect(queue_redraw)
 	state.document.current_page_changed.connect(_restore_page_view)
 	state.selection_changed.connect(queue_redraw)
 	state.tool_changed.connect(func(_t): end_text_edit(); end_crop_edit(); _update_cursor(); queue_redraw())
@@ -358,6 +361,10 @@ func _gui_input(event: InputEvent) -> void:
 		return
 	if _drag == Drag.NONE and not dev_mode and _gradient.handle_input(event):
 		queue_redraw()
+		accept_event()
+		return
+	if _drag == Drag.NONE and not _space_held and layout_handles.handle_input(event):
+		_update_cursor()
 		accept_event()
 		return
 	if event is InputEventMouseButton:
@@ -1573,7 +1580,10 @@ func _update_cursor(pos := Vector2(-1, -1)) -> void:
 		pos = get_local_mouse_position()
 	var shape := CURSOR_ARROW
 	var guide_cursor := guide_overlay.cursor_at(pos) if state and guide_overlay and (_drag == Drag.NONE or _drag == Drag.GUIDE) else -1
-	if _drag == Drag.GUIDE or (guide_cursor != -1 and guide_overlay.ruler_axis_at(pos) != -1):
+	var spacing_cursor := layout_handles.cursor_at(pos) if state and layout_handles and _drag == Drag.NONE and not _space_held and _handle_at(pos) == -1 else -1
+	if spacing_cursor != -1:
+		shape = spacing_cursor as CursorShape
+	elif _drag == Drag.GUIDE or (guide_cursor != -1 and guide_overlay.ruler_axis_at(pos) != -1):
 		shape = guide_cursor as CursorShape
 	elif _drag == Drag.PAN or _space_held or (state and state.tool == AppState.Tool.HAND):
 		shape = CURSOR_DRAG
@@ -1666,6 +1676,7 @@ func _draw() -> void:
 		_draw_pixel_grid()
 	guide_overlay.draw_guides()
 	_draw_overlay()
+	layout_handles.draw()
 	_gradient.draw()
 	if prototype_mode:
 		prototype_overlay.draw()
@@ -2763,7 +2774,9 @@ func _draw_crop_ghost() -> void:
 	var node := _crop_node()
 	if node == null or not node.visible:
 		return
-	var tex := state.document.get_image_texture(node.fill_image)
+	var i := node.image_paint_index()
+	var filters := Paint.get_filters(node.fills[i]) if i >= 0 else {}
+	var tex := state.document.get_image_texture(node.fill_image, false, filters)
 	if tex == null:
 		return
 	_crop_shown = _image_shown_rect(node)

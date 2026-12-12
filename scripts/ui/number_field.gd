@@ -14,6 +14,8 @@ signal value_committed(value: float)
 signal variable_requested(field: NumberField)
 
 const LABEL_WIDTH := 24.0
+## Width of the label area (scrubbing starts there); wider labels set more.
+var label_width := LABEL_WIDTH
 const VARIABLE_BUTTON := 20.0
 
 var label_text := ""
@@ -75,7 +77,7 @@ func _apply_margins() -> void:
 		remove_theme_stylebox_override(style_name)
 		var sb: StyleBox = get_theme_stylebox(style_name).duplicate()
 		if label_text != "" or icon_name != "":
-			sb.content_margin_left = LABEL_WIDTH
+			sb.content_margin_left = label_width
 		if variable_key != "":
 			sb.content_margin_right = VARIABLE_BUTTON
 		add_theme_stylebox_override(style_name, sb)
@@ -121,7 +123,7 @@ func _draw() -> void:
 	var color := UiTheme.TEXT_SECONDARY if editable else UiTheme.TEXT_SECONDARY.lerp(Color.WHITE, 0.4)
 	if bound_name != "":
 		# The bound variable as a pill over the value area.
-		var left := LABEL_WIDTH - 4.0 if (label_text != "" or icon_name != "") else 3.0
+		var left := label_width - 4.0 if (label_text != "" or icon_name != "") else 3.0
 		var pill := Rect2(Vector2(left, 3), Vector2(size.x - left - (VARIABLE_BUTTON if variable_key != "" else 3.0), size.y - 6))
 		draw_style_box(UiTheme.box(Color(0, 0, 0, 0.06), 4), pill)
 	if variable_key != "" and editable and (_hovered or bound_name != ""):
@@ -141,12 +143,12 @@ func _gui_input(event: InputEvent) -> void:
 		return
 	var has_label := label_text != "" or icon_name != ""
 	if variable_key != "" and event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.pressed \
-			and (_variable_rect().has_point(event.position) or (bound_name != "" and not (has_label and event.position.x < LABEL_WIDTH))):
+			and (_variable_rect().has_point(event.position) or (bound_name != "" and not (has_label and event.position.x < label_width))):
 		variable_requested.emit(self)
 		accept_event()
 		return
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
-		if event.pressed and has_label and event.position.x < LABEL_WIDTH:
+		if event.pressed and has_label and event.position.x < label_width:
 			_scrubbing = true
 			_scrub_value = value
 			scrub_started.emit()
@@ -163,7 +165,7 @@ func _gui_input(event: InputEvent) -> void:
 			value_scrubbed.emit(value)
 			accept_event()
 		elif has_label:
-			mouse_default_cursor_shape = CURSOR_HSIZE if event.position.x < LABEL_WIDTH else CURSOR_IBEAM
+			mouse_default_cursor_shape = CURSOR_HSIZE if event.position.x < label_width else CURSOR_IBEAM
 	elif event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
 		_refresh_text()
 		release_focus()
