@@ -1746,7 +1746,7 @@ func _link_props(node: DesignNode, skip: Dictionary, force: bool) -> Dictionary:
 		var style := library.get_style(str(data[style_key]))
 		if style.is_empty() or style["kind"] != DesignLibrary.kind_for_key(style_key):
 			continue
-		if style_key == "text_style_id" and node.type != DesignNode.TYPE_TEXT:
+		if not DesignLibrary.key_applies(style_key, node.type):
 			continue
 		props.merge(DesignLibrary.style_props(style, style_key, data), true)
 	for key in ["fills", "strokes"]:

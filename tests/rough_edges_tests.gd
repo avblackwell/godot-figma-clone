@@ -45,12 +45,16 @@ func run() -> void:
 	_test_snap_along()
 	_test_exclude_again()
 	_test_thumbnail_effects()
+	_test_grid_styles()
+	_test_guide_measure()
 
 
 func run_ui() -> void:
 	await _test_group_rotation_ui()
 	await _test_turned_resize_snapping_ui()
 	await _test_soft_masks_ui()
+	await _test_grid_styles_ui()
+	await _test_guide_measure_ui()
 
 
 # --- Groups keep their angle --------------------------------------------------
@@ -306,3 +310,131 @@ func _test_thumbnail_effects() -> void:
 		check(bottom.r < 0.1 and bottom.a > 0.9, "its drop shadow shows below it")
 	thumb.free()
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+
+# --- Grid styles -----------------------------------------------------------------
+
+func _test_grid_styles() -> void:
+	var s := _state()
+	var frame := _node(DesignNode.TYPE_FRAME, 0, 0, 200, 200)
+	var other := _node(DesignNode.TYPE_FRAME, 300, 0, 200, 200)
+	var rect := _node(DesignNode.TYPE_RECT, 600, 0, 50, 50)
+	s.add_new_nodes([frame, other, rect], "Add")
+	var doc := s.document
+	frame = doc.get_node_by_id(frame.id)
+	other = doc.get_node_by_id(other.id)
+	frame.layout_grids = [LayoutGrid.create(LayoutGrid.COLUMNS)]
+	s.set_selection([frame.id, rect.id])
+	check_eq(AppState.style_key_for("layout_grids"), "grid_style_id", "layout grids have a style key")
+	var id := s.create_style("grid_style_id")
+	var style := doc.library.get_style(id)
+	check_eq(style["kind"], DesignLibrary.KIND_GRID, "a grid style is made from the selected frame")
+	check_eq(style["name"], "Grid 1", "named like other styles")
+	check_eq(style["value"][0]["pattern"], LayoutGrid.COLUMNS, "it keeps the frame's grids")
+	check_eq(frame.grid_style_id, id, "the frame uses it")
+	check_eq(doc.get_node_by_id(rect.id).to_dict().get("grid_style_id", ""), "", "layers other than frames do not")
+	s.set_selection([other.id])
+	s.apply_style(id, "grid_style_id")
+	check_eq(other.layout_grids, frame.layout_grids, "applying it copies its grids")
+	var changed := LayoutGrid.copy_list(style["value"])
+	changed[0]["count"] = 12
+	s.update_style(id, {"value": changed})
+	check_eq(int(frame.layout_grids[0]["count"]), 12, "editing the style updates every frame that uses it")
+	check_eq(int(other.layout_grids[0]["count"]), 12, "both of them")
+	s.undo_redo.undo()
+	check_eq(int(other.layout_grids[0]["count"]), DesignLibrary.normalize_style_value(DesignLibrary.KIND_GRID, [LayoutGrid.create(LayoutGrid.COLUMNS)])[0]["count"], "undo puts the old grids back")
+	# Saved and loaded with the file.
+	var copy := DesignNode.from_dict(other.to_dict())
+	check_eq(copy.grid_style_id, id, "the frame's style is saved")
+	var lib := DesignLibrary.new()
+	lib.load_dict(doc.library.to_dict())
+	check_eq(lib.get_style(id)["kind"], DesignLibrary.KIND_GRID, "and the style itself")
+	# Editing a frame's grids by hand detaches it from the style.
+	s.set_selection([other.id])
+	s.set_props([other.id], {"layout_grids": [LayoutGrid.create(LayoutGrid.GRID)]}, "Edit grids")
+	check_eq(other.grid_style_id, "", "changing the grids detaches the style")
+	s.free()
+
+
+func _test_grid_styles_ui() -> void:
+	t._current = "grid styles UI"
+	print("• grid styles UI")
+	var main: Control = load("res://main.tscn").instantiate()
+	t.root.add_child(main)
+	await t.process_frame
+	await t.process_frame
+	var state: AppState = main.state
+	var frame := _node(DesignNode.TYPE_FRAME, 0, 0, 200, 200)
+	state.add_new_nodes([frame], "Add")
+	state.set_selection([frame.id])
+	var props: PropertiesPanel = main.properties
+	var section: LayoutGridSection = props.layout_grid_section
+	section.add_grid()
+	var id := state.create_style("grid_style_id")
+	await t.process_frame
+	section._refresh()
+	check_eq(section.style_id, id, "the Layout guide section shows the frame's grid style")
+	check(section._style_row.visible, "as a style row")
+	props.style_editor.open(id, Vector2(400, 100))
+	await t.process_frame
+	check(props.style_editor._values.get_child_count() > 1, "the style editor lists the style's grids")
+	props.style_editor.hide()
+	state.clear_selection()
+	await t.process_frame
+	var styles: LocalStylesSection = props.local_styles
+	styles.refresh()
+	check_eq(styles.get_listed(DesignLibrary.KIND_GRID), [id], "Grid styles are listed with the other local styles")
+	main.queue_free()
+	await t.process_frame
+
+
+# --- Guide measurements -------------------------------------------------------------
+
+func _test_guide_measure() -> void:
+	var r := Rect2(100, 0, 200, 100)
+	var inside := GuideOverlay.guide_measure(RulerGuide.AXIS_X, Vector2(150, 50), r)
+	check_eq(inside.map(func(l): return l["value"]), [50.0, 150.0], "a guide through a layer measures to both its sides")
+	var outside := GuideOverlay.guide_measure(RulerGuide.AXIS_X, Vector2(40, 50), r)
+	check_eq(outside.map(func(l): return l["value"]), [60.0], "a guide beside a layer measures to its nearer side")
+	var below := GuideOverlay.guide_measure(RulerGuide.AXIS_Y, Vector2(150, 130), r)
+	check_eq(below.map(func(l): return l["value"]), [30.0], "horizontal guides measure up and down")
+	check_near(below[0]["from"], Vector2(150, 130), "the line starts on the guide at the pointer")
+
+
+func _test_guide_measure_ui() -> void:
+	t._current = "guide measurements UI"
+	print("• guide measurements UI")
+	var main: Control = load("res://main.tscn").instantiate()
+	t.root.add_child(main)
+	await t.process_frame
+	await t.process_frame
+	var canvas: CanvasView = main.canvas
+	var state: AppState = main.state
+	var rect := _node(DesignNode.TYPE_RECT, 100, 100, 200, 100)
+	state.add_new_nodes([rect], "Add")
+	state.clear_selection()
+	canvas.show_rulers = true
+	canvas.zoom = 1.0
+	canvas.pan = Vector2(50, 50)
+	# Drag a vertical guide out of the left ruler, over the rectangle, with Alt.
+	var over := canvas.world_to_screen(Vector2(160, 150))
+	t._mouse(canvas, Vector2(10, over.y), true)
+	var ev := InputEventMouseMotion.new()
+	ev.button_mask = MOUSE_BUTTON_MASK_LEFT
+	for p in [over - Vector2(30, 0), over]:
+		ev.position = p
+		ev.alt_pressed = false
+		canvas._gui_input(ev)
+	check(canvas.guide_overlay.measure_lines().is_empty(), "no measurements without Alt")
+	ev.alt_pressed = true
+	canvas._gui_input(ev)
+	var lines := canvas.guide_overlay.measure_lines()
+	check_eq(lines.map(func(l): return l["value"]), [60.0, 140.0], "Alt while dragging a guide measures to the layer's sides")
+	check(canvas.guide_overlay.measure_target() != null and canvas.guide_overlay.measure_target().id == rect.id, "measured to the layer under the pointer")
+	canvas.queue_redraw()
+	await t.process_frame
+	t._mouse(canvas, over, false)
+	check_eq(state.document.current_page.guides.size(), 1, "the guide is still placed")
+	canvas._set_alt_held(false)
+	main.queue_free()
+	await t.process_frame

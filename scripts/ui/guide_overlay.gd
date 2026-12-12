@@ -10,7 +10,9 @@ extends RefCounted
 ## anywhere else it belongs to the page. Dragging a guide moves it (Alt-drag
 ## copies it), dropping it back on a ruler removes it, and a click picks it so
 ## Delete removes it. Guides snap to layer edges and centres while dragged
-## (hold Ctrl to stop that), and layers snap to guides.
+## (hold Ctrl to stop that), and layers snap to guides. Holding Alt while
+## dragging a guide, or with a guide picked, measures from the guide to the
+## edges of the layer under the pointer (or the frame the pointer is in).
 
 const COLOR := Color("#f24e8c")
 ## How close (screen pixels) the pointer must come to pick a guide.
@@ -312,6 +314,89 @@ func draw_guides() -> void:
 		var g := RulerGuide.make(axis, float(drag["value"]))
 		var color := UiTheme.ACCENT if not drag["over_ruler"] else Color(UiTheme.ACCENT, 0.4)
 		_draw_line_at("", g, color)
+	var target := measure_target()
+	if target:
+		canvas._draw_outline(target, CanvasView.GUIDE_COLOR, 1.0)
+		canvas.draw_measure_lines(measure_lines())
+
+
+# --- Measuring --------------------------------------------------------------
+
+## The guide being measured from while Alt is held, as {"axis", "value"}
+## (page coordinates): the one being dragged, or else the picked one. {}
+## when not measuring.
+func measured_guide() -> Dictionary:
+	if not canvas._alt_held or not canvas.guides_visible():
+		return {}
+	if not drag.is_empty():
+		if not drag.get("active", false) or drag.get("over_ruler", false):
+			return {}
+		return {"axis": int(drag["axis"]), "value": float(drag["value"])}
+	var pick: Dictionary = _state().selected_guide
+	if pick.is_empty() or _state().tool != AppState.Tool.MOVE:
+		return {}
+	var list := _state().guide_list(pick["owner"])
+	if int(pick["index"]) >= list.size():
+		return {}
+	var g: Dictionary = list[pick["index"]]
+	return {"axis": int(g["axis"]), "value": guide_value(pick["owner"], g)}
+
+
+## The layer measured to: the innermost visible layer under the pointer, or
+## else the frame the pointer is in. Null when not measuring.
+func measure_target() -> DesignNode:
+	if measured_guide().is_empty() or canvas._mouse_screen.x < 0.0:
+		return null
+	var world := canvas.screen_to_world(canvas._mouse_screen)
+	var doc := _state().document
+	var node := doc.node_at(world, 0.0)
+	if node == null:
+		node = _state().frame_at(world)
+	if node == null or not doc.is_effectively_visible(node):
+		return null
+	return node
+
+
+## Distances across the guide to the target's edges, at the pointer, in the
+## shape Snapping.measure() gives: one line to the nearer edge when the
+## guide is outside the layer, one to each side when it runs through it.
+func measure_lines() -> Array:
+	var g := measured_guide()
+	var target := measure_target()
+	if g.is_empty() or target == null:
+		return []
+	var axis: int = g["axis"]
+	var at := canvas.screen_to_world(canvas._mouse_screen)
+	at[axis] = g["value"]
+	return guide_measure(axis, at, target.get_bounds())
+
+
+## Distances along `axis` from the guide point `at` to the edges of `rect`.
+static func guide_measure(axis: int, at: Vector2, rect: Rect2) -> Array:
+	var c := 1 - axis
+	var v: float = at[axis]
+	var lo: float = rect.position[axis]
+	var hi: float = rect.end[axis]
+	# The measurement runs at the pointer, kept within the layer's span.
+	var p := at
+	p[c] = clampf(at[c], rect.position[c], rect.end[c])
+	var ends := []
+	if v < lo:
+		ends.append(lo)
+	elif v > hi:
+		ends.append(hi)
+	else:
+		ends.append(lo)
+		ends.append(hi)
+	var out := []
+	for e in ends:
+		if absf(e - v) < 0.0001:
+			continue
+		var a := p
+		var b := p
+		b[axis] = e
+		out.append({"from": a, "to": b, "value": absf(e - v)})
+	return out
 
 
 func _draw_guide(owner: String, g: Dictionary, active: bool) -> void:

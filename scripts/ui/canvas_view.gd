@@ -2423,7 +2423,13 @@ func _draw_measure(sel: Rect2, other: Rect2) -> void:
 	var m := Snapping.measure(sel, other)
 	for e in m["extensions"]:
 		draw_dashed_line(world_to_screen(e[0]), world_to_screen(e[1]), GUIDE_COLOR, 1.0, 4.0)
-	for line in m["lines"]:
+	draw_measure_lines(m["lines"])
+
+
+## Measurement lines ({from, to, value} in document coordinates), each with
+## its length in a label.
+func draw_measure_lines(lines: Array) -> void:
+	for line in lines:
 		var a := world_to_screen(line["from"])
 		var b := world_to_screen(line["to"])
 		var axis := 0 if absf(b.x - a.x) >= absf(b.y - a.y) else 1

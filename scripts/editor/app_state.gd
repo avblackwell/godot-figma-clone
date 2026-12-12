@@ -3470,6 +3470,8 @@ static func style_key_for(prop_key: String) -> String:
 			return "stroke_style_id"
 		"effects":
 			return "effect_style_id"
+		"layout_grids":
+			return "grid_style_id"
 		"text":
 			return "text_style_id"
 	return "fill_style_id"
@@ -3477,7 +3479,7 @@ static func style_key_for(prop_key: String) -> String:
 
 ## A name for a new style of `kind` that no style uses yet.
 func next_style_name(kind: String) -> String:
-	var base: String = {DesignLibrary.KIND_PAINT: "Color", DesignLibrary.KIND_TEXT: "Text", DesignLibrary.KIND_EFFECT: "Effect"}.get(kind, "Style")
+	var base := DesignLibrary.kind_label(kind)
 	var taken := {}
 	for st in document.library.styles:
 		taken[st["name"]] = true
@@ -3493,9 +3495,7 @@ func next_style_name(kind: String) -> String:
 ## new style's id.
 func create_style(style_key: String, style_name := "") -> String:
 	var kind := DesignLibrary.kind_for_key(style_key)
-	var ids := get_editable_ids()
-	if kind == DesignLibrary.KIND_TEXT:
-		ids = ids.filter(func(id): return document.get_node_by_id(id).type == DesignNode.TYPE_TEXT)
+	var ids := get_editable_ids().filter(func(id): return DesignLibrary.key_applies(style_key, document.get_node_by_id(id).type))
 	if style_name.strip_edges() == "":
 		style_name = next_style_name(kind)
 	var value: Variant
@@ -3503,6 +3503,8 @@ func create_style(style_key: String, style_name := "") -> String:
 		value = DesignLibrary.style_value_from(DesignNode.create(DesignNode.TYPE_TEXT if kind == DesignLibrary.KIND_TEXT else DesignNode.TYPE_RECT).to_dict(), kind, style_key)
 		if kind == DesignLibrary.KIND_EFFECT:
 			value = [DesignEffect.create()]
+		elif kind == DesignLibrary.KIND_GRID:
+			value = [LayoutGrid.create()]
 	else:
 		value = DesignLibrary.style_value_from(document.get_node_by_id(ids[0]).to_dict(), kind, style_key)
 	var style := DesignLibrary.make_style(kind, style_name, value)
@@ -3529,9 +3531,7 @@ func apply_style(style_id: String, style_key: String) -> void:
 	var style := document.library.get_style(style_id)
 	if style.is_empty():
 		return
-	var ids := get_editable_ids()
-	if style_key == "text_style_id":
-		ids = ids.filter(func(id): return document.get_node_by_id(id).type == DesignNode.TYPE_TEXT)
+	var ids := get_editable_ids().filter(func(id): return DesignLibrary.key_applies(style_key, document.get_node_by_id(id).type))
 	var before := snapshot(ids)
 	var after := {}
 	for id in before:

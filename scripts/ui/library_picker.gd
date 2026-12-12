@@ -196,7 +196,7 @@ func _add_row(kind: String, id: String, text: String, icon: String, entry: Varia
 
 
 ## Draws a small preview of a style: its paint, "Ag" for text styles, or a
-## shadow square for effect styles.
+## shadow square for effect styles, a small grid for grid styles.
 static func draw_style_preview(ci: CanvasItem, style: Dictionary, r: Rect2, _doc: DesignDocument) -> void:
 	match str(style.get("kind", "")):
 		DesignLibrary.KIND_PAINT:
@@ -208,6 +208,8 @@ static func draw_style_preview(ci: CanvasItem, style: Dictionary, r: Rect2, _doc
 			ci.draw_rect(r, Color(0, 0, 0, 0.12), false, 1.0)
 		DesignLibrary.KIND_TEXT:
 			Icons.draw(ci, "txt:Ag", r, UiTheme.TEXT)
+		DesignLibrary.KIND_GRID:
+			Icons.draw(ci, "style_grid", r, UiTheme.TEXT)
 		_:
 			Icons.draw(ci, "style_effect", r, UiTheme.TEXT)
 

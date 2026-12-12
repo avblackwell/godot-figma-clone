@@ -436,6 +436,8 @@ func _build_selection_section() -> void:
 	layout_grid_section = LayoutGridSection.new()
 	_selection_section.add_child(layout_grid_section)
 	layout_grid_section.setup(state)
+	layout_grid_section.style_requested.connect(func(anchor): _open_style_picker("grid_style_id", anchor))
+	layout_grid_section.style_edit_requested.connect(func(id, anchor): style_editor.open(id, anchor))
 
 
 ## `section` in the selection part of the panel, in a margin with a
