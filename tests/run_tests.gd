@@ -45,13 +45,23 @@ func _run() -> void:
 	_test("moving layers between containers", _test_move_layers)
 	_test("copy, duplicate and delete subtrees", _test_subtree_clipboard)
 	_test("ordering and selecting inside containers", _test_nested_ordering)
+	_test("snapping and smart guides", _test_snapping)
 	_test("text layout and sizing", _test_text_layout)
 	_test("text serialization and undo", _test_text_model)
 	_test("text editing session", _test_text_session)
+	_test("image paint geometry", _test_image_geometry)
+	_test("document image store", _test_image_store)
+	_test("placing images and image fills", _test_image_edits)
+	_test("export settings", _test_export_settings)
+	_test("export rendering", _test_export_render)
+	_test("export of every layer type", _test_export_layer_types)
+	_test("export settings are saved and undoable", _test_export_model)
 	await _test_ui()
 	await _test_containers_ui()
 	await _test_text_ui()
+	await _test_snapping_ui()
 	await _test_path_ui()
+	await _test_export_ui()
 	_test("effects model and files", _test_effects_model)
 	await _test_effects_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
@@ -1005,6 +1015,161 @@ func _test_nested_ordering() -> void:
 	s.clear_selection()
 	s.select_all()
 	check_eq(s.selection, [frame.id, top.id], "select all on the page picks top-level layers")
+
+
+func _png(w: int, h: int, color := Color.RED) -> PackedByteArray:
+	var img := Image.create(w, h, false, Image.FORMAT_RGBA8)
+	img.fill(color)
+	return img.save_png_to_buffer()
+
+
+func _test_image_geometry() -> void:
+	var b := Rect2(0, 0, 200, 100)
+	var isz := Vector2(100, 100)
+	check_eq(ImagePaint.image_rect(b, isz, ImagePaint.MODE_FILL, 0, 1.0, Rect2()), Rect2(0, -50, 200, 200), "fill covers the layer")
+	check_eq(ImagePaint.image_rect(b, isz, ImagePaint.MODE_FIT, 0, 1.0, Rect2()), Rect2(50, 0, 100, 100), "fit sits inside the layer")
+	check_eq(ImagePaint.image_rect(b, isz, ImagePaint.MODE_TILE, 0, 0.5, Rect2()), Rect2(0, 0, 50, 50), "tile is scaled from the top-left")
+	var crop := Rect2(0.25, 0.25, 0.5, 0.5)
+	var shown := ImagePaint.image_rect(b, isz, ImagePaint.MODE_CROP, 0, 1.0, crop)
+	check_eq(shown, Rect2(-100, -50, 400, 200), "crop maps the crop rect onto the layer")
+	check(ImagePaint.crop_for(b, shown).is_equal_approx(crop), "crop_for inverts image_rect")
+	check_eq(ImagePaint.rotated_size(Vector2(30, 10), 90), Vector2(10, 30), "rotation swaps the image size")
+	var r := Rect2(0, 0, 10, 10)
+	check_eq(ImagePaint.uv_at(Vector2(0, 0), r, 0), Vector2(0, 0), "uv top-left")
+	check_eq(ImagePaint.uv_at(Vector2(10, 0), r, 90), Vector2(0, 0), "90° puts the image's top-left at the top-right")
+	check_eq(ImagePaint.uv_at(Vector2(0, 0), r, 180), Vector2(1, 1), "180° flips both ways")
+	var outline := PackedVector2Array([Vector2(0, 0), Vector2(200, 0), Vector2(200, 100), Vector2(0, 100)])
+	var fit := ImagePaint.fill_polygons(outline, Rect2(50, 0, 100, 100), ImagePaint.MODE_FIT, 0)
+	check_eq(fit.size(), 1, "fit draws one clipped piece")
+	var fit_bounds := Rect2(fit[0][0][0], Vector2.ZERO)
+	for pt in fit[0][0]:
+		fit_bounds = fit_bounds.expand(pt)
+	check_eq(fit_bounds, Rect2(50, 0, 100, 100), "fit piece is clipped to the image")
+	check(ImagePaint.decode(PackedByteArray([1, 2, 3, 4, 5])) == null, "garbage bytes do not decode")
+	check(ImagePaint.decode(_png(3, 2)) != null, "png decodes")
+
+
+func _test_image_store() -> void:
+	var doc := DesignDocument.new()
+	var key := doc.add_image(_png(40, 20))
+	check(key != "", "image added")
+	check_eq(doc.add_image(_png(40, 20)), key, "same bytes share one entry")
+	check_eq(doc.images.size(), 1, "no duplicate stored")
+	check_eq(doc.get_image_size(key), Vector2(40, 20), "image size known")
+	check(doc.get_image_texture(key) != null, "texture created")
+	check_eq(doc.add_image(PackedByteArray([0, 1, 2])), "", "unreadable bytes rejected")
+	var unused := doc.add_image(_png(5, 5, Color.BLUE))
+
+	var n := _rect(0, 0, 40, 20)
+	n.fill_image = key
+	n.image_mode = ImagePaint.MODE_TILE
+	n.image_scale = 0.5
+	n.image_rotation = 270
+	n.image_crop = Rect2(0.1, 0.2, 0.3, 0.4)
+	doc.add_node(n)
+	var data := doc.to_dict()
+	check(data["images"].has(key), "used image saved")
+	check(not data["images"].has(unused), "unused image not saved")
+	var text := JSON.stringify(data)
+	var doc2 := DesignDocument.new()
+	check_eq(doc2.load_dict(JSON.parse_string(text)), OK, "document with images loads")
+	var n2 := doc2.get_node_by_id(n.id)
+	check_eq(n2.fill_image, key, "fill image restored")
+	check_eq(n2.image_mode, ImagePaint.MODE_TILE, "mode restored")
+	check_eq(n2.image_rotation, 270, "rotation restored")
+	check(is_equal_approx(n2.image_scale, 0.5), "tile scale restored")
+	check(n2.image_crop.is_equal_approx(Rect2(0.1, 0.2, 0.3, 0.4)), "crop restored")
+	check(doc2.has_image(key), "image bytes restored")
+	check_eq(doc2.get_image_size(key), Vector2(40, 20), "restored image decodes")
+
+	# Images used only on a page that isn't open are still saved.
+	var other := DesignPage.create("Other")
+	doc.add_page(other)
+	var first_page := doc.current_page.id
+	doc.set_current_page(other.id)
+	var m := _rect(0, 0, 5, 5)
+	m.fill_image = unused
+	doc.add_node(m)
+	doc.set_current_page(first_page)
+	check(doc.to_dict()["images"].has(unused), "images on other pages saved")
+
+	var old := {"format": DesignDocument.FORMAT, "version": 1, "nodes": [_rect(0, 0, 1, 1).to_dict()]}
+	old["nodes"][0].erase("fill_image")
+	check_eq(doc2.load_dict(old), OK, "files without images still load")
+	check(not doc2.nodes[0].has_image_fill(), "old layers have solid fills")
+	check(doc2.images.is_empty(), "opening a file replaces the image store")
+	var bad := _rect(0, 0, 1, 1).to_dict()
+	bad["image_mode"] = "stretch"
+	bad["image_rotation"] = 100
+	var parsed := DesignNode.from_dict(bad)
+	check_eq(parsed.image_mode, ImagePaint.MODE_FILL, "unknown mode falls back to fill")
+	check_eq(parsed.image_rotation, 90, "rotation snaps to 90° steps")
+
+
+func _test_image_edits() -> void:
+	var s := _state()
+	var path := ProjectSettings.globalize_path("user://test_image.png")
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	f.store_buffer(_png(64, 32))
+	f.close()
+	var entry := s.import_image_file(path)
+	check_eq(entry.get("name"), "test_image", "layer named after the file")
+	var bad_path := ProjectSettings.globalize_path("user://not_an_image.png")
+	f = FileAccess.open(bad_path, FileAccess.WRITE)
+	f.store_string("hello")
+	f.close()
+	check(s.import_image_file(bad_path).is_empty(), "non-image file refused")
+	DirAccess.remove_absolute(path)
+	DirAccess.remove_absolute(bad_path)
+
+	s.place_images([entry, entry], Vector2(0, 0))
+	check_eq(s.document.get_node_count(), 2, "two images placed")
+	var a := s.document.nodes[0]
+	var b := s.document.nodes[1]
+	check_eq(a.size, Vector2(64, 32), "placed at natural size")
+	check_eq(a.position, Vector2(-74, -16), "row centred on the point")
+	check_eq(b.position.x, 10.0, "second image beside the first")
+	check(a.has_image_fill() and a.fill_image == entry["hash"], "placed layer has the image fill")
+	check_eq(s.selection.size(), 2, "placed images selected")
+	s.undo_redo.undo()
+	check_eq(s.document.get_node_count(), 0, "placing is one undo step")
+	s.undo_redo.redo()
+
+	var r := _rect(0, 100, 50, 50)
+	r.fill = Color(1, 0, 0, 0.5)
+	s.add_new_nodes([r], "Add")
+	r = s.document.get_node_by_id(r.id)
+	s.set_image_fill([r.id], entry["hash"])
+	check(r.has_image_fill(), "shape filled with image")
+	check(absf(r.fill.a - 0.5) < 0.01, "fill opacity kept")
+	s.undo_redo.undo()
+	check(not r.has_image_fill(), "image fill undone")
+	var vector_node := DesignNode.create(DesignNode.TYPE_VECTOR)
+	check(vector_node.accepts_image_fill(), "vector paths take image fills")
+	check(not DesignNode.create(DesignNode.TYPE_TEXT).accepts_image_fill(), "text does not take image fills")
+	s.undo_redo.redo()
+
+	# Copying a layer carries its image into a new document.
+	s.set_selection([r.id])
+	s.copy_selected()
+	s.new_document()
+	check(s.document.images.is_empty(), "new document has no images")
+	s.paste()
+	check_eq(s.document.get_node_count(), 1, "image layer pasted")
+	var pasted := s.document.nodes[0]
+	check(s.document.has_image(pasted.fill_image), "pasted layer's image came along")
+
+	# Duplicate shares the image.
+	s.duplicate_selected()
+	check_eq(s.document.nodes[1].fill_image, pasted.fill_image, "duplicate shares the image")
+	check_eq(s.document.images.size(), 1, "still one stored image")
+
+	# Image tool queue.
+	s.begin_place_images([entry, entry])
+	check_eq(s.tool, AppState.Tool.IMAGE, "image tool armed")
+	check_eq(s.pending_images.size(), 2, "two images waiting")
+	s.set_tool(AppState.Tool.MOVE)
+	check(s.pending_images.is_empty(), "leaving the tool drops the queue")
 	s.free()
 
 
@@ -1233,6 +1398,50 @@ func _test_rotate_containers() -> void:
 
 
 # --- UI smoke test ----------------------------------------------------------
+
+func _test_snapping() -> void:
+	var a := Rect2(0, 0, 100, 100)
+	var b := Rect2(300, 0, 100, 50)
+	var sn := Snapping.new([a, b], 6.0)
+	# Edges and centres snap to edges and centres.
+	check_eq(sn.snap_move(Rect2(103, 200, 50, 50)), Vector2(-3, 0), "left edge snaps to the right edge of A")
+	check_eq(sn.snap_move(Rect2(22, 200, 50, 50)), Vector2(3, 0), "centre snaps to A's centre")
+	check_eq(sn.snap_move(Rect2(500, 47, 50, 50)), Vector2(0, 3), "top snaps to B's bottom and A's centre")
+	check_eq(sn.snap_move(Rect2(500, 200, 50, 50)), Vector2.ZERO, "nothing in reach")
+	check_eq(sn.snap_move(Rect2(103, 47, 50, 50), false, true), Vector2(0, 3), "a locked axis does not snap")
+	check_eq(sn.snap_point(Vector2(298, 52)), Vector2(300, 50), "points snap on both axes")
+	# Guides list every target that lines up, with crosses at the aligned points.
+	var guides := sn.guides_for_rect(Rect2(100, 200, 50, 100))
+	check_eq(guides.size(), 1, "one guide for the shared edge")
+	check_eq(guides[0]["axis"], Snapping.AXIS_X, "a vertical guide")
+	check_eq(guides[0]["value"], 100.0, "at x = 100")
+	check_eq([guides[0]["from"], guides[0]["to"]], [0.0, 300.0], "spanning both layers")
+	check_eq(guides[0]["marks"].size(), 4, "crosses at both layers' corners")
+	check_eq(sn.guides_for_rect(Rect2(100, 200, 50, 100), [Snapping.END], []).size(), 0, "parts filter the guides")
+	check_eq(sn.guides_for_point(Vector2(400, 25)).size(), 2, "a point on B's right edge and A's centre line")
+	# Equal spacing: A and C are 100 apart, so 100 after C is a snap spot.
+	var c := Rect2(200, 0, 50, 100)
+	var row := Snapping.new([a, c], 6.0)
+	check_eq(row.snap_move(Rect2(347, 10, 40, 40)), Vector2(3, 0), "snaps to the same gap after the last layer")
+	var hints := row.spacing_hints(Rect2(350, 10, 40, 40), Snapping.AXIS_X)
+	check_eq(hints.size(), 2, "both equal gaps are hinted")
+	check_eq(hints.map(func(h): return h["value"]), [100.0, 100.0], "each gap is 100")
+	check_eq(row.snap_move(Rect2(128, 10, 40, 40)), Vector2(2, 0), "centres in the gap between two layers")
+	check_eq(row.spacing_hints(Rect2(130, 10, 40, 40), Snapping.AXIS_X).size(), 2, "both sides hinted in the middle")
+	check_eq(row.spacing_hints(Rect2(340, 10, 40, 40), Snapping.AXIS_X).size(), 0, "no hint when the gaps differ")
+	check_eq(row.spacing_hints(Rect2(350, 500, 40, 40), Snapping.AXIS_X).size(), 0, "layers in another row do not count")
+	var chain := Snapping.new([a, c, Rect2(350, 0, 50, 50)], 6.0)
+	check_eq(chain.spacing_hints(Rect2(500, 0, 20, 20), Snapping.AXIS_X).size(), 3, "a chain of equal gaps is hinted")
+	# Measuring with Alt.
+	var m := Snapping.measure(Rect2(0, 0, 100, 100), Rect2(150, 0, 50, 30))
+	check_eq(m["lines"].size(), 1, "one distance to a layer beside the selection")
+	check_eq(m["lines"][0]["value"], 50.0, "the gap is 50")
+	check_eq(m["extensions"].size(), 1, "dashed extension when the line misses the other layer")
+	m = Snapping.measure(Rect2(10, 20, 30, 40), Rect2(0, 0, 100, 100))
+	check_eq(m["lines"].map(func(l): return l["value"]), [10.0, 60.0, 20.0, 40.0], "four distances inside a containing layer")
+	m = Snapping.measure(Rect2(0, 0, 50, 50), Rect2(100, 100, 50, 50))
+	check_eq(m["lines"].size(), 2, "diagonal neighbours get a distance on each axis")
+
 
 func _mouse(canvas: Control, pos: Vector2, pressed: bool, shift := false, double := false, ctrl := false, alt := false) -> void:
 	var ev := InputEventMouseButton.new()
@@ -1463,6 +1672,95 @@ func _test_ui() -> void:
 	ws.layers.show_search(false)
 	check(ws.layers.get_row(ellipse.id).visible, "closing find shows all layers")
 
+	# Image tool: click places, drag keeps proportions, click on a shape fills it.
+	rect = state.document.get_node_by_id(rect.id)
+	canvas.reset_view()
+	var image_key := state.document.add_image(_png(80, 40))
+	var image_entry := {"hash": image_key, "name": "photo"}
+	var img_count := state.document.get_node_count()
+	state.begin_place_images([image_entry, image_entry, image_entry])
+	var spot := canvas.world_to_screen(Vector2(500, 500))
+	_mouse(canvas, spot, true)
+	_mouse(canvas, spot, false)
+	var placed: DesignNode = state.document.nodes[img_count]
+	check_eq(placed.get_bounds(), Rect2(460, 480, 80, 40), "click places the image centred at natural size")
+	check_eq(placed.name, "photo", "placed image named")
+	check_eq(state.tool, AppState.Tool.IMAGE, "tool stays armed while images remain")
+	var spot2 := canvas.world_to_screen(Vector2(700, 500))
+	_drag(canvas, spot2, spot2 + Vector2(100, 10))
+	var dragged: DesignNode = state.document.nodes[img_count + 1]
+	check_eq(dragged.size, Vector2(100, 50), "drag keeps the image's proportions")
+	_mouse(canvas, canvas.world_to_screen(rect.get_bounds().get_center()), true)
+	_mouse(canvas, canvas.world_to_screen(rect.get_bounds().get_center()), false)
+	check(rect.has_image_fill(), "clicking a shape fills it with the image")
+	check_eq(state.document.get_node_count(), img_count + 2, "filling a shape adds no layer")
+	check_eq(state.tool, AppState.Tool.MOVE, "tool returns to Move when the queue is empty")
+
+	# Design panel: scale modes from the fill popover.
+	state.set_selection([rect.id])
+	await process_frame
+	check(props._fill_image_label.visible, "fill row shows Image")
+	props._open_fill_popover()
+	check_eq(props._fill_popover.get_kind(), PaintPopover.KIND_IMAGE, "popover opens on the image page")
+	props._on_image_mode_selected(ImagePaint.MODE_FIT)
+	check_eq(rect.image_mode, ImagePaint.MODE_FIT, "mode changed to fit")
+	props._on_image_rotate()
+	check_eq(rect.image_rotation, 90, "image rotated")
+	props._fill_popover.hide()
+	_key(main, KEY_Z, true)
+	check_eq(rect.image_rotation, 0, "rotation undone")
+	props._on_paint_toggle("fill")
+	check(not rect.has_fill(), "removing the fill clears the image")
+	_key(main, KEY_Z, true)
+	check(rect.has_image_fill(), "fill removal undone")
+
+	# Crop on the canvas: double-click, drag the image, Esc.
+	state.set_selection([rect.id])
+	var center := canvas.world_to_screen(rect.get_bounds().get_center())
+	var dbl := InputEventMouseButton.new()
+	dbl.button_index = MOUSE_BUTTON_LEFT
+	dbl.pressed = true
+	dbl.double_click = true
+	dbl.position = center
+	canvas._gui_input(dbl)
+	_mouse(canvas, center, false)
+	check(canvas.is_crop_editing(), "double-click enters crop")
+	check_eq(rect.image_mode, ImagePaint.MODE_CROP, "crop switches the mode to crop")
+	var crop_before := rect.image_crop
+	_drag(canvas, center, center + Vector2(20, 0))
+	check(not rect.image_crop.is_equal_approx(crop_before), "dragging moves the image inside the layer")
+	check_eq(rect.get_bounds(), Rect2(25, 10, 200, 100), "cropping leaves the layer in place")
+	_key(main, KEY_Z, true)
+	check(rect.image_crop.is_equal_approx(crop_before), "crop drag undone")
+	var esc := InputEventKey.new()
+	esc.keycode = KEY_ESCAPE
+	esc.pressed = true
+	canvas._gui_input(esc)
+	check(not canvas.is_crop_editing(), "Esc leaves crop")
+
+	# Cropping a rotated layer moves the image along the layer's own axes.
+	var turned_before := rect.to_dict()
+	state.document.set_node_props(rect.id, {"rotation": 90.0})
+	state.set_selection([rect.id])
+	canvas.begin_crop_edit(rect.id)
+	var turned_crop := rect.image_crop
+	var turned_center := canvas.world_to_screen(rect.get_center())
+	_drag(canvas, turned_center, turned_center + Vector2(0, -20))
+	check(is_equal_approx(rect.image_crop.position.y, turned_crop.position.y), "dragging up on a 90° layer leaves its local y alone")
+	check(not is_equal_approx(rect.image_crop.position.x, turned_crop.position.x), "dragging up on a 90° layer moves the image along its local x")
+	canvas.end_crop_edit()
+	state.document.set_node_props(rect.id, turned_before)
+	check_eq(state.selection, [rect.id], "layer stays selected after crop")
+
+	# The image survives save and reopen.
+	check_eq(state.save_file(path), OK, "save with images")
+	_key(main, KEY_N, true)
+	main.open_path(path)
+	var reopened_img := state.document.get_node_by_id(rect.id)
+	check(reopened_img != null and state.document.has_image(reopened_img.fill_image), "image fill reopened")
+	DirAccess.remove_absolute(path)
+	await process_frame
+
 	# Shape tools: arrow, polygon and star.
 	state.clear_selection()
 	check(_key(main, KEY_L, false, true), "Shift+L selects the arrow tool")
@@ -1565,7 +1863,7 @@ func _test_ui() -> void:
 	await process_frame
 	check_eq(state.document.current_page.id, page1, "clicking a page row opens it")
 	check_eq([canvas.zoom, canvas.pan], view1, "each page keeps its view")
-	check_eq(layers._list.get_child_count(), 3, "layers panel switches back")
+	check_eq(layers._list.get_child_count(), state.document.get_node_count(), "layers panel switches back")
 	check(_key(main, KEY_PAGEDOWN), "Page Down handled")
 	check_eq(state.document.current_page.id, page2, "Page Down opens the next page")
 	_key(main, KEY_PAGEUP)
@@ -1672,6 +1970,99 @@ func _test_ui_rotation(main: Control, canvas: CanvasView, state: AppState) -> vo
 func _click(canvas: Control, pos: Vector2, shift := false) -> void:
 	_mouse(canvas, pos, true, shift)
 	_mouse(canvas, pos, false, shift)
+
+
+func _test_snapping_ui() -> void:
+	_current = "smart guides UI"
+	print("• smart guides UI")
+	var main: Control = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	await process_frame
+	var sc: CanvasView = main.canvas
+	var ss: AppState = main.state
+	ss.add_new_nodes([_rect(0, 0, 100, 100), _rect(200, 3, 50, 50)], "Sample")
+	var anchor: DesignNode = ss.document.nodes[0]
+	var mover: DesignNode = ss.document.nodes[1]
+	ss.clear_selection()
+	var o := sc.world_to_screen(Vector2.ZERO)
+	_mouse(sc, o + Vector2(225, 28), true)
+	_move(sc, o + Vector2(215, 28))
+	_move(sc, o + Vector2(128, 28))
+	check_eq(mover.position, Vector2(100, 0), "dragging snaps to the other layer's edges")
+	check(sc.get_guides().size() >= 2, "guides show while snapped")
+	_mouse(sc, o + Vector2(128, 28), false)
+	check(sc.get_guides().is_empty(), "guides go away on release")
+	# Ctrl turns snapping off for the drag.
+	_mouse(sc, o + Vector2(125, 25), true)
+	var ev := InputEventMouseMotion.new()
+	ev.ctrl_pressed = true
+	for p in [o + Vector2(130, 25), o + Vector2(128, 27)]:
+		ev.position = p
+		sc._gui_input(ev)
+	check_eq(mover.position, Vector2(103, 2), "Ctrl drag does not snap")
+	_mouse(sc, o + Vector2(128, 27), false)
+	# Drawing snaps the start and end points.
+	ss.set_tool(AppState.Tool.RECT)
+	_drag(sc, o + Vector2(-3, 203), o + Vector2(98, 298))
+	var drawn: DesignNode = ss.document.nodes[2]
+	check_eq(drawn.get_bounds(), Rect2(0, 203, 100, 95), "drawing snaps to the left and right edges above")
+	# Resizing snaps the dragged edge.
+	ss.set_selection([drawn.id])
+	var right_edge := sc.world_to_screen(Vector2(100, 250))
+	_drag(sc, right_edge, right_edge + Vector2(55, 0))
+	check(is_equal_approx(drawn.get_bounds().end.x, 153.0), "the right edge snaps to the layer above (%s)" % drawn.get_bounds().end.x)
+	# Alt measures from the selection to the layer under the pointer.
+	ss.set_selection([mover.id])
+	sc._set_alt_held(true)
+	var hover := InputEventMouseMotion.new()
+	hover.alt_pressed = true
+	hover.position = o + Vector2(50, 50)
+	sc._gui_input(hover)
+	check(sc.get_measure_target() == anchor, "Alt over a layer measures to it")
+	sc._set_alt_held(false)
+	check(sc.get_measure_target() == null, "releasing Alt stops measuring")
+
+	# Inside a frame, children snap to the frame's edges and centre.
+	ss.set_tool(AppState.Tool.FRAME)
+	_drag(sc, o + Vector2(400, 0), o + Vector2(700, 300))
+	var frame: DesignNode = ss.document.get_node_by_id(ss.selection[0])
+	check(frame.is_frame(), "frame drawn")
+	ss.set_tool(AppState.Tool.RECT)
+	_drag(sc, o + Vector2(450, 50), o + Vector2(500, 100))
+	var child: DesignNode = ss.document.get_node_by_id(ss.selection[0])
+	check_eq(child.parent_id, frame.id, "rectangle drawn inside the frame")
+	_drag(sc, o + Vector2(475, 75), o + Vector2(548, 148))
+	check_eq(child.get_bounds().get_center(), frame.get_bounds().get_center(), "child snaps to the frame's centre")
+	sc._set_alt_held(true)
+	hover.position = o + Vector2(650, 250)
+	sc._gui_input(hover)
+	check(sc.get_measure_target() == frame, "Alt inside the parent frame measures to it")
+	sc._set_alt_held(false)
+
+	# Grouped layers do not snap to their own group.
+	ss.set_selection([anchor.id, mover.id])
+	ss.group_selected()
+	ss.set_selection([mover.id])
+	var snapper := sc._make_snapper([mover.id])
+	var group_node: DesignNode = ss.document.get_node_by_id(mover.parent_id)
+	check(group_node != null and group_node.is_group(), "layers grouped")
+	check(not snapper.targets.has(group_node.get_bounds()), "the group around a dragged layer is not a target")
+	check(snapper.targets.has(anchor.get_bounds()), "its sibling still is")
+
+	# Without pixel grid snapping, positions keep fractions.
+	check(_key(main, KEY_APOSTROPHE, true, true), "Ctrl+Shift+' handled")
+	check(not sc.snap_to_pixel_grid, "snap to pixel grid off")
+	main.run_command("toggle_snap_objects")
+	check(not sc.snap_to_objects, "snap to objects off")
+	sc.zoom_at(o, 2.0)
+	ss.set_selection([drawn.id])
+	var ap := sc.world_to_screen(drawn.get_bounds().get_center())
+	_drag(sc, ap, ap + Vector2(7, 0))
+	check_eq(drawn.position.x, 3.5, "half-pixel move without pixel snapping")
+	await process_frame
+	main.queue_free()
+	await process_frame
 
 
 func _test_containers_ui() -> void:
@@ -2130,6 +2521,326 @@ func _test_path_ui() -> void:
 	check_eq(state.document.to_dict(), saved, "vectors reopen unchanged")
 	DirAccess.remove_absolute(path)
 	await process_frame
+	main.queue_free()
+	await process_frame
+
+
+# --- Export -----------------------------------------------------------------
+
+func _decode_png(data: PackedByteArray) -> Image:
+	var img := Image.new()
+	img.load_png_from_buffer(data)
+	return img
+
+
+## A document holding `nodes` (in order, back to front) and an export of `node`.
+func _export_doc(nodes: Array) -> DesignDocument:
+	var doc := DesignDocument.new()
+	for n in nodes:
+		doc.add_node(n)
+	return doc
+
+
+func _render_png(doc: DesignDocument, node: DesignNode, scale := "1x") -> Image:
+	var t := DesignExporter.layer_target(doc, node, [DesignExporter.make_setting(scale)])
+	return _decode_png(DesignExporter.render(t, DesignExporter.make_setting(scale)))
+
+
+func _render_svg(doc: DesignDocument, node: DesignNode) -> String:
+	var t := DesignExporter.layer_target(doc, node, [DesignExporter.make_setting("1x", "", "SVG")])
+	return DesignExporter.render(t, DesignExporter.make_setting("1x", "", "SVG")).get_string_from_utf8()
+
+
+func _dark_pixels(img: Image) -> int:
+	var count := 0
+	for y in img.get_height():
+		for x in img.get_width():
+			var c := img.get_pixel(x, y)
+			if c.a > 0.5 and c.v < 0.5:
+				count += 1
+	return count
+
+
+func _test_export_settings() -> void:
+	check_eq(DesignExporter.normalize_scale("2"), "2x", "bare number is a multiplier")
+	check_eq(DesignExporter.normalize_scale(" 0.5X "), "0.5x", "scale is trimmed and lowercased")
+	check_eq(DesignExporter.normalize_scale("512W"), "512w", "fixed width")
+	check_eq(DesignExporter.normalize_scale("300h"), "300h", "fixed height")
+	check_eq(DesignExporter.normalize_scale("abc"), "1x", "junk falls back to 1x")
+	check_eq(DesignExporter.normalize_scale("-2x"), "1x", "negative falls back to 1x")
+	check_eq(DesignExporter.normalize_format("jpeg"), "JPG", "jpeg is JPG")
+	check_eq(DesignExporter.normalize_format("gif"), "PNG", "unknown format is PNG")
+	check_eq(DesignExporter.scale_factor("100w", Vector2(50, 10)), 2.0, "width constraint scale")
+	check_eq(DesignExporter.scale_factor("5h", Vector2(50, 10)), 0.5, "height constraint scale")
+	var first := DesignExporter.next_setting([])
+	check_eq(first, {"scale": "1x", "suffix": "", "format": "PNG"}, "first setting is 1x PNG")
+	var second := DesignExporter.next_setting([first])
+	check_eq(second, {"scale": "2x", "suffix": "@2x", "format": "PNG"}, "next setting steps up")
+	check_eq(DesignExporter.next_setting([first, second])["scale"], "3x", "and again")
+	check_eq(DesignExporter.normalize_settings("nope"), [], "bad settings list is empty")
+	check_eq(DesignExporter.sanitize_file_name("a/b:c"), "a_b_c", "file names are cleaned")
+
+
+func _test_export_render() -> void:
+	var r := _rect(10, 20, 40, 30)
+	r.name = "Box"
+	r.fill = Color("#ff0000")
+	var doc := _export_doc([r])
+	var t := DesignExporter.layer_target(doc, r, [DesignExporter.make_setting()])
+	check_eq(t["bounds"], Rect2(10, 20, 40, 30), "layer bounds")
+	var img := _render_png(doc, r)
+	check_eq(img.get_size(), Vector2i(40, 30), "1x PNG size")
+	var c := img.get_pixel(20, 15)
+	check(c.r > 0.95 and c.g < 0.05 and c.a > 0.95, "PNG pixel is the fill (%s)" % c)
+	check_eq(_render_png(doc, r, "2x").get_size(), Vector2i(80, 60), "2x PNG size")
+	check_eq(_render_png(doc, r, "20w").get_size(), Vector2i(20, 15), "width-constrained PNG size")
+
+	# Strokes are centred, so they grow the exported area.
+	r.stroke = Color("#0000ff")
+	r.stroke_width = 4
+	check_eq(DesignExporter.layer_target(doc, r)["bounds"], Rect2(8, 18, 44, 34), "stroke grows the bounds")
+	img = _render_png(doc, r)
+	check_eq(img.get_size(), Vector2i(44, 34), "stroked PNG size")
+	c = img.get_pixel(1, 17)
+	check(c.b > 0.9 and c.a > 0.9, "edge pixel is the stroke (%s)" % c)
+
+	# SVG keeps shape types and is shifted to the exported area.
+	var svg := _render_svg(doc, r)
+	check(svg.begins_with("<svg"), "SVG starts with <svg")
+	check(svg.contains('width="44" height="34" viewBox="0 0 44 34"'), "SVG size and view box")
+	check(svg.contains('<g transform="translate(-8 -18)">'), "SVG moves the area to the origin")
+	check(svg.contains('<rect x="10" y="20" width="40" height="30" fill="#FF0000" stroke="#0000FF" stroke-width="4"/>'), "SVG rect (%s)" % svg)
+	var t2 := DesignExporter.layer_target(doc, r)
+	var svg2x := DesignExporter.render(t2, DesignExporter.make_setting("2x", "", "SVG")).get_string_from_utf8()
+	check(svg2x.contains('width="88" height="68" viewBox="0 0 44 34"'), "2x SVG scales the size, not the content")
+	r.corner_radius = 6
+	r.opacity = 0.5
+	r.fill = Color(1, 0, 0, 0.25)
+	svg = DesignExporter.node_to_svg(r)
+	check(svg.contains('rx="6"') and svg.contains('fill-opacity="0.25"') and svg.contains('opacity="0.5"'), "SVG radius and opacity (%s)" % svg)
+
+	# Ellipse corners stay transparent; JPG has no alpha.
+	var e := DesignNode.create(DesignNode.TYPE_ELLIPSE)
+	e.size = Vector2(40, 40)
+	var edoc := _export_doc([e])
+	img = _render_png(edoc, e)
+	check(img.get_pixel(1, 1).a < 0.05, "ellipse corner is transparent")
+	check(img.get_pixel(20, 20).a > 0.95, "ellipse centre is filled")
+	var et := DesignExporter.layer_target(edoc, e)
+	var jpg := Image.new()
+	check_eq(jpg.load_jpg_from_buffer(DesignExporter.render(et, DesignExporter.make_setting("1x", "", "JPG"))), OK, "JPG decodes")
+	var corner := jpg.get_pixel(1, 1)
+	check(corner.r > 0.9 and corner.g > 0.9 and corner.b > 0.9, "JPG corner is white (%s)" % corner)
+
+	# The page exports every visible layer on its background.
+	var pdoc := DesignDocument.new()
+	pdoc.background = Color("#00ff00")
+	var a := _rect(0, 0, 10, 10)
+	a.fill = Color.BLACK
+	var b := _rect(30, 0, 10, 10)
+	b.fill = Color.BLACK
+	var hidden := _rect(100, 100, 10, 10)
+	hidden.visible = false
+	for n in [a, b, hidden]:
+		pdoc.add_node(n)
+	var page := DesignExporter.page_target(pdoc, [DesignExporter.make_setting()])
+	check_eq(page["name"], "Page 1", "page export is named after the page")
+	check_eq(page["bounds"], Rect2(0, 0, 40, 10), "page bounds skip hidden layers")
+	img = _decode_png(DesignExporter.render(page, DesignExporter.make_setting()))
+	check_eq(img.get_size(), Vector2i(40, 10), "page PNG size")
+	c = img.get_pixel(20, 5)
+	check(c.g > 0.95 and c.r < 0.05, "gap shows the page background (%s)" % c)
+
+	# File names: name + suffix + extension, made unique.
+	var settings := [DesignExporter.make_setting(), DesignExporter.make_setting("2x", "@2x"), DesignExporter.make_setting("1x", "", "SVG")]
+	var files := DesignExporter.build_files([DesignExporter.layer_target(edoc, e, settings), DesignExporter.layer_target(edoc, e, [DesignExporter.make_setting()])])
+	check_eq(files.map(func(f): return f["file_name"]), ["Ellipse.png", "Ellipse@2x.png", "Ellipse.svg", "Ellipse 2.png"], "export file names")
+
+
+func _test_export_layer_types() -> void:
+	# Frames clip their children; the export covers the frame.
+	var frame := DesignNode.create(DesignNode.TYPE_FRAME)
+	frame.name = "Card"
+	frame.size = Vector2(20, 20)
+	var child := _rect(10, 10, 40, 40)
+	child.fill = Color("#ff0000")
+	child.parent_id = frame.id
+	var doc := _export_doc([frame, child])
+	check_eq(DesignExporter.layer_target(doc, frame)["bounds"], Rect2(0, 0, 20, 20), "clipping frame bounds")
+	var img := _render_png(doc, frame)
+	check_eq(img.get_size(), Vector2i(20, 20), "frame PNG size")
+	var c := img.get_pixel(15, 15)
+	check(c.r > 0.95 and c.g < 0.05, "child drawn inside the frame (%s)" % c)
+	c = img.get_pixel(3, 3)
+	check(c.r > 0.95 and c.g > 0.95 and c.b > 0.95 and c.a > 0.95, "frame fill behind (%s)" % c)
+	check(_render_svg(doc, frame).contains("clip-path="), "SVG clips the frame")
+	frame.clip_content = false
+	check_eq(DesignExporter.layer_target(doc, frame)["bounds"], Rect2(0, 0, 50, 50), "unclipped frame includes children")
+	frame.clip_content = true
+
+	# Groups export their children only.
+	var g1 := _rect(0, 0, 10, 10)
+	var g2 := _rect(20, 30, 10, 10)
+	var group := DesignNode.create(DesignNode.TYPE_GROUP)
+	g1.parent_id = group.id
+	g2.parent_id = group.id
+	var gdoc := _export_doc([group, g1, g2])
+	check_eq(DesignExporter.layer_target(gdoc, group)["bounds"], Rect2(0, 0, 30, 40), "group bounds are its children")
+	check(_render_png(gdoc, group).get_pixel(15, 15).a < 0.05, "space between grouped layers is transparent")
+
+	# Rotation and flips.
+	var turned := _rect(0, 0, 40, 20)
+	turned.rotation = 90
+	var tdoc := _export_doc([turned])
+	check_eq(_render_png(tdoc, turned).get_size(), Vector2i(20, 40), "rotated layer exports its rotated bounds")
+	check(_render_svg(tdoc, turned).contains('transform="matrix('), "SVG keeps the rotation")
+	var flipped := _rect(0, 0, 10, 10)
+	flipped.flip_x = true
+	check(DesignExporter.node_to_svg(flipped).contains("matrix(-1 0 0 1"), "SVG keeps a flip")
+
+	# Vector paths keep their curves.
+	var vec := DesignNode.create(DesignNode.TYPE_VECTOR)
+	vec.stroke_width = 4
+	vec.apply_dict(DesignNode.path_props(PackedVector2Array([Vector2(0, 0), Vector2(40, 0)]), PackedVector2Array([Vector2.ZERO, Vector2(-10, 20)]), PackedVector2Array([Vector2(10, 20), Vector2.ZERO]), false))
+	var vdoc := _export_doc([vec])
+	var vsvg := _render_svg(vdoc, vec)
+	check(vsvg.contains(" C") and vsvg.contains('stroke-linecap="round"'), "SVG path has the curve (%s)" % vsvg)
+	check(_dark_pixels(_render_png(vdoc, vec)) > 20, "vector stroke rasterizes")
+
+	# Text goes out as outlines.
+	var text := DesignNode.create(DesignNode.TYPE_TEXT)
+	text.apply_dict({"text": "Hi there", "font_size": 32.0})
+	var xdoc := _export_doc([text])
+	var xsvg := _render_svg(xdoc, text)
+	check(not xsvg.contains("<text") and xsvg.contains("<path d=\"M"), "text becomes outlines")
+	var timg := _render_png(xdoc, text, "2x")
+	check_eq(timg.get_size(), DesignExporter.pixel_size(text.get_bounds(), 2.0), "text PNG size")
+	check(_dark_pixels(timg) > 200, "text glyphs rasterize (%d dark pixels)" % _dark_pixels(timg))
+
+	# Polygons and stars.
+	var star := DesignNode.create(DesignNode.TYPE_STAR)
+	star.size = Vector2(40, 40)
+	var poly := DesignNode.create(DesignNode.TYPE_POLYGON)
+	poly.size = Vector2(40, 40)
+	check(DesignExporter.node_to_svg(star).begins_with("<path d=\"M"), "star exports as a path")
+	check(DesignExporter.node_to_svg(poly).begins_with("<path d=\"M"), "polygon exports as a path")
+	var sdoc := _export_doc([star])
+	var simg := _render_png(sdoc, star)
+	check(simg.get_pixel(20, 22).a > 0.9 and simg.get_pixel(2, 38).a < 0.1, "star fills its middle, not its corners")
+
+	# Arrows on lines.
+	var arrow := DesignNode.create(DesignNode.TYPE_LINE)
+	arrow.position = Vector2(0, 10)
+	arrow.size = Vector2(60, 0)
+	arrow.stroke_width = 2
+	var plain_bounds := DesignExporter.render_bounds(arrow)
+	check_eq(plain_bounds, Rect2(0, 9, 60, 2), "line bounds include the stroke")
+	arrow.end_cap = DesignNode.CAP_TRIANGLE_ARROW
+	check(DesignExporter.render_bounds(arrow).size.y > plain_bounds.size.y, "arrow head grows the bounds")
+	check(DesignExporter.node_to_svg(arrow).contains("<polygon"), "SVG draws the arrow head")
+
+	# Image fills are embedded.
+	var idoc := DesignDocument.new()
+	var src := Image.create(4, 4, false, Image.FORMAT_RGBA8)
+	src.fill(Color(0, 0, 1))
+	var key := idoc.add_image(src.save_png_to_buffer())
+	var pic := _rect(0, 0, 20, 20)
+	pic.fill = Color.WHITE
+	pic.fill_image = key
+	idoc.add_node(pic)
+	check(_render_svg(idoc, pic).contains("data:image/png;base64,"), "SVG embeds the image")
+	c = _render_png(idoc, pic).get_pixel(10, 10)
+	check(c.b > 0.9 and c.r < 0.1 and c.a > 0.9, "PNG shows the image fill (%s)" % c)
+
+
+func _test_export_model() -> void:
+	var s := _state()
+	s.add_new_nodes([_rect(0, 0, 10, 10)], "Add")
+	var r: DesignNode = s.document.nodes[0]
+	s.set_export_settings([r.id], [DesignExporter.make_setting("2x", "@2x", "svg")])
+	check_eq(r.export_settings, [{"scale": "2x", "suffix": "@2x", "format": "SVG"}], "settings stored on the layer")
+	s.undo_redo.undo()
+	check_eq(r.export_settings, [], "undo removes the settings")
+	s.undo_redo.redo()
+	check_eq(r.export_settings.size(), 1, "redo restores them")
+	s.set_page_export_settings([DesignExporter.make_setting()])
+	check_eq(s.document.export_settings.size(), 1, "page settings")
+	s.undo_redo.undo()
+	check_eq(s.document.export_settings.size(), 0, "page settings undo")
+	s.undo_redo.redo()
+
+	var copy := DesignDocument.new()
+	check_eq(copy.load_dict(JSON.parse_string(JSON.stringify(s.document.to_dict()))), OK, "reload")
+	check_eq(copy.export_settings.size(), 1, "page settings survive a save")
+	check_eq(copy.nodes[0].export_settings, r.export_settings, "layer settings survive a save")
+	check_eq(r.clone_with_new_id().export_settings, r.export_settings, "duplicates keep settings")
+	check_eq(s.get_all_export_targets().size(), 2, "page and layer are exportable")
+	s.queue_free()
+
+
+func _test_export_ui() -> void:
+	_current = "export UI"
+	print("• export UI")
+	var main: Control = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	await process_frame
+	var state: AppState = main.state
+	state.add_new_nodes([_rect(0, 0, 120, 80)], "Add")
+	var rect: DesignNode = state.document.nodes[0]
+	rect.name = "Rectangle 1"
+	state.set_selection([rect.id])
+	await process_frame
+	var exports: ExportSection = main.properties.export_section
+	check(not exports._export_button.visible, "no export button before settings")
+	exports.add_setting()
+	check_eq(rect.export_settings.size(), 1, "+ adds an export setting")
+	await process_frame
+	check(exports._export_button.visible, "export button appears")
+	check_eq(exports.get_export_button_text(), "Export Rectangle 1", "export button names the layer")
+	exports.add_setting()
+	check_eq(rect.export_settings[1]["scale"], "2x", "second setting is 2x")
+	await process_frame
+	check_eq(exports._rows.get_child_count(), 2, "a row per setting")
+	var format_button: DropdownButton = exports._rows.get_child(1).get_node("Format")
+	format_button.option_chosen.emit("SVG")
+	check_eq(rect.export_settings[1]["format"], "SVG", "format menu changes the format")
+	await process_frame
+	var scale_edit: LineEdit = exports._rows.get_child(0).get_node("Scale")
+	scale_edit.text = "3"
+	scale_edit.text_submitted.emit("3")
+	check_eq(rect.export_settings[0]["scale"], "3x", "typed scale is normalized")
+	_key(main, KEY_Z, true)
+	check_eq(rect.export_settings[0]["scale"], "1x", "scale change undoes")
+	exports.remove_setting(1)
+	check_eq(rect.export_settings.size(), 1, "- removes a setting")
+	var requested := []
+	exports.export_requested.connect(func(t): requested.append_array(t))
+	exports.request_export()
+	check_eq(requested.size(), 1, "export button requests the selection")
+	await process_frame
+	check_eq(main._pending_export.size(), 1, "export waits for a save location")
+	main._export_file_dialog.hide()
+	var out_dir := ProjectSettings.globalize_path("user://export_test")
+	DirAccess.make_dir_recursive_absolute(out_dir)
+	var files := DesignExporter.build_files(requested)
+	check_eq(main.write_export(files, out_dir, true), OK, "export writes files")
+	check(FileAccess.file_exists(out_dir.path_join("Rectangle 1.png")), "PNG written to the folder")
+	var single := out_dir.path_join("single")
+	check_eq(main.write_export(files, single, false), OK, "single export writes a file")
+	check(FileAccess.file_exists(single + ".png"), "extension added to a single file")
+	for f in DirAccess.get_files_at(out_dir):
+		DirAccess.remove_absolute(out_dir.path_join(f))
+	DirAccess.remove_absolute(out_dir)
+	check(_key(main, KEY_E, true, true), "Ctrl+Shift+E handled")
+	var dialog: ExportDialog = main._export_dialog
+	await process_frame
+	check(dialog.visible, "export dialog opens")
+	check_eq(dialog.get_checked_targets().size(), 1, "dialog lists layers with settings")
+	dialog.hide()
+	state.clear_selection()
+	await process_frame
+	check_eq(exports.get_export_button_text(), "Export Page 1", "nothing selected exports the page")
 	main.queue_free()
 	await process_frame
 
