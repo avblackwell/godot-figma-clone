@@ -55,6 +55,8 @@ var flip_y := false
 var parent_id := ""
 ## Frames only: hide the parts of children outside the frame.
 var clip_content := true
+## Shadows and blurs, top row first (see DesignEffect).
+var effects: Array = []
 
 
 static func create(node_type: String) -> DesignNode:
@@ -335,6 +337,7 @@ func to_dict() -> Dictionary:
 		"flip_y": flip_y,
 		"parent_id": parent_id,
 		"clip_content": clip_content,
+		"effects": DesignEffect.copy_list(effects),
 	}
 
 
@@ -378,6 +381,8 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		parent_id = str(data["parent_id"])
 	if data.has("clip_content"):
 		clip_content = bool(data["clip_content"])
+	if data.has("effects"):
+		effects = DesignEffect.normalize_list(data["effects"])
 	if not has_own_rotation():
 		rotation = 0.0
 		flip_x = false

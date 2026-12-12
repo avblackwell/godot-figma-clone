@@ -12,6 +12,7 @@ extends VBoxContainer
 ## its children along (see AppState.transform_subtrees).
 
 var state: AppState
+var effects_section: EffectsSection
 var _title: Label
 var _page_section: VBoxContainer
 var _selection_section: VBoxContainer
@@ -238,6 +239,10 @@ func _build_selection_section() -> void:
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = SIZE_EXPAND_FILL
 	_stroke_rows.add_child(_pair(weight, spacer))
+
+	effects_section = EffectsSection.new()
+	_selection_section.add_child(effects_section)
+	effects_section.setup(state)
 
 
 # --- Refresh ----------------------------------------------------------------

@@ -42,6 +42,8 @@ func _run() -> void:
 	_test("ordering and selecting inside containers", _test_nested_ordering)
 	await _test_ui()
 	await _test_containers_ui()
+	_test("effects model and files", _test_effects_model)
+	await _test_effects_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
 
@@ -1343,5 +1345,158 @@ func _test_containers_ui() -> void:
 	frame.clip_content = true
 	canvas.queue_redraw()
 	await process_frame
+	main.queue_free()
+	await process_frame
+
+
+# --- Effects ----------------------------------------------------------------
+
+func _test_effects_model() -> void:
+	var shadow := DesignEffect.create(DesignEffect.DROP_SHADOW)
+	check_eq(shadow["y"], 4.0, "drop shadow defaults to 4 px down")
+	check_eq(shadow["blur"], 4.0, "drop shadow defaults to a blur of 4")
+	check_eq(shadow["color"], "00000040", "drop shadow defaults to 25% black")
+	check_eq(DesignEffect.create(DesignEffect.LAYER_BLUR).keys().size(), 3, "blurs only carry type, visible and blur")
+
+	check(DesignEffect.normalize({"type": "glow"}).is_empty(), "unknown effect types are dropped")
+	check(DesignEffect.normalize("nonsense").is_empty(), "non-dictionaries are dropped")
+	var cleaned := DesignEffect.normalize({"type": DesignEffect.INNER_SHADOW, "blur": -5, "x": "3", "show_behind": true})
+	check_eq(cleaned["blur"], 0.0, "negative blur clamps to 0")
+	check_eq(cleaned["x"], 3.0, "numeric strings are read")
+	check_eq(cleaned["show_behind"], false, "only drop shadows can show behind")
+
+	var converted := DesignEffect.change_type(DesignEffect.normalize({"type": DesignEffect.DROP_SHADOW, "x": 7, "blur": 9, "visible": false}), DesignEffect.INNER_SHADOW)
+	check_eq(converted["type"], DesignEffect.INNER_SHADOW, "type changed")
+	check_eq(converted["x"], 7.0, "shadow values kept when switching shadow kinds")
+	check_eq(converted["visible"], false, "visibility kept when switching")
+	var blur := DesignEffect.change_type(converted, DesignEffect.BACKGROUND_BLUR)
+	check_eq(blur["blur"], 9.0, "blur kept when switching to a blur")
+	check(not blur.has("x"), "blurs drop shadow values")
+
+	var hidden := DesignEffect.create()
+	hidden["visible"] = false
+	check(DesignEffect.active([hidden, DesignEffect.normalize({"type": DesignEffect.LAYER_BLUR, "blur": 0})]).is_empty(), "hidden effects and zero blurs are inactive")
+	var b := DesignEffect.visual_bounds([DesignEffect.normalize({"type": DesignEffect.DROP_SHADOW, "x": 10, "y": 0, "blur": 0, "spread": 5})], Rect2(0, 0, 100, 100))
+	check_eq(b, Rect2(0, -5, 115, 110), "drop shadow bounds include offset and spread")
+
+	var r := _rect(0, 0, 50, 50)
+	r.effects = [DesignEffect.create(DesignEffect.DROP_SHADOW), DesignEffect.create(DesignEffect.BACKGROUND_BLUR)]
+	var d := r.to_dict()
+	d["effects"][0]["x"] = 99.0
+	check_eq(r.effects[0]["x"], 0.0, "to_dict copies effects")
+	var copy := DesignNode.from_dict(r.to_dict())
+	check_eq(copy.effects, r.effects, "effects round-trip through a dictionary")
+	check_eq(r.clone_with_new_id().effects.size(), 2, "duplicates keep effects")
+
+	var doc := DesignDocument.new()
+	doc.add_node(r)
+	var path := OS.get_cache_dir().path_join("effects_test.gdesign")
+	check_eq(doc.save_to_file(path), OK, "document with effects saves")
+	var loaded := DesignDocument.new()
+	check_eq(loaded.load_from_file(path), OK, "document with effects loads")
+	check_eq(loaded.nodes[0].effects, r.effects, "effects survive save and load")
+	DirAccess.remove_absolute(path)
+
+	var old := DesignNode.from_dict({"type": "rect", "id": "a"})
+	check(old.effects.is_empty(), "files without effects load with none")
+
+
+func _test_effects_ui() -> void:
+	_current = "effects UI"
+	print("• effects UI")
+	var main: Control = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	await process_frame
+	var canvas: CanvasView = main.canvas
+	var state: AppState = main.state
+	var a := _rect(0, 0, 100, 80)
+	var b := _rect(200, 0, 100, 80)
+	state.add_new_nodes([a, b], "Add")
+	a = state.document.get_node_by_id(a.id)
+	b = state.document.get_node_by_id(b.id)
+	state.set_selection([a.id])
+	await process_frame
+	var section: EffectsSection = main.properties.effects_section
+	check(section.is_visible_in_tree(), "effects section shown for a selection")
+	check_eq(section._rows.get_child_count(), 0, "no effect rows yet")
+
+	section._add_button.pressed.emit()
+	check_eq(a.effects.size(), 1, "+ adds an effect")
+	check_eq(a.effects[0]["type"], DesignEffect.DROP_SHADOW, "the first effect is a drop shadow")
+	await process_frame
+	check_eq(section._rows.get_child_count(), 1, "a row per effect")
+	section.add_effect()
+	section.set_effect_type(0, DesignEffect.LAYER_BLUR)
+	check_eq(a.effects[0]["type"], DesignEffect.LAYER_BLUR, "new effects go on top and change type")
+	check_eq(a.effects[1]["type"], DesignEffect.DROP_SHADOW, "older effect moves down")
+
+	section.toggle_visible(1)
+	check(not a.effects[1]["visible"], "eye hides an effect")
+	_key(main, KEY_Z, true)
+	check(a.effects[1]["visible"], "hiding an effect undoes")
+	_key(main, KEY_Z, true, true)
+	check(not a.effects[1]["visible"], "and redoes")
+	section.toggle_visible(1)
+
+	# Settings popover.
+	await process_frame
+	section.open_settings(1)
+	await process_frame
+	var pop: EffectPopover = section._popover
+	check(pop.visible, "settings button opens the popover")
+	check(pop._shadow_box.visible and pop._behind.visible, "drop shadow settings show position and show-behind")
+	var x: NumberField = pop._fields["x"]
+	x.text = "12"
+	x._commit_text()
+	check_eq(a.effects[1]["x"], 12.0, "typing X moves the shadow")
+	var blur_field: NumberField = pop._fields["blur"]
+	blur_field.scrub_started.emit()
+	blur_field.value_scrubbed.emit(10.0)
+	check_eq(a.effects[1]["blur"], 10.0, "scrubbing blur updates live")
+	blur_field.value_committed.emit(20.0)
+	check_eq(a.effects[1]["blur"], 20.0, "scrub end commits")
+	_key(main, KEY_Z, true)
+	check_eq(a.effects[1]["blur"], 4.0, "a whole scrub undoes in one step")
+	pop._fields["opacity"].text = "50"
+	pop._fields["opacity"]._commit_text()
+	check_eq(a.effects[1]["color"], "00000080", "opacity sets the shadow colour's alpha")
+	pop._hex.text = "ff0000"
+	pop._on_hex()
+	check_eq(a.effects[1]["color"], "ff000080", "hex keeps the opacity")
+	pop._behind.button_pressed = true
+	check(a.effects[1]["show_behind"], "show behind transparent areas toggles")
+	section.open_settings(0)
+	await process_frame
+	check(not pop._shadow_box.visible, "blur settings hide shadow values")
+
+	# Canvas renders the effect chains.
+	canvas.queue_redraw()
+	await process_frame
+	await process_frame
+	check(canvas.effects._entries.has(a.id), "canvas builds an effect chain for the layer")
+	check(not canvas.effects._entries.has(b.id), "layers without effects get no chain")
+
+	# Multi-selection.
+	state.set_selection([a.id, b.id])
+	await process_frame
+	check(not pop.visible, "changing the selection closes the popover")
+	check(section._mixed_label.visible, "different effects show as mixed")
+	section.add_effect()
+	check_eq(a.effects.size(), 1, "+ replaces mixed effects")
+	check_eq(a.effects, b.effects, "both layers get the same effects")
+	section.set_values(0, {"y": 8.0})
+	check(a.effects[0]["y"] == 8.0 and b.effects[0]["y"] == 8.0, "edits apply to every selected layer")
+	section.remove_effect(0)
+	check(a.effects.is_empty() and b.effects.is_empty(), "minus removes the effect from both")
+	_key(main, KEY_Z, true)
+	check_eq(b.effects.size(), 1, "removal undoes")
+
+	# Hidden layers and deleted layers drop their chains.
+	state.delete_nodes([a.id])
+	canvas.queue_redraw()
+	await process_frame
+	await process_frame
+	check(not canvas.effects._entries.has(a.id), "deleted layers free their effect chain")
 	main.queue_free()
 	await process_frame
