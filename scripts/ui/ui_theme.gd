@@ -58,26 +58,26 @@ static func build() -> Theme:
 	var t := Theme.new()
 	var font := ui_font()
 	t.default_font = font
-	t.default_font_size = 12
+	t.default_font_size = 11
 
 	var bold := FontVariation.new()
 	bold.base_font = font
 	bold.variation_embolden = 0.55
 	t.set_type_variation("SectionLabel", "Label")
 	t.set_font("font", "SectionLabel", bold)
-	t.set_font_size("font_size", "SectionLabel", 12)
+	t.set_font_size("font_size", "SectionLabel", 11)
 	t.set_type_variation("SecondaryLabel", "Label")
 	t.set_color("font_color", "SecondaryLabel", TEXT_SECONDARY)
 	t.set_font_size("font_size", "SecondaryLabel", 11)
 
 	t.set_color("font_color", "Label", TEXT)
 
-	var field := box(FIELD, 5, 8, 5)
+	var field := box(FIELD, 5, 8, 4)
 	var field_focus := bordered(PANEL, ACCENT, 5)
 	field_focus.content_margin_left = 8
 	field_focus.content_margin_right = 8
-	field_focus.content_margin_top = 5
-	field_focus.content_margin_bottom = 5
+	field_focus.content_margin_top = 4
+	field_focus.content_margin_bottom = 4
 	t.set_stylebox("normal", "LineEdit", field)
 	t.set_stylebox("focus", "LineEdit", field_focus)
 	t.set_stylebox("read_only", "LineEdit", field)
@@ -149,4 +149,6 @@ static func build() -> Theme:
 	t.set_stylebox("grabber", "VScrollBar", grabber)
 	t.set_stylebox("grabber_highlight", "VScrollBar", box(Color(0, 0, 0, 0.3), 3, 0, 0))
 	t.set_stylebox("grabber_pressed", "VScrollBar", box(Color(0, 0, 0, 0.4), 3, 0, 0))
+
 	return t
+

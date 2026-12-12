@@ -1,0 +1,696 @@
+class_name EditorWorkspace
+extends Control
+## One open document: navigation rail, layers panel, canvas with the floating
+## tool bar, and the design panel. Each file tab owns one workspace, with its
+## own document, selection, undo history and view.
+
+## The document name or unsaved-changes state changed.
+signal title_changed
+
+const RAIL_WIDTH := 48.0
+
+var state: AppState
+var canvas: CanvasView
+var layers: LayersPanel
+var pages: PagesPanel
+var properties: PropertiesPanel
+## Runs a command by name (set by the window, which also handles app-level
+## commands such as opening files and switching tabs).
+var command_sink: Callable
+## Receives key events from the canvas.
+var shortcut_handler: Callable
+var minimized := false
+var ui_hidden := false
+
+var _rail: Control
+var _rail_sep: Control
+var _rail_layers: ToolbarButton
+var _rail_find: ToolbarButton
+var _left_panel: Control
+var _left_sep: Control
+var _left_splitter: PanelSplitter
+var _right_panel: Control
+var _right_sep: Control
+var _right_splitter: PanelSplitter
+var _mini_bar: Control
+var _mini_title: Label
+var _toolbar: Control
+var _title_label: Label
+var _subtitle_label: Label
+var _zoom_button: Button
+var _move_button: ToolbarButton
+var _shape_button: ToolbarButton
+var _shape_menu: PopupMenu
+var _pen_button: ToolbarButton
+## The drawing tool the toolbar's pen button shows (last one used).
+var _last_pen_tool: int = AppState.Tool.PEN
+var _text_button: ToolbarButton
+var _frame_button: ToolbarButton
+var _view_menu: PopupMenu
+var _context_menu: PopupMenu
+
+
+func _init() -> void:
+	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	state = AppState.new()
+	state.name = "AppState"
+	add_child(state)
+
+
+func _ready() -> void:
+	_build()
+	state.tool_changed.connect(func(_t): _update_tool_buttons())
+	state.file_state_changed.connect(_on_file_state_changed)
+	state.selection_changed.connect(_update_panels)
+	canvas.view_changed.connect(_update_zoom_label)
+	_update_tool_buttons()
+	_on_file_state_changed()
+	_update_zoom_label()
+
+
+func _send(command: String) -> void:
+	if command_sink.is_valid():
+		command_sink.call(command)
+	else:
+		run_command(command)
+
+
+func get_title() -> String:
+	return state.get_document_title()
+
+
+## True for a fresh, untouched, untitled document (reused when opening a file).
+func is_pristine() -> bool:
+	return state.file_path == "" and not state.is_dirty() and state.document.get_page_count() == 1 and state.document.get_node_count() == 0
+
+
+# --- Commands ---------------------------------------------------------------
+
+func run_command(command: String) -> void:
+	if canvas.is_dragging():
+		return
+	if not command.begins_with("tool_") and not command.begins_with("zoom"):
+		canvas.finish_path_session()
+	if state.is_editing_path():
+		match command:
+			"delete":
+				state.delete_points()
+				return
+			"select_all":
+				canvas.path_tools.select_all_points()
+				return
+			"deselect":
+				state.exit_path_edit()
+				return
+	if canvas.is_editing_text() and _run_text_edit_command(command):
+		return
+	match command:
+		"undo":
+			state.undo_redo.undo()
+		"redo":
+			state.undo_redo.redo()
+		"copy":
+			state.copy_selected()
+		"cut":
+			state.cut_selected()
+		"paste":
+			state.paste()
+		"duplicate":
+			state.duplicate_selected()
+		"delete":
+			state.delete_selected()
+		"select_all":
+			state.select_all()
+		"deselect":
+			if layers.is_searching():
+				layers.show_search(false)
+			elif state.tool != AppState.Tool.MOVE:
+				state.set_tool(AppState.Tool.MOVE)
+			elif not state.select_parent():
+				# Esc steps out of frames and groups before clearing.
+				state.clear_selection()
+		"frame_selection":
+			state.frame_selected()
+		"group":
+			state.group_selected()
+		"ungroup":
+			state.ungroup_selected()
+		"select_children":
+			var picked := state.get_selected_nodes()
+			if picked.size() == 1 and picked[0].type == DesignNode.TYPE_TEXT:
+				canvas.begin_text_edit(picked[0].id, true)
+			else:
+				state.select_children()
+		"select_parent":
+			state.select_parent()
+		"tool_frame":
+			state.set_tool(AppState.Tool.FRAME)
+		"find":
+			_show_left("find")
+		"zoom_in":
+			canvas.zoom_in()
+		"zoom_out":
+			canvas.zoom_out()
+		"zoom_fit":
+			canvas.zoom_to_fit()
+		"zoom_selection":
+			canvas.zoom_to_selection()
+		"zoom_50":
+			canvas.set_zoom_centered(0.5)
+		"zoom_100":
+			canvas.set_zoom_centered(1.0)
+		"zoom_200":
+			canvas.set_zoom_centered(2.0)
+		"toggle_rulers":
+			canvas.show_rulers = not canvas.show_rulers
+			_update_view_menu()
+		"toggle_outlines":
+			canvas.outline_mode = not canvas.outline_mode
+			_update_view_menu()
+		"toggle_pixel_grid":
+			canvas.show_pixel_grid = not canvas.show_pixel_grid
+			_update_view_menu()
+		"toggle_minimize":
+			set_minimized(not minimized)
+		"toggle_ui":
+			ui_hidden = not ui_hidden
+			_update_panels()
+		"bring_to_front":
+			state.bring_to_front()
+		"bring_forward":
+			state.bring_forward()
+		"send_backward":
+			state.send_backward()
+		"send_to_back":
+			state.send_to_back()
+		"toggle_visible":
+			state.toggle_visible_selected()
+		"toggle_lock":
+			state.toggle_locked_selected()
+		"flip_horizontal":
+			state.flip_selected(true)
+		"flip_vertical":
+			state.flip_selected(false)
+		"rotate_90":
+			state.rotate_selected(-90.0, "Rotate 90° right")
+		"align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom":
+			state.align_selection(command.trim_prefix("align_"))
+		"tool_move":
+			state.set_tool(AppState.Tool.MOVE)
+		"tool_hand":
+			state.set_tool(AppState.Tool.HAND)
+		"tool_rect":
+			state.set_tool(AppState.Tool.RECT)
+		"tool_ellipse":
+			state.set_tool(AppState.Tool.ELLIPSE)
+		"tool_line":
+			state.set_tool(AppState.Tool.LINE)
+		"tool_arrow":
+			state.set_tool(AppState.Tool.ARROW)
+		"tool_polygon":
+			state.set_tool(AppState.Tool.POLYGON)
+		"tool_star":
+			state.set_tool(AppState.Tool.STAR)
+		"tool_pen":
+			state.set_tool(AppState.Tool.PEN)
+		"tool_pencil":
+			state.set_tool(AppState.Tool.PENCIL)
+		"tool_text":
+			state.set_tool(AppState.Tool.TEXT)
+		"edit_text":
+			var nodes := state.get_selected_nodes()
+			if nodes.size() == 1 and nodes[0].type == DesignNode.TYPE_TEXT:
+				canvas.begin_text_edit(nodes[0].id, true)
+		"text_bold":
+			properties.toggle_bold()
+		"text_italic":
+			properties.toggle_italic()
+		"text_bigger":
+			properties.step_font_size(1)
+		"text_smaller":
+			properties.step_font_size(-1)
+
+		"add_page":
+			pages.add_page()
+		"previous_page":
+			state.switch_page_by_offset(-1)
+		"next_page":
+			state.switch_page_by_offset(1)
+
+
+## Menu commands that act on the text being edited instead of on layers.
+func _run_text_edit_command(command: String) -> bool:
+	var session := canvas.text_session
+	match command:
+		"undo":
+			session.undo()
+		"redo":
+			session.redo()
+		"copy":
+			session.copy()
+		"cut":
+			session.cut()
+		"paste":
+			session.paste()
+		"select_all":
+			session.select_all()
+		"delete":
+			session.delete_forward()
+		"deselect":
+			canvas.end_text_edit()
+		_:
+			return false
+	return true
+
+
+func nudge(delta: Vector2) -> void:
+	if not canvas.is_dragging():
+		state.nudge_selected(delta)
+
+
+# --- Layout -----------------------------------------------------------------
+
+func _build() -> void:
+	var body := HBoxContainer.new()
+	body.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	body.add_theme_constant_override("separation", 0)
+	add_child(body)
+
+	# Navigation rail.
+	var rail := PanelContainer.new()
+	rail.custom_minimum_size = Vector2(RAIL_WIDTH, 0)
+	body.add_child(rail)
+	_rail = rail
+	var rail_margin := MarginContainer.new()
+	for side in ["left", "right", "top", "bottom"]:
+		rail_margin.add_theme_constant_override("margin_" + side, 8)
+	rail.add_child(rail_margin)
+	var rail_box := VBoxContainer.new()
+	rail_box.add_theme_constant_override("separation", 4)
+	rail_margin.add_child(rail_box)
+	_rail_layers = ToolbarButton.new("layers", "Layers")
+	_rail_layers.soft_active = true
+	_rail_layers.pressed.connect(func(): _rail_pressed("layers"))
+	rail_box.add_child(_rail_layers)
+	_rail_find = ToolbarButton.new("search", "Find layers (%s)" % Commands.shortcut_text("find"))
+	_rail_find.soft_active = true
+	_rail_find.pressed.connect(func(): _rail_pressed("find"))
+	rail_box.add_child(_rail_find)
+	_rail_sep = VSeparator.new()
+	body.add_child(_rail_sep)
+
+	# Left panel: file header, pages, layers.
+	var left := PanelContainer.new()
+	left.custom_minimum_size = Vector2(UiTheme.PANEL_WIDTH, 0)
+	body.add_child(left)
+	_left_panel = left
+	var left_box := VBoxContainer.new()
+	left_box.add_theme_constant_override("separation", 0)
+	left.add_child(left_box)
+	left_box.add_child(_build_file_header())
+	left_box.add_child(HSeparator.new())
+	pages = PagesPanel.new()
+	left_box.add_child(pages)
+	left_box.add_child(HSeparator.new())
+	layers = LayersPanel.new()
+	layers.size_flags_vertical = SIZE_EXPAND_FILL
+	left_box.add_child(layers)
+	_left_sep = VSeparator.new()
+	body.add_child(_left_sep)
+
+	# Centre: canvas, floating tool bar, minimized header, splitters.
+	var center := Control.new()
+	center.size_flags_horizontal = SIZE_EXPAND_FILL
+	center.clip_contents = true
+	body.add_child(center)
+	canvas = CanvasView.new()
+	canvas.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	center.add_child(canvas)
+	_toolbar = _build_toolbar()
+	center.add_child(_toolbar)
+	_toolbar.set_anchors_and_offsets_preset(PRESET_CENTER_BOTTOM, PRESET_MODE_MINSIZE, 16)
+	_toolbar.grow_horizontal = GROW_DIRECTION_BOTH
+	_toolbar.grow_vertical = GROW_DIRECTION_BEGIN
+	_mini_bar = _build_mini_bar()
+	center.add_child(_mini_bar)
+	_mini_bar.position = Vector2(12, 12)
+	_left_splitter = PanelSplitter.new(left, 1)
+	center.add_child(_left_splitter)
+	_left_splitter.set_anchors_and_offsets_preset(PRESET_LEFT_WIDE)
+	_left_splitter.offset_right = 6
+	_right_splitter = PanelSplitter.new(null, -1)
+	center.add_child(_right_splitter)
+	_right_splitter.set_anchors_and_offsets_preset(PRESET_RIGHT_WIDE)
+	_right_splitter.offset_left = -6
+
+	# Right panel: header with zoom, then the design panel.
+	_right_sep = VSeparator.new()
+	body.add_child(_right_sep)
+	var right := PanelContainer.new()
+	right.custom_minimum_size = Vector2(UiTheme.PANEL_WIDTH, 0)
+	body.add_child(right)
+	_right_panel = right
+	_right_splitter.target = right
+	var right_box := VBoxContainer.new()
+	right_box.add_theme_constant_override("separation", 0)
+	right.add_child(right_box)
+	right_box.add_child(_build_right_header())
+	right_box.add_child(HSeparator.new())
+	var scroll := ScrollContainer.new()
+	scroll.size_flags_vertical = SIZE_EXPAND_FILL
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	right_box.add_child(scroll)
+	properties = PropertiesPanel.new()
+	properties.size_flags_horizontal = SIZE_EXPAND_FILL
+	scroll.add_child(properties)
+
+	canvas.setup(state)
+	canvas.shortcut_handler = func(e): return shortcut_handler.call(e) if shortcut_handler.is_valid() else false
+	canvas.context_menu_requested.connect(_show_context_menu)
+	layers.setup(state)
+	pages.setup(state)
+	properties.setup(state)
+
+	_context_menu = Commands.make_menu([], _send)
+	add_child(_context_menu)
+	_update_panels()
+
+
+func _header_margin() -> MarginContainer:
+	var margin := MarginContainer.new()
+	margin.add_theme_constant_override("margin_left", 8)
+	margin.add_theme_constant_override("margin_right", 8)
+	margin.add_theme_constant_override("margin_top", 8)
+	margin.add_theme_constant_override("margin_bottom", 8)
+	return margin
+
+
+func _main_menu() -> PopupMenu:
+	var menu := PopupMenu.new()
+	for entry in [
+		["File", ["new", "open", "-", "save", "save_as", "-", "close_tab", "quit"]],
+		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find"]],
+		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_minimize", "toggle_ui"]],
+		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_bigger", "text_smaller"]],
+		["Object", ["frame_selection", "group", "ungroup", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
+	]:
+		menu.add_submenu_node_item(entry[0], Commands.make_menu(entry[1], _send))
+	menu.add_separator()
+	menu.add_item(Commands.label("quick_actions"), -1, Commands.accel("quick_actions"))
+	menu.set_item_metadata(menu.item_count - 1, "quick_actions")
+	menu.index_pressed.connect(func(i):
+		var c = menu.get_item_metadata(i)
+		if c is String:
+			_send(c))
+	return menu
+
+
+func _build_file_header() -> Control:
+	var margin := _header_margin()
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 4)
+	margin.add_child(row)
+	var menu_button := ToolbarButton.new("menu", "Main menu")
+	row.add_child(menu_button)
+	var main_menu := _main_menu()
+	menu_button.add_child(main_menu)
+	menu_button.pressed.connect(func(): _popup_below(main_menu, menu_button))
+
+	var title_button := Button.new()
+	title_button.flat = true
+	title_button.focus_mode = FOCUS_NONE
+	title_button.size_flags_horizontal = SIZE_EXPAND_FILL
+	title_button.custom_minimum_size = Vector2(0, 36)
+	title_button.tooltip_text = "File actions"
+	var titles := VBoxContainer.new()
+	titles.add_theme_constant_override("separation", 0)
+	titles.mouse_filter = MOUSE_FILTER_IGNORE
+	titles.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	titles.offset_left = 6
+	titles.offset_right = -4
+	titles.alignment = BoxContainer.ALIGNMENT_CENTER
+	var title_row := HBoxContainer.new()
+	title_row.mouse_filter = MOUSE_FILTER_IGNORE
+	title_row.add_theme_constant_override("separation", 2)
+	_title_label = Label.new()
+	_title_label.theme_type_variation = "SectionLabel"
+	_title_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_title_label.size_flags_horizontal = SIZE_EXPAND_FILL
+	_title_label.mouse_filter = MOUSE_FILTER_IGNORE
+	title_row.add_child(_title_label)
+	titles.add_child(title_row)
+	_subtitle_label = Label.new()
+	_subtitle_label.theme_type_variation = "SecondaryLabel"
+	_subtitle_label.mouse_filter = MOUSE_FILTER_IGNORE
+	_subtitle_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	titles.add_child(_subtitle_label)
+	title_button.add_child(titles)
+	var file_menu := Commands.make_menu(["new", "open", "-", "save", "save_as", "-", "close_tab"], _send)
+	title_button.add_child(file_menu)
+	title_button.pressed.connect(func(): _popup_below(file_menu, title_button))
+	row.add_child(title_button)
+
+	var minimize := ToolbarButton.new("sidebar", "Minimize UI (%s)" % Commands.shortcut_text("toggle_minimize"))
+	minimize.pressed.connect(func(): set_minimized(true))
+	row.add_child(minimize)
+	return margin
+
+
+func _build_right_header() -> Control:
+	var margin := _header_margin()
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 4)
+	margin.add_child(row)
+	var tab := Label.new()
+	tab.text = "Design"
+	tab.theme_type_variation = "SectionLabel"
+	var tab_box := PanelContainer.new()
+	tab_box.add_theme_stylebox_override("panel", UiTheme.box(UiTheme.FIELD, 6, 10, 6))
+	tab_box.add_child(tab)
+	var tab_center := CenterContainer.new()
+	tab_center.add_child(tab_box)
+	row.add_child(tab_center)
+	var spacer := Control.new()
+	spacer.size_flags_horizontal = SIZE_EXPAND_FILL
+	row.add_child(spacer)
+	_zoom_button = Button.new()
+	_zoom_button.focus_mode = FOCUS_NONE
+	_zoom_button.custom_minimum_size = Vector2(60, 32)
+	_zoom_button.tooltip_text = "Zoom and view options"
+	row.add_child(_zoom_button)
+	_view_menu = PopupMenu.new()
+	_view_menu.hide_on_checkable_item_selection = false
+	_view_menu.index_pressed.connect(func(i):
+		var c = _view_menu.get_item_metadata(i)
+		if c is String:
+			_send(c))
+	_zoom_button.add_child(_view_menu)
+	_update_view_menu()
+	_zoom_button.pressed.connect(func(): _popup_below(_view_menu, _zoom_button, true))
+	return margin
+
+
+func _update_view_menu() -> void:
+	if _view_menu == null:
+		return
+	Commands.fill_menu(_view_menu, ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "-", "zoom_50", "zoom_100", "zoom_200", "-", "toggle_pixel_grid", "toggle_rulers", "toggle_outlines"])
+	var checks := {"toggle_pixel_grid": canvas.show_pixel_grid if canvas else true, "toggle_rulers": canvas.show_rulers if canvas else false, "toggle_outlines": canvas.outline_mode if canvas else false}
+	for i in _view_menu.item_count:
+		var c = _view_menu.get_item_metadata(i)
+		if c is String and checks.has(c):
+			_view_menu.set_item_as_checkable(i, true)
+			_view_menu.set_item_checked(i, checks[c])
+
+
+func _build_toolbar() -> PanelContainer:
+	var panel := PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", UiTheme.floating(UiTheme.PANEL, 13, 6))
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 2)
+	panel.add_child(row)
+
+	_move_button = ToolbarButton.new("move", "Move (V)")
+	_move_button.pressed.connect(func():
+		state.set_tool(state.tool if state.tool in [AppState.Tool.MOVE, AppState.Tool.HAND] else AppState.Tool.MOVE))
+	row.add_child(_move_button)
+	var move_more := ToolbarButton.new("chevron_down", "Move tools", Vector2(16, 32))
+	move_more.icon_size = 12
+	row.add_child(move_more)
+	var move_menu := Commands.make_menu(["tool_move", "tool_hand"], _send)
+	move_more.add_child(move_menu)
+	move_more.pressed.connect(func(): _popup_above(move_menu, _move_button))
+
+	_frame_button = ToolbarButton.new("frame", "Frame (F)")
+	_frame_button.pressed.connect(func(): state.set_tool(AppState.Tool.FRAME))
+	row.add_child(_frame_button)
+
+	_shape_button = ToolbarButton.new("rect", "Rectangle (R)")
+	_shape_button.pressed.connect(func(): state.set_tool(state.last_shape_tool))
+	row.add_child(_shape_button)
+	var shape_more := ToolbarButton.new("chevron_down", "Shape tools", Vector2(16, 32))
+	shape_more.icon_size = 12
+	row.add_child(shape_more)
+	_shape_menu = Commands.make_menu(["tool_rect", "tool_line", "tool_arrow", "tool_ellipse", "tool_polygon", "tool_star"], _send)
+	# The menu marks the shape the button currently shows.
+	for i in _shape_menu.item_count:
+		_shape_menu.set_item_as_radio_checkable(i, true)
+	var shape_menu := _shape_menu
+	shape_more.add_child(shape_menu)
+	shape_more.pressed.connect(func(): _popup_above(shape_menu, _shape_button))
+
+	_pen_button = ToolbarButton.new("pen", "Pen (P)")
+	_pen_button.pressed.connect(func(): state.set_tool(_last_pen_tool))
+	row.add_child(_pen_button)
+	var pen_more := ToolbarButton.new("chevron_down", "Drawing tools", Vector2(16, 32))
+	pen_more.icon_size = 12
+	row.add_child(pen_more)
+	var pen_menu := Commands.make_menu(["tool_pen", "tool_pencil"], _send)
+	pen_more.add_child(pen_menu)
+	pen_more.pressed.connect(func(): _popup_above(pen_menu, _pen_button))
+	_text_button = ToolbarButton.new("text", "Text (T)")
+	_text_button.pressed.connect(func(): state.set_tool(AppState.Tool.TEXT))
+	row.add_child(_text_button)
+
+	var sep := VSeparator.new()
+	sep.custom_minimum_size = Vector2(9, 0)
+	row.add_child(sep)
+	var actions := ToolbarButton.new("actions", "Actions (%s)" % Commands.shortcut_text("quick_actions"))
+	actions.pressed.connect(func(): _send("quick_actions"))
+	row.add_child(actions)
+	return panel
+
+
+func _build_mini_bar() -> Control:
+	var panel := PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", UiTheme.floating(UiTheme.PANEL, 10, 4))
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 4)
+	panel.add_child(row)
+	var menu_button := ToolbarButton.new("menu", "Main menu")
+	var main_menu := _main_menu()
+	menu_button.add_child(main_menu)
+	menu_button.pressed.connect(func(): _popup_below(main_menu, menu_button))
+	row.add_child(menu_button)
+	_mini_title = Label.new()
+	_mini_title.theme_type_variation = "SectionLabel"
+	_mini_title.custom_minimum_size = Vector2(80, 0)
+	row.add_child(_mini_title)
+	var expand := ToolbarButton.new("sidebar", "Show UI (%s)" % Commands.shortcut_text("toggle_minimize"))
+	expand.pressed.connect(func(): set_minimized(false))
+	row.add_child(expand)
+	panel.visible = false
+	return panel
+
+
+func _popup_below(menu: PopupMenu, anchor: Control, align_right := false) -> void:
+	menu.reset_size()
+	var pos := anchor.get_screen_position() + Vector2(0, anchor.size.y + 4)
+	if align_right:
+		pos.x += anchor.size.x - menu.get_contents_minimum_size().x
+	menu.popup(Rect2i(Vector2i(pos), Vector2i.ZERO))
+
+
+func _popup_above(menu: PopupMenu, anchor: Control) -> void:
+	menu.reset_size()
+	var pos := anchor.get_screen_position() - Vector2(0, menu.get_contents_minimum_size().y + 12)
+	menu.popup(Rect2i(Vector2i(pos), Vector2i.ZERO))
+
+
+func _show_context_menu(screen_position: Vector2) -> void:
+	var items := ["paste", "-", "select_all", "-", "zoom_fit"]
+	if not state.selection.is_empty():
+		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "frame_selection", "group"]
+		if state.get_selected_nodes().any(func(n): return n.is_container()):
+			items.append("ungroup")
+		items += ["-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "-", "toggle_visible", "toggle_lock"]
+	Commands.fill_menu(_context_menu, items)
+	_context_menu.reset_size()
+	_context_menu.popup(Rect2i(Vector2i(screen_position), Vector2i.ZERO))
+
+
+# --- Panels -----------------------------------------------------------------
+
+var _left_mode := "layers"
+var _left_collapsed := false
+
+
+func _rail_pressed(mode: String) -> void:
+	if mode == _left_mode and not _left_collapsed:
+		# Clicking the active item collapses the panel, like other rails.
+		_left_collapsed = true
+		if layers.is_searching():
+			layers.show_search(false)
+	else:
+		_show_left(mode)
+		return
+	_update_panels()
+
+
+func _show_left(mode: String) -> void:
+	_left_mode = mode
+	_left_collapsed = false
+	if minimized:
+		set_minimized(false)
+	layers.show_search(mode == "find")
+	_update_panels()
+
+
+func set_minimized(on: bool) -> void:
+	minimized = on
+	_update_panels()
+
+
+func _update_panels() -> void:
+	if _rail == null:
+		return
+	var docked := not minimized and not ui_hidden
+	_rail.visible = docked
+	_rail_sep.visible = docked
+	_left_panel.visible = docked and not _left_collapsed
+	_left_sep.visible = _left_panel.visible
+	_left_splitter.visible = _left_panel.visible
+	# While minimized, the design panel comes back whenever something is selected.
+	var show_right := not ui_hidden and (not minimized or not state.selection.is_empty())
+	_right_panel.visible = show_right
+	_right_sep.visible = show_right
+	_right_splitter.visible = show_right
+	_mini_bar.visible = minimized and not ui_hidden
+	_toolbar.visible = not ui_hidden
+	_rail_layers.active = docked and not _left_collapsed and _left_mode == "layers"
+	_rail_find.active = docked and not _left_collapsed and _left_mode == "find"
+
+
+func _update_tool_buttons() -> void:
+	var t := state.tool
+	_move_button.icon_name = "hand" if t == AppState.Tool.HAND else "move"
+	_move_button.tooltip_text = "Hand tool (H)" if t == AppState.Tool.HAND else "Move (V)"
+	_move_button.active = t == AppState.Tool.MOVE or t == AppState.Tool.HAND
+	var shape := state.last_shape_tool
+	var shape_command := "tool_" + AppState.tool_icon(shape)
+	_shape_button.icon_name = AppState.tool_icon(shape)
+	var keys := Commands.shortcut_text(shape_command)
+	_shape_button.tooltip_text = Commands.label(shape_command) + (" (%s)" % keys if keys != "" else "")
+	for i in _shape_menu.item_count:
+		_shape_menu.set_item_checked(i, _shape_menu.get_item_metadata(i) == shape_command)
+	if t == AppState.Tool.PEN or t == AppState.Tool.PENCIL:
+		_last_pen_tool = t
+	var pencil := _last_pen_tool == AppState.Tool.PENCIL
+	_pen_button.icon_name = "pencil" if pencil else "pen"
+	_pen_button.tooltip_text = "Pencil (Shift+P)" if pencil else "Pen (P)"
+	_pen_button.active = t == AppState.Tool.PEN or t == AppState.Tool.PENCIL
+	_shape_button.active = t in AppState.SHAPE_TOOLS
+	_frame_button.active = t == AppState.Tool.FRAME
+	_text_button.active = t == AppState.Tool.TEXT
+
+
+func _update_zoom_label() -> void:
+	_zoom_button.text = "%d%%" % roundi(canvas.zoom * 100.0)
+
+
+func _on_file_state_changed() -> void:
+	_title_label.text = state.get_document_title()
+	_mini_title.text = state.get_document_title()
+	var where := "Local file" if state.file_path == "" else state.file_path.get_base_dir().get_file()
+	_subtitle_label.text = where
+	_subtitle_label.tooltip_text = state.file_path
+	title_changed.emit()

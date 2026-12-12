@@ -58,8 +58,44 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			ci.draw_polyline(PackedVector2Array([p.call(10.5, 3), p.call(13, 5.5), p.call(10.5, 8)]), color, w, true)
 			ci.draw_line(p.call(3, 10.5), p.call(13, 10.5), color, w, true)
 			ci.draw_polyline(PackedVector2Array([p.call(5.5, 8), p.call(3, 10.5), p.call(5.5, 13)]), color, w, true)
+		"pen":
+			# Nib: a pointed shield with a slit and a hole.
+			var nib := PackedVector2Array([p.call(8, 14), p.call(4, 8.5), p.call(5.5, 4.5), p.call(10.5, 4.5), p.call(12, 8.5), p.call(8, 14)])
+			ci.draw_polyline(nib, color, w, true)
+			ci.draw_line(p.call(8, 14), p.call(8, 9.8), color, w, true)
+			ci.draw_arc(p.call(8, 8.6), 1.1 * s, 0.0, TAU, 12, color, w, true)
+			ci.draw_line(p.call(5.5, 2.2), p.call(10.5, 2.2), color, w, true)
+		"pencil":
+			var body := PackedVector2Array([p.call(2.5, 13.5), p.call(3.3, 10.4), p.call(11, 2.7), p.call(13.3, 5), p.call(5.6, 12.7), p.call(2.5, 13.5)])
+			ci.draw_polyline(body, color, w, true)
+			ci.draw_line(p.call(9.6, 4.1), p.call(11.9, 6.4), color, w, true)
+		"vector":
+			# A curve between two square end points.
+			var curve := PackedVector2Array()
+			for i in 13:
+				var t := i / 12.0
+				var u := 1.0 - t
+				var q: Vector2 = Vector2(3, 12) * (u * u * u) + Vector2(4, 3) * (3 * u * u * t) + Vector2(12, 13) * (3 * u * t * t) + Vector2(13, 4) * (t * t * t)
+				curve.append(p.call(q.x, q.y))
+			ci.draw_polyline(curve, color, w, true)
+			ci.draw_rect(Rect2(p.call(1.5, 10.5), Vector2(3, 3) * s), color)
+			ci.draw_rect(Rect2(p.call(11.5, 2.5), Vector2(3, 3) * s), color)
+		"chevron_right":
+			ci.draw_polyline(PackedVector2Array([p.call(6.5, 5), p.call(9.5, 8), p.call(6.5, 11)]), color, w, true)
+		"frame":
+			# Four corner brackets around a small dot, like a viewfinder.
+			for c in [Vector2(3, 3), Vector2(13, 3), Vector2(13, 13), Vector2(3, 13)]:
+				var inward := Vector2(signf(8.0 - c.x), signf(8.0 - c.y)) * 3.5
+				ci.draw_polyline(PackedVector2Array([p.call(c.x + inward.x, c.y), p.call(c.x, c.y), p.call(c.x, c.y + inward.y)]), color, w, true)
+			ci.draw_circle(p.call(8, 8), 1.4 * s, color)
+		"group":
+			# Two overlapping squares joined by a bracket.
+			_stroke_rect(ci, Rect2(p.call(2.5, 2.5), Vector2(7, 7) * s), color, w)
+			_stroke_rect(ci, Rect2(p.call(6.5, 6.5), Vector2(7, 7) * s), color, w)
 		"chevron_down":
 			ci.draw_polyline(PackedVector2Array([p.call(5, 6.5), p.call(8, 9.5), p.call(11, 6.5)]), color, w, true)
+		"chevron_right":
+			ci.draw_polyline(PackedVector2Array([p.call(6.5, 5), p.call(9.5, 8), p.call(6.5, 11)]), color, w, true)
 		"plus":
 			ci.draw_line(p.call(8, 3.5), p.call(8, 12.5), color, w, true)
 			ci.draw_line(p.call(3.5, 8), p.call(12.5, 8), color, w, true)
@@ -101,10 +137,142 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			ci.draw_line(p.call(3.5, 13), p.call(3.5, 8), color, w, true)
 			ci.draw_arc(p.call(8.5, 8), 5.0 * s, PI, PI * 1.5, 12, color, w, true)
 			ci.draw_line(p.call(8.5, 3), p.call(13, 3), color, w, true)
+		"text":
+			ci.draw_line(p.call(3.5, 3.5), p.call(12.5, 3.5), color, w, true)
+			ci.draw_line(p.call(8, 3.5), p.call(8, 13), color, w, true)
+			ci.draw_line(p.call(6.2, 13), p.call(9.8, 13), color, w, true)
+		"align_left", "align_center", "align_right", "align_justify":
+			var widths := [10.0, 6.5, 10.0, 6.5] if icon != "align_justify" else [10.0, 10.0, 10.0, 6.5]
+			for i in 4:
+				var lw: float = widths[i]
+				var x0 := 3.0
+				if icon == "align_center":
+					x0 = 8.0 - lw * 0.5
+				elif icon == "align_right":
+					x0 = 13.0 - lw
+				var y := 4.0 + i * 2.7
+				ci.draw_line(p.call(x0, y), p.call(x0 + lw, y), color, w, true)
+		"align_top", "align_middle", "align_bottom":
+			var y_edge: float = {"align_top": 3.0, "align_middle": 8.0, "align_bottom": 13.0}[icon]
+			if icon != "align_middle":
+				ci.draw_line(p.call(3, y_edge), p.call(13, y_edge), color, w, true)
+			var dir := 1.0 if icon == "align_top" else -1.0
+			if icon == "align_middle":
+				ci.draw_line(p.call(8, 2.5), p.call(8, 5.8), color, w, true)
+				ci.draw_line(p.call(8, 13.5), p.call(8, 10.2), color, w, true)
+				ci.draw_line(p.call(4, 8), p.call(12, 8), color, w, true)
+			else:
+				ci.draw_line(p.call(8, y_edge + 2.0 * dir), p.call(8, y_edge + 10.0 * dir), color, w, true)
+				ci.draw_polyline(PackedVector2Array([p.call(5.5, y_edge + 4.5 * dir), p.call(8, y_edge + 2.0 * dir), p.call(10.5, y_edge + 4.5 * dir)]), color, w, true)
+		"auto_width":
+			ci.draw_line(p.call(2, 8), p.call(14, 8), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(4.5, 5.5), p.call(2, 8), p.call(4.5, 10.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(11.5, 5.5), p.call(14, 8), p.call(11.5, 10.5)]), color, w, true)
+		"auto_height":
+			ci.draw_line(p.call(8, 2), p.call(8, 14), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(5.5, 4.5), p.call(8, 2), p.call(10.5, 4.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(5.5, 11.5), p.call(8, 14), p.call(10.5, 11.5)]), color, w, true)
+		"fixed_size":
+			_stroke_rect(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), color, w)
+			ci.draw_line(p.call(5.5, 6.5), p.call(10.5, 6.5), color, w, true)
+			ci.draw_line(p.call(5.5, 9.5), p.call(9, 9.5), color, w, true)
+		"line_height":
+			ci.draw_line(p.call(2.5, 2.5), p.call(13.5, 2.5), color, w, true)
+			ci.draw_line(p.call(2.5, 13.5), p.call(13.5, 13.5), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(5, 11.5), p.call(8, 4.5), p.call(11, 11.5)]), color, w, true)
+			ci.draw_line(p.call(6.2, 9), p.call(9.8, 9), color, w, true)
+		"letter_spacing":
+			ci.draw_line(p.call(2.5, 3), p.call(2.5, 13), color, w, true)
+			ci.draw_line(p.call(13.5, 3), p.call(13.5, 13), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(5, 12), p.call(8, 4.5), p.call(11, 12)]), color, w, true)
+			ci.draw_line(p.call(6.2, 9.5), p.call(9.8, 9.5), color, w, true)
 		"stroke_width":
 			ci.draw_line(p.call(3, 4), p.call(13, 4), color, 0.8 * s, true)
 			ci.draw_line(p.call(3, 8), p.call(13, 8), color, 1.6 * s, true)
 			ci.draw_line(p.call(3, 12.5), p.call(13, 12.5), color, 2.6 * s, true)
+
+		"rotation":
+			# An angle: two rays from a corner with an arc between them.
+			ci.draw_polyline(PackedVector2Array([p.call(13, 3.5), p.call(3, 12.5), p.call(13.5, 12.5)]), color, w, true)
+			ci.draw_arc(p.call(3, 12.5), 6.0 * s, -PI * 0.23, 0.0, 10, color, w, true)
+		"rotate_90":
+			# Three quarters of a circle turning clockwise, ending in an arrow head.
+			ci.draw_arc(p.call(8, 8.5), 4.5 * s, -PI * 0.5, PI, 24, color, w, true)
+			ci.draw_colored_polygon(PackedVector2Array([p.call(3.5, 5.0), p.call(5.7, 9.0), p.call(1.3, 9.0)]), color)
+		"flip_horizontal", "flip_vertical":
+			# Two mirrored triangles either side of a dashed axis.
+			var tri_a := [Vector2(7, 3.5), Vector2(7, 12.5), Vector2(2.5, 12.5)]
+			var tri_b := [Vector2(9, 3.5), Vector2(9, 12.5), Vector2(13.5, 12.5)]
+			var axis := [Vector2(8, 1.5), Vector2(8, 14.5)]
+			var map := func(v: Vector2) -> Vector2:
+				return p.call(v.x, v.y) if icon == "flip_horizontal" else p.call(v.y, v.x)
+			var a := PackedVector2Array(tri_a.map(map))
+			a.append(a[0])
+			ci.draw_polyline(a, color, w, true)
+			ci.draw_colored_polygon(PackedVector2Array(tri_b.map(map)), color)
+			ci.draw_dashed_line(map.call(axis[0]), map.call(axis[1]), color, 0.9 * s, 1.6 * s)
+		"align_left", "align_hcenter", "align_right":
+			var x: float = {"align_left": 3.0, "align_hcenter": 8.0, "align_right": 13.0}[icon]
+			ci.draw_line(p.call(x, 2.5), p.call(x, 13.5), color, w, true)
+			var long_x: float = {"align_left": 4.5, "align_hcenter": 3.5, "align_right": 3.0}[icon]
+			var short_x: float = {"align_left": 4.5, "align_hcenter": 5.5, "align_right": 7.0}[icon]
+			ci.draw_rect(Rect2(p.call(long_x, 4), Vector2(8.5 if icon != "align_hcenter" else 9.0, 2.6) * s), color)
+			ci.draw_rect(Rect2(p.call(short_x, 9.4), Vector2(4.5 if icon != "align_hcenter" else 5.0, 2.6) * s), color)
+		"align_top", "align_vcenter", "align_bottom":
+			var y: float = {"align_top": 3.0, "align_vcenter": 8.0, "align_bottom": 13.0}[icon]
+			ci.draw_line(p.call(2.5, y), p.call(13.5, y), color, w, true)
+			var long_y: float = {"align_top": 4.5, "align_vcenter": 3.5, "align_bottom": 3.0}[icon]
+			var short_y: float = {"align_top": 4.5, "align_vcenter": 5.5, "align_bottom": 7.0}[icon]
+			ci.draw_rect(Rect2(p.call(4, long_y), Vector2(2.6, 8.5 if icon != "align_vcenter" else 9.0) * s), color)
+			ci.draw_rect(Rect2(p.call(9.4, short_y), Vector2(2.6, 4.5 if icon != "align_vcenter" else 5.0) * s), color)
+		"sidebar":
+			_stroke_rect(ci, Rect2(p.call(2.5, 3), Vector2(11, 10) * s), color, w)
+			ci.draw_line(p.call(6.5, 3), p.call(6.5, 13), color, w, true)
+		"layers":
+			ci.draw_polyline(PackedVector2Array([p.call(2.5, 5.5), p.call(8, 3), p.call(13.5, 5.5), p.call(8, 8), p.call(2.5, 5.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(2.5, 8.5), p.call(8, 11), p.call(13.5, 8.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(2.5, 11.5), p.call(8, 14), p.call(13.5, 11.5)]), color, w, true)
+		"search":
+			ci.draw_arc(p.call(7, 7), 4.2 * s, 0.0, TAU, 28, color, w, true)
+			ci.draw_line(p.call(10.1, 10.1), p.call(13.5, 13.5), color, w * 1.2, true)
+		"actions":
+			for c in [Vector2(5, 5), Vector2(11, 5), Vector2(5, 11)]:
+				ci.draw_arc(p.call(c.x, c.y), 2.4 * s, 0.0, TAU, 20, color, w, true)
+			ci.draw_line(p.call(11, 8.2), p.call(11, 13.8), color, w, true)
+			ci.draw_line(p.call(8.2, 11), p.call(13.8, 11), color, w, true)
+		"link", "unlink":
+			_stroke_round(ci, Rect2(p.call(2.5, 5.5), Vector2(6, 5) * s), color, w)
+			_stroke_round(ci, Rect2(p.call(7.5, 5.5), Vector2(6, 5) * s), color, w)
+			if icon == "unlink":
+				ci.draw_line(p.call(3, 14), p.call(13, 2), color, w, true)
+		"ruler":
+			_stroke_rect(ci, Rect2(p.call(2, 5), Vector2(12, 6) * s), color, w)
+			for xx in [5.0, 8.0, 11.0]:
+				ci.draw_line(p.call(xx, 5), p.call(xx, 7.5), color, w, true)
+		"home":
+			ci.draw_polyline(PackedVector2Array([p.call(2.5, 7.5), p.call(8, 2.8), p.call(13.5, 7.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(4, 6.5), p.call(4, 13.5), p.call(12, 13.5), p.call(12, 6.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(6.7, 13.5), p.call(6.7, 9.7), p.call(9.3, 9.7), p.call(9.3, 13.5)]), color, w, true)
+		"file":
+			_stroke_round(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), color, w, 2.5 * s)
+			ci.draw_circle(p.call(10, 6), 1.3 * s, color)
+			ci.draw_line(p.call(5.5, 10.5), p.call(8.5, 7.8), color, w, true)
+		"close":
+			ci.draw_line(p.call(4.5, 4.5), p.call(11.5, 11.5), color, w, true)
+			ci.draw_line(p.call(11.5, 4.5), p.call(4.5, 11.5), color, w, true)
+
+
+static func _stroke_round(ci: CanvasItem, r: Rect2, color: Color, width: float, radius := -1.0) -> void:
+	var rad := minf(r.size.x, r.size.y) * 0.5 if radius < 0.0 else radius
+	var pts := PackedVector2Array()
+	var centers := [r.position + Vector2(rad, rad), Vector2(r.end.x - rad, r.position.y + rad), r.end - Vector2(rad, rad), Vector2(r.position.x + rad, r.end.y - rad)]
+	var starts := [PI, PI * 1.5, 0.0, PI * 0.5]
+	for k in 4:
+		for j in 7:
+			var ang: float = starts[k] + PI * 0.5 * j / 6.0
+			pts.append(centers[k] + Vector2(cos(ang), sin(ang)) * rad)
+	pts.append(pts[0])
+	ci.draw_polyline(pts, color, width, true)
 
 
 static func _stroke_rect(ci: CanvasItem, r: Rect2, color: Color, width: float) -> void:

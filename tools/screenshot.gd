@@ -59,7 +59,30 @@ func _run() -> void:
 	button.fill = Color("#1e1e1e")
 	nodes.append(button)
 	state.add_new_nodes(nodes, "Sample")
+	RecentFiles.storage_path = "user://screenshot_recent.json"
+	var dir := OS.get_cache_dir().path_join("design-screenshot")
+	DirAccess.make_dir_recursive_absolute(dir)
+	state.save_file(dir.path_join("Profile card.gdesign"))
+	RecentFiles.add(state.file_path)
+	for extra in ["Onboarding flow", "Icon explorations"]:
+		var ws: EditorWorkspace = main.new_tab()
+		var shapes := []
+		for k in 5:
+			var n := DesignNode.create(DesignNode.TYPE_ELLIPSE if k % 2 else DesignNode.TYPE_RECT)
+			n.position = Vector2(k * 120, (k % 3) * 60)
+			n.size = Vector2(100, 100)
+			n.corner_radius = 12
+			n.fill = Color.from_hsv(0.08 * k + (0.5 if extra.begins_with("I") else 0.0), 0.55, 0.95)
+			shapes.append(n)
+		ws.state.add_new_nodes(shapes, "Sample")
+		ws.state.save_file(dir.path_join(extra + ".gdesign"))
+		RecentFiles.add(ws.state.file_path)
+	main.workspaces[2].state.nudge_selected(Vector2(1, 0))
+	main._select(0)
 	state.set_selection([avatar.id])
+	main.active().canvas.show_rulers = true
+	if args.size() > 1:
+		main.show_home()
 	for i in 6:
 		await process_frame
 	var img := root.get_texture().get_image()

@@ -1,22 +1,51 @@
 class_name DesignNode
 extends RefCounted
-## One layer in a design document: a rectangle, ellipse, polygon, star or
-## line. Arrows are lines with an end cap.
+## One layer in a design document: a rectangle, ellipse, polygon, star,
+## line (arrows are lines with end caps), vector path, text, frame or group.
 ##
 ## Holds plain data plus geometry helpers (bounds, outline, hit testing).
 ## Rendering lives in CanvasView and persistence goes through to_dict() and
 ## apply_dict(), which are also what undo/redo snapshots are made of.
 ##
-## For rectangles, ellipses, polygons and stars `position` is the top-left corner and `size` is
-## never negative. For lines `position` is the start point and `size` is the
-## vector from start to end, so it can be negative.
+## For rectangles, ellipses, polygons and stars `position` is the top-left
+## corner of the unrotated box and `size` is never negative. `rotation` (degrees, positive is
+## counter-clockwise on screen, as in the design panel) and the flips turn that
+## box about its centre; get_transform() maps the box into the document.
+##
+## For lines `position` is the start point and `size` is the vector from start
+## to end, so it can be negative. Lines never store a rotation or flip: turning
+## a line moves its end points, and get_rotation_degrees() reports its angle.
+##
+## Text layers keep their box in `position` and `size`. Auto width text sizes
+## the box to its content, auto height text keeps its width and grows down,
+## and fixed text keeps both. The box is refitted whenever a property that
+## changes the text's layout is applied.
+##
+## Vector layers keep their bezier vertices in `path_points`, relative to
+## `position`, with handles as offsets from each vertex (see PathGeometry).
+## `position` and `size` always match the exact bounds of the curve, so moving
+## and resizing work like any other layer: changing the size without new
+## points scales the path.
+##
+## Frames and groups are containers: other layers point at them through
+## `parent_id`. Every layer keeps absolute document coordinates, so moving a
+## container means moving its descendants too (AppState does that). A group's
+## position and size always fit its children; DesignDocument keeps them in
+## sync, so like a line a group stores no rotation of its own: turning it turns
+## its children. A frame has its own geometry, fill, stroke and rotation, and
+## can clip its children.
 
 const TYPE_RECT := "rect"
 const TYPE_ELLIPSE := "ellipse"
 const TYPE_LINE := "line"
 const TYPE_POLYGON := "polygon"
 const TYPE_STAR := "star"
-const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_POLYGON, TYPE_STAR]
+const TYPE_VECTOR := "vector"
+const TYPE_TEXT := "text"
+const TYPE_FRAME := "frame"
+const TYPE_GROUP := "group"
+const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_POLYGON, TYPE_STAR, TYPE_VECTOR, TYPE_TEXT, TYPE_FRAME, TYPE_GROUP]
+const CONTAINER_TYPES := [TYPE_FRAME, TYPE_GROUP]
 
 ## Stroke end caps for lines, in the order the design panel lists them.
 const CAP_NONE := "none"
@@ -36,7 +65,28 @@ const DEFAULT_STAR_POINTS := 5
 const DEFAULT_STAR_RATIO := 0.382
 const MIN_STAR_RATIO := 0.001
 
+
+const RESIZE_AUTO_WIDTH := "auto_width"
+const RESIZE_AUTO_HEIGHT := "auto_height"
+const RESIZE_FIXED := "fixed"
+const ALIGN_LEFT := "left"
+const ALIGN_CENTER := "center"
+const ALIGN_RIGHT := "right"
+const ALIGN_JUSTIFY := "justify"
+const ALIGN_TOP := "top"
+const ALIGN_BOTTOM := "bottom"
+const LINE_HEIGHT_AUTO := "auto"
+const LINE_HEIGHT_PX := "px"
+const LINE_HEIGHT_PERCENT := "percent"
+const DEFAULT_FONT_SIZE := 12.0
+const DEFAULT_TEXT_COLOR := Color.BLACK
+## Properties that change how text is laid out (and so the box of auto
+## width and auto height text).
+const TEXT_LAYOUT_KEYS := ["text", "font_family", "font_weight", "font_italic", "font_size",
+	"line_height", "line_height_unit", "letter_spacing", "text_align", "text_resize", "width", "height", "type"]
+
 const DEFAULT_FILL := Color("#d9d9d9")
+const DEFAULT_FRAME_FILL := Color("#ffffff")
 const ELLIPSE_SEGMENTS := 96
 const CORNER_SEGMENTS := 12
 
@@ -59,6 +109,37 @@ var end_cap := CAP_NONE
 var opacity := 1.0
 var visible := true
 var locked := false
+## Vector layers only: vertices relative to `position`, and handle offsets.
+var path_points := PackedVector2Array()
+var path_in := PackedVector2Array()
+var path_out := PackedVector2Array()
+var path_closed := false
+var rotation := 0.0
+var flip_x := false
+var flip_y := false
+## Id of the containing frame or group, or "" for a layer on the page.
+var parent_id := ""
+## Frames only: hide the parts of children outside the frame.
+var clip_content := true
+
+# Text layers only.
+var text := ""
+var font_family := FontLibrary.DEFAULT_FAMILY
+var font_weight := 400
+var font_italic := false
+var font_size := DEFAULT_FONT_SIZE
+## Meaning depends on line_height_unit; ignored when it is "auto".
+var line_height := 0.0
+var line_height_unit := LINE_HEIGHT_AUTO
+## Percent of the font size, as in "2%".
+var letter_spacing := 0.0
+var text_align := ALIGN_LEFT
+var text_align_vertical := ALIGN_TOP
+var text_resize := RESIZE_AUTO_WIDTH
+## While true the layer's name follows its text (until it is renamed).
+var auto_name := true
+var _layout: TextLayout
+var _layout_key := ""
 
 
 static func create(node_type: String) -> DesignNode:
@@ -72,6 +153,19 @@ static func create(node_type: String) -> DesignNode:
 		node.size = Vector2(100, 0)
 	elif node_type == TYPE_STAR:
 		node.point_count = DEFAULT_STAR_POINTS
+	elif node_type == TYPE_VECTOR:
+		node.fill = Color(0, 0, 0, 0)
+		node.stroke = Color.BLACK
+		node.stroke_width = 1.0
+		node.size = Vector2.ZERO
+	elif node_type == TYPE_TEXT:
+		node.fill = DEFAULT_TEXT_COLOR
+		node.size = Vector2.ZERO
+		node.name = "Text"
+	elif node_type == TYPE_FRAME:
+		node.fill = DEFAULT_FRAME_FILL
+	elif node_type == TYPE_GROUP:
+		node.fill = Color(0, 0, 0, 0)
 	return node
 
 
@@ -114,6 +208,14 @@ static func type_label(node_type: String) -> String:
 			return "Polygon"
 		TYPE_STAR:
 			return "Star"
+		TYPE_VECTOR:
+			return "Vector"
+		TYPE_TEXT:
+			return "Text"
+		TYPE_FRAME:
+			return "Frame"
+		TYPE_GROUP:
+			return "Group"
 	return "Layer"
 
 
@@ -136,21 +238,203 @@ static func cap_label(cap: String) -> String:
 	return "None"
 
 
+static func is_container_type(node_type: String) -> bool:
+	return CONTAINER_TYPES.has(node_type)
+
+
+func is_container() -> bool:
+	return is_container_type(type)
+
+
+func is_frame() -> bool:
+	return type == TYPE_FRAME
+
+
+func is_group() -> bool:
+	return type == TYPE_GROUP
+
+
 func get_end() -> Vector2:
 	return position + size
 
 
-func get_bounds() -> Rect2:
+## The unrotated box (for lines, the normalised box between the end points).
+func get_rect() -> Rect2:
 	return Rect2(position, size).abs()
+
+
+# --- Vector paths -----------------------------------------------------------
+
+func is_vector() -> bool:
+	return type == TYPE_VECTOR
+
+
+## Vertices in document coordinates.
+func get_path_world_points() -> PackedVector2Array:
+	var out := PackedVector2Array()
+	for p in path_points:
+		out.append(p + position)
+	return out
+
+
+## The flattened curve in document coordinates.
+func get_path_polyline() -> PackedVector2Array:
+	return PathGeometry.flatten(get_path_world_points(), path_in, path_out, path_closed)
+
+
+## Properties for a vector layer whose vertices are given in document
+## coordinates. Works out the position and size from the curve bounds and
+## stores vertices relative to it. Use with DesignDocument.set_node_props().
+static func path_props(world_points: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool) -> Dictionary:
+	var b := PathGeometry.bounds(world_points, ins, outs, closed)
+	var local := []
+	for i in world_points.size():
+		var p := world_points[i] - b.position
+		var h_in: Vector2 = ins[i] if i < ins.size() else Vector2.ZERO
+		var h_out: Vector2 = outs[i] if i < outs.size() else Vector2.ZERO
+		local.append([p.x, p.y, h_in.x, h_in.y, h_out.x, h_out.y])
+	return {
+		"x": b.position.x,
+		"y": b.position.y,
+		"width": b.size.x,
+		"height": b.size.y,
+		"points": local,
+		"closed": closed,
+	}
+
+
+## Like path_props(), for new vertices of this layer given in its unrotated
+## frame as it was when `ref_rect` was its box. For a rotated or flipped
+## layer the box moves so that vertices that did not change stay where they
+## are drawn, even though the box (and so its pivot) changed.
+func path_props_keep(world_points: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool, ref_rect := Rect2()) -> Dictionary:
+	var props := path_props(world_points, ins, outs, closed)
+	if not is_transformed():
+		return props
+	if ref_rect == Rect2():
+		ref_rect = get_rect()
+	var linear := get_transform()
+	linear.origin = Vector2.ZERO
+	var shift: Vector2 = Rect2(props["x"], props["y"], props["width"], props["height"]).get_center() - ref_rect.get_center()
+	var d := linear * shift - shift
+	props["x"] += d.x
+	props["y"] += d.y
+	return props
+
+
+## Converts a document point to this layer's unrotated frame.
+func to_local_frame(p: Vector2) -> Vector2:
+	return get_transform().affine_inverse() * p if is_transformed() else p
+
+
+func _path_to_array() -> Array:
+	var out := []
+	for i in path_points.size():
+		var p := path_points[i]
+		out.append([p.x, p.y, path_in[i].x, path_in[i].y, path_out[i].x, path_out[i].y])
+	return out
+
+
+func _path_from_array(raw: Variant) -> void:
+	path_points = PackedVector2Array()
+	path_in = PackedVector2Array()
+	path_out = PackedVector2Array()
+	if not (raw is Array):
+		return
+	for item in raw:
+		if not (item is Array) or item.size() < 2:
+			continue
+		var v := []
+		for k in 6:
+			v.append(float(item[k]) if k < item.size() else 0.0)
+		path_points.append(Vector2(v[0], v[1]))
+		path_in.append(Vector2(v[2], v[3]))
+		path_out.append(Vector2(v[4], v[5]))
+
+
+## Scales the path when the layer was resized without new points. An axis
+## with no extent cannot be scaled, so it stays flat.
+func _scale_path(old_size: Vector2) -> void:
+	var factor := Vector2(
+		size.x / old_size.x if old_size.x > 0.0 else 1.0,
+		size.y / old_size.y if old_size.y > 0.0 else 1.0)
+	if old_size.x <= 0.0:
+		size.x = 0.0
+	if old_size.y <= 0.0:
+		size.y = 0.0
+	for i in path_points.size():
+		path_points[i] *= factor
+		path_in[i] *= factor
+		path_out[i] *= factor
+func get_center() -> Vector2:
+	return position + size * 0.5
+
+
+func is_transformed() -> bool:
+	return has_own_rotation() and (not is_zero_approx(normalize_degrees(rotation)) or flip_x or flip_y)
+
+
+## Maps points of the unrotated box (document coordinates) to where they are
+## drawn: flip, then rotate, both about the box centre.
+func get_transform() -> Transform2D:
+	if not is_transformed():
+		return Transform2D.IDENTITY
+	var c := get_center()
+	var scale := Vector2(-1.0 if flip_x else 1.0, -1.0 if flip_y else 1.0)
+	var turn := Transform2D(-deg_to_rad(rotation), scale, 0.0, Vector2.ZERO)
+	return Transform2D(0.0, c) * turn * Transform2D(0.0, -c)
+
+
+## Where the box's own top-left corner ends up: what X and Y show for a single
+## rotated or flipped layer.
+func get_origin() -> Vector2:
+	return get_transform() * position
+
+
+## The angle shown in the rotation field, in (-180, 180].
+func get_rotation_degrees() -> float:
+	if type == TYPE_LINE:
+		if size == Vector2.ZERO:
+			return 0.0
+		return normalize_degrees(-rad_to_deg(size.angle()))
+	return normalize_degrees(rotation)
+
+
+## Corners of the (possibly rotated) box, clockwise from the box's top-left.
+func get_corners() -> PackedVector2Array:
+	var r := get_rect()
+	var xf := get_transform()
+	return PackedVector2Array([xf * r.position, xf * Vector2(r.end.x, r.position.y), xf * r.end, xf * Vector2(r.position.x, r.end.y)])
+
+
+## Axis-aligned bounds of what is drawn (ignoring stroke width).
+func get_bounds() -> Rect2:
+	if not is_transformed():
+		return get_rect()
+	var corners := get_corners()
+	var b := Rect2(corners[0], Vector2.ZERO)
+	for p in corners:
+		b = b.expand(p)
+	return b
 
 
 ## Closed outline in document coordinates (for lines, the two end points).
 ## Shapes are kept as polygons so later features such as boolean operations
 ## (Geometry2D.merge_polygons and friends) can work on the same data.
 func get_outline() -> PackedVector2Array:
+	var pts := get_local_outline()
+	if is_transformed():
+		pts = get_transform() * pts
+	return pts
+
+
+## Outline of the unrotated shape.
+func get_local_outline() -> PackedVector2Array:
 	var pts := PackedVector2Array()
-	var b := get_bounds()
+	var b := get_rect()
 	match type:
+		TYPE_VECTOR:
+			return get_path_polyline()
 		TYPE_LINE:
 			pts.append(position)
 			pts.append(get_end())
@@ -196,7 +480,7 @@ func get_vertices() -> PackedVector2Array:
 	var ub := Rect2(unit[0], Vector2.ZERO)
 	for p in unit:
 		ub = ub.expand(p)
-	var b := get_bounds()
+	var b := get_rect()
 	var pts := PackedVector2Array()
 	for p in unit:
 		var t := Vector2(
@@ -260,9 +544,11 @@ static func round_corners(pts: PackedVector2Array, radius: float) -> PackedVecto
 
 
 func hit_test(point: Vector2, tolerance: float) -> bool:
+	if is_transformed():
+		point = get_transform().affine_inverse() * point
 	match type:
 		TYPE_POLYGON, TYPE_STAR:
-			var outline := get_outline()
+			var outline := get_local_outline()
 			if Geometry2D.is_point_in_polygon(point, outline):
 				return true
 			var reach := tolerance + (stroke_width * 0.5 if stroke.a > 0.0 else 0.0)
@@ -271,21 +557,112 @@ func hit_test(point: Vector2, tolerance: float) -> bool:
 				if q.distance_to(point) <= reach:
 					return true
 			return false
+		TYPE_VECTOR:
+			if not get_rect().grow(tolerance + stroke_width * 0.5).has_point(point):
+				return false
+			var pts := get_path_polyline()
+			if pts.size() == 1:
+				return pts[0].distance_to(point) <= tolerance
+			var reach := tolerance + maxf(stroke_width * 0.5, 0.0)
+			var count := pts.size() if path_closed else pts.size() - 1
+			for i in count:
+				var q := Geometry2D.get_closest_point_to_segment(point, pts[i], pts[(i + 1) % pts.size()])
+				if q.distance_to(point) <= reach:
+					return true
+			return fill.a > 0.0 and pts.size() > 2 and Geometry2D.is_point_in_polygon(point, pts)
 		TYPE_LINE:
 			var closest := Geometry2D.get_closest_point_to_segment(point, position, get_end())
 			return closest.distance_to(point) <= tolerance + stroke_width * 0.5
 		TYPE_ELLIPSE:
-			var b := get_bounds()
+			var b := get_rect()
 			var r := b.size * 0.5 + Vector2(tolerance, tolerance)
 			if r.x <= 0.0 or r.y <= 0.0:
 				return false
 			var d := (point - b.get_center()) / r
 			return d.length_squared() <= 1.0
-	return get_bounds().grow(tolerance).has_point(point)
+		TYPE_GROUP:
+			# A group is only hit through its children (see DesignDocument).
+			return false
+		TYPE_FRAME:
+			return get_rect().has_point(point)
+	return get_rect().grow(tolerance).has_point(point)
+
+
+## True if the layer's box touches `rect` (marquee selection).
+func intersects_rect(rect: Rect2) -> bool:
+	if not rect.intersects(get_bounds(), true):
+		return false
+	if not is_transformed():
+		return true
+	var box := PackedVector2Array([rect.position, Vector2(rect.end.x, rect.position.y), rect.end, Vector2(rect.position.x, rect.end.y)])
+	return not Geometry2D.intersect_polygons(get_corners(), box).is_empty()
+
+
+# --- Rotation and flipping --------------------------------------------------
+
+## True for layers whose own box can be turned or flipped. Lines turn their
+## end points instead, and groups turn their children.
+func has_own_rotation() -> bool:
+	return type != TYPE_LINE and type != TYPE_GROUP
+
+
+## Turns the layer about `pivot` by `degrees` (positive is counter-clockwise).
+## For a container this turns only the container itself; AppState turns its
+## descendants with it.
+func rotate_about(pivot: Vector2, degrees: float) -> void:
+	var turn := Transform2D(-deg_to_rad(degrees), Vector2.ZERO)
+	if type == TYPE_LINE:
+		var start := pivot + turn * (position - pivot)
+		var end := pivot + turn * (get_end() - pivot)
+		position = start
+		size = end - start
+		return
+	var c := pivot + turn * (get_center() - pivot)
+	position = c - size * 0.5
+	if has_own_rotation():
+		rotation = normalize_degrees(rotation + degrees)
+
+
+## Mirrors the layer across the vertical (horizontal=true) or horizontal line
+## through `pivot`.
+func flip_about(pivot: Vector2, horizontal: bool) -> void:
+	var mirror := func(p: Vector2) -> Vector2:
+		return Vector2(2.0 * pivot.x - p.x, p.y) if horizontal else Vector2(p.x, 2.0 * pivot.y - p.y)
+	if type == TYPE_LINE:
+		var start: Vector2 = mirror.call(position)
+		var end: Vector2 = mirror.call(get_end())
+		position = start
+		size = end - start
+		return
+	var c: Vector2 = mirror.call(get_center())
+	position = c - size * 0.5
+	if not has_own_rotation():
+		return
+	# Mirroring a turned box equals turning the other way with the box's own
+	# axis flipped.
+	rotation = normalize_degrees(-rotation)
+	if horizontal:
+		flip_x = not flip_x
+	else:
+		flip_y = not flip_y
+
+
+## Sets the angle shown in the rotation field, turning about the centre.
+func set_rotation_degrees(degrees: float) -> void:
+	rotate_about(get_center(), normalize_degrees(degrees - get_rotation_degrees()))
+
+
+static func normalize_degrees(degrees: float) -> float:
+	var d := fposmod(degrees + 180.0, 360.0) - 180.0
+	if d <= -180.0 + 1e-9:
+		d = 180.0
+	if absf(d) < 1e-9:
+		d = 0.0
+	return d
 
 
 func to_dict() -> Dictionary:
-	return {
+	var d := {
 		"id": id,
 		"type": type,
 		"name": name,
@@ -304,11 +681,36 @@ func to_dict() -> Dictionary:
 		"opacity": opacity,
 		"visible": visible,
 		"locked": locked,
+		"rotation": rotation,
+		"flip_x": flip_x,
+		"flip_y": flip_y,
+		"parent_id": parent_id,
+		"clip_content": clip_content,
 	}
+	if type == TYPE_VECTOR:
+		d["points"] = _path_to_array()
+		d["closed"] = path_closed
+	if type == TYPE_TEXT:
+		d.merge({
+			"text": text,
+			"font_family": font_family,
+			"font_weight": font_weight,
+			"font_italic": font_italic,
+			"font_size": font_size,
+			"line_height": line_height,
+			"line_height_unit": line_height_unit,
+			"letter_spacing": letter_spacing,
+			"text_align": text_align,
+			"text_align_vertical": text_align_vertical,
+			"text_resize": text_resize,
+			"auto_name": auto_name,
+		})
+	return d
 
 
 ## Applies any subset of the keys produced by to_dict().
 func apply_dict(data: Dictionary, include_id := true) -> void:
+	var old_size := size
 	if include_id and data.has("id"):
 		id = str(data["id"])
 	if data.has("type"):
@@ -345,8 +747,117 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		visible = bool(data["visible"])
 	if data.has("locked"):
 		locked = bool(data["locked"])
+	if data.has("closed"):
+		path_closed = bool(data["closed"])
+	if data.has("text"):
+		text = str(data["text"])
+	if data.has("font_family"):
+		font_family = str(data["font_family"])
+	if data.has("font_weight"):
+		font_weight = clampi(int(data["font_weight"]), 100, 900)
+	if data.has("font_italic"):
+		font_italic = bool(data["font_italic"])
+	if data.has("font_size"):
+		font_size = clampf(float(data["font_size"]), 1.0, 10000.0)
+	if data.has("line_height"):
+		line_height = maxf(0.0, float(data["line_height"]))
+	if data.has("line_height_unit"):
+		line_height_unit = _pick(data["line_height_unit"], [LINE_HEIGHT_AUTO, LINE_HEIGHT_PX, LINE_HEIGHT_PERCENT], line_height_unit)
+	if data.has("letter_spacing"):
+		letter_spacing = float(data["letter_spacing"])
+	if data.has("text_align"):
+		text_align = _pick(data["text_align"], [ALIGN_LEFT, ALIGN_CENTER, ALIGN_RIGHT, ALIGN_JUSTIFY], text_align)
+	if data.has("text_align_vertical"):
+		text_align_vertical = _pick(data["text_align_vertical"], [ALIGN_TOP, ALIGN_CENTER, ALIGN_BOTTOM], text_align_vertical)
+	if data.has("text_resize"):
+		text_resize = _pick(data["text_resize"], [RESIZE_AUTO_WIDTH, RESIZE_AUTO_HEIGHT, RESIZE_FIXED], text_resize)
+	if data.has("auto_name"):
+		auto_name = bool(data["auto_name"])
+	if data.has("rotation"):
+		rotation = normalize_degrees(float(data["rotation"]))
+	if data.has("flip_x"):
+		flip_x = bool(data["flip_x"])
+	if data.has("flip_y"):
+		flip_y = bool(data["flip_y"])
+	if data.has("parent_id"):
+		parent_id = str(data["parent_id"])
+	if data.has("clip_content"):
+		clip_content = bool(data["clip_content"])
+	if not has_own_rotation():
+		rotation = 0.0
+		flip_x = false
+		flip_y = false
 	if type != TYPE_LINE:
 		size = size.max(Vector2.ZERO)
+	if type == TYPE_VECTOR:
+		if data.has("points"):
+			_path_from_array(data["points"])
+		elif size != old_size:
+			_scale_path(old_size)
+	if type == TYPE_TEXT:
+		if auto_name and data.has("text"):
+			name = name_for_text(text)
+		if TEXT_LAYOUT_KEYS.any(func(k): return data.has(k)):
+			fit_text()
+
+
+static func _pick(value: Variant, allowed: Array, fallback: String) -> String:
+	var s := str(value)
+	return s if allowed.has(s) else fallback
+
+
+## Layer name for a text layer that follows its content.
+static func name_for_text(content: String) -> String:
+	var first := content.strip_edges().split("\n")[0].strip_edges()
+	if first == "":
+		return "Text"
+	return first.left(40)
+
+
+## Line layout for a text layer, cached until a property it depends on
+## changes.
+func get_text_layout() -> TextLayout:
+	var key := "%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s" % [text, font_family, font_weight, font_italic, font_size,
+		line_height, line_height_unit, letter_spacing, text_align, text_align_vertical, text_resize,
+		_layout_box_key()]
+	if _layout == null or key != _layout_key:
+		_layout = TextLayout.build(self)
+		_layout_key = key
+	return _layout
+
+
+func _layout_box_key() -> String:
+	match text_resize:
+		RESIZE_AUTO_WIDTH:
+			return ""
+		RESIZE_AUTO_HEIGHT:
+			return str(size.x)
+	return str(size)
+
+
+## Resizes the box of auto width and auto height text to fit its content.
+## Auto width text grows away from its alignment edge: left-aligned text
+## grows to the right, centred text both ways, right-aligned text leftwards;
+## text always grows downwards, along its own axes when rotated.
+func fit_text() -> void:
+	if type != TYPE_TEXT or text_resize == RESIZE_FIXED:
+		return
+	var layout := get_text_layout()
+	var new_size := Vector2(size.x, layout.content_size.y)
+	if text_resize == RESIZE_AUTO_WIDTH:
+		new_size.x = maxf(ceilf(layout.content_size.x * 100.0) / 100.0, 1.0)
+	if new_size.is_equal_approx(size):
+		size = new_size
+		return
+	# The point on the top edge at the alignment side stays where it is drawn,
+	# also when the layer is rotated or flipped.
+	var ax := 0.0
+	if size.x > 0.0:
+		ax = {ALIGN_CENTER: 0.5, ALIGN_RIGHT: 1.0}.get(text_align, 0.0) if text_resize == RESIZE_AUTO_WIDTH else 0.0
+	var before := get_transform() * (position + Vector2(size.x * ax, 0.0))
+	size = new_size
+	var after := get_transform() * (position + Vector2(size.x * ax, 0.0))
+	position += before - after
 
 
 static func from_dict(data: Dictionary) -> DesignNode:
