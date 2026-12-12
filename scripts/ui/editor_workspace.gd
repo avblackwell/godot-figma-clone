@@ -236,6 +236,14 @@ func run_command(command: String) -> void:
 			properties.toggle_bold()
 		"text_italic":
 			properties.toggle_italic()
+		"text_underline":
+			properties.toggle_decoration(TextStyles.DECORATION_UNDERLINE)
+		"text_strikethrough":
+			properties.toggle_decoration(TextStyles.DECORATION_STRIKETHROUGH)
+		"text_bullet_list":
+			properties.toggle_list(TextStyles.LIST_BULLET)
+		"text_number_list":
+			properties.toggle_list(TextStyles.LIST_NUMBER)
 		"text_bigger":
 			properties.step_font_size(1)
 		"text_smaller":
@@ -404,7 +412,7 @@ func _main_menu() -> PopupMenu:
 		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "export", "-", "close_tab", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui"]],
-		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_bigger", "text_smaller"]],
+		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_underline", "text_strikethrough", "-", "text_bullet_list", "text_number_list", "-", "text_bigger", "text_smaller"]],
 		["Object", ["frame_selection", "group", "ungroup", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
 	]:
 		menu.add_submenu_node_item(entry[0], Commands.make_menu(entry[1], _send))

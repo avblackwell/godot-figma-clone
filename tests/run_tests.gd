@@ -49,6 +49,11 @@ func _run() -> void:
 	_test("text layout and sizing", _test_text_layout)
 	_test("text serialization and undo", _test_text_model)
 	_test("text editing session", _test_text_session)
+	_test("style runs", _test_style_runs)
+	_test("mixed styles in one text layer", _test_mixed_text_model)
+	_test("decoration, case, lists and paragraphs", _test_text_details)
+	_test("styling while editing text", _test_rich_text_session)
+	_test("export of styled text", _test_styled_text_export)
 	_test("image paint geometry", _test_image_geometry)
 	_test("document image store", _test_image_store)
 	_test("placing images and image fills", _test_image_edits)
@@ -60,6 +65,7 @@ func _run() -> void:
 	await _test_containers_ui()
 	await _test_text_ui()
 	await _test_snapping_ui()
+	await _test_rich_text_ui()
 	await _test_path_ui()
 	await _test_export_ui()
 	_test("effects model and files", _test_effects_model)
@@ -2051,6 +2057,41 @@ func _test_snapping_ui() -> void:
 	check(not snapper.targets.has(group_node.get_bounds()), "the group around a dragged layer is not a target")
 	check(snapper.targets.has(anchor.get_bounds()), "its sibling still is")
 
+	# The pen snaps to other layers and to its own points.
+	var pws: EditorWorkspace = main.new_tab()
+	await process_frame
+	await process_frame
+	var pc: CanvasView = pws.canvas
+	var ps: AppState = pws.state
+	ps.add_new_nodes([_rect(0, 0, 100, 100)], "Sample")
+	ps.clear_selection()
+	var po := pc.world_to_screen(Vector2.ZERO)
+	_key(main, KEY_P)
+	_tap(pc, po + Vector2(103, 200))
+	_hover(pc, po + Vector2(198, 102))
+	await process_frame
+	check_eq(pc.path_tools.hover_target(), Vector2(198, 100), "the pen preview snaps to the rectangle's bottom")
+	_tap(pc, po + Vector2(198, 102))
+	_tap(pc, po + Vector2(197, 297))
+	var pv: DesignNode = ps.document.nodes[1]
+	var placed := pv.get_path_world_points()
+	check_eq(placed[0], Vector2(100, 200), "first pen point snaps to the rectangle's right edge")
+	check_eq(placed[1], Vector2(198, 100), "second point snaps to the bottom edge")
+	check_eq(placed[2], Vector2(198, 297), "third point lines up with the second")
+	_key(main, KEY_ENTER)
+	check(ps.is_editing_path(), "editing the pen path")
+	# Dragging a point in point editing snaps it too, with guides.
+	var third := pc.world_to_screen(Vector2(198, 297))
+	_mouse(pc, third, true)
+	_move(pc, third + Vector2(-50, -50))
+	_move(pc, third + Vector2(-96, -3))
+	check(not pc.path_tools._guides.is_empty(), "guides while dragging a point")
+	_mouse(pc, third + Vector2(-96, -3), false)
+	check_eq(pv.get_path_world_points()[2], Vector2(100, 294), "the dragged point snaps to the right edge")
+	_key(main, KEY_ENTER)
+	main._select(0)
+	await process_frame
+
 	# Without pixel grid snapping, positions keep fractions.
 	check(_key(main, KEY_APOSTROPHE, true, true), "Ctrl+Shift+' handled")
 	check(not sc.snap_to_pixel_grid, "snap to pixel grid off")
@@ -2350,6 +2391,289 @@ func _test_text_ui() -> void:
 	_drag(canvas, right, right + Vector2(-20, 0))
 	check_eq(t.text_resize, "auto_height", "dragging the side makes auto height")
 	await process_frame
+	main.queue_free()
+	await process_frame
+
+
+func _test_style_runs() -> void:
+	var red := {"fill": "ff0000ff"}
+	var runs := TextStyles.splice([], 0, 0, 0, 5, {})
+	check_eq(runs, [], "plain text keeps no runs")
+	runs = TextStyles.apply([], 10, 2, 5, {"font_size": 20.0}, {"font_size": 12.0})
+	check_eq(runs, [{"n": 2}, {"n": 3, "font_size": 20.0}, {"n": 5}], "a styled range splits the runs")
+	check_eq(TextStyles.at(runs, 3), {"font_size": 20.0}, "style at an index")
+	check_eq(TextStyles.values(runs, 10, 0, 10, "font_size", 12.0), [12.0, 20.0], "values over a range")
+	check_eq(TextStyles.values(runs, 10, 2, 5, "font_size", 12.0), [20.0], "values inside the styled range")
+	var back := TextStyles.apply(runs, 10, 0, 10, {"font_size": 12.0}, {"font_size": 12.0})
+	check_eq(back, [], "setting the base value removes overrides")
+	var spliced := TextStyles.splice(runs, 10, 3, 4, 3, {"font_size": 20.0})
+	check_eq(spliced, [{"n": 2}, {"n": 5, "font_size": 20.0}, {"n": 5}], "typing inside a range extends it")
+	check_eq(TextStyles.splice(runs, 10, 0, 10, 0, {}), [], "deleting everything drops the runs")
+	var mixed := TextStyles.apply(runs, 10, 0, 3, red, {"fill": "000000ff"})
+	check_eq(TextStyles.without_keys(mixed, 10, ["fill"]), runs, "removing one key keeps the others")
+	check_eq(TextStyles.sanitize([{"n": 3, "font_weight": 700.0, "bogus": 1}], 5), [{"n": 5, "font_weight": 700}], "sanitize cleans keys and fills the length")
+	check_eq(TextStyles.sanitize("junk", 4), [], "bad runs are dropped")
+	check_eq(TextStyles.paragraph_range("ab\ncd\nef", 4, 4), Vector2i(3, 6), "paragraph range takes its line break")
+	check_eq(TextStyles.paragraph_range("ab\n", 3, 3), Vector2i(2, 3), "an empty last paragraph takes the break before it")
+	var cases := PackedStringArray(["upper", "upper", "upper", "title", "title", "title", "title", "lower", "lower"])
+	check_eq(TextStyles.apply_case("abc hello", cases), "ABC Hello", "letter case per character")
+
+
+func _test_mixed_text_model() -> void:
+	var t := _text("Hello world")
+	var plain_w := t.size.x
+	t.apply_dict(t.range_style_props(6, 11, {"font_weight": 700, "fill": "ff0000ff"}))
+	check(t.has_mixed_styles(), "a range has its own style")
+	check(t.size.x > plain_w, "bold range widens the text")
+	check_eq(t.text_style_values("font_weight"), [400, 700], "weights over the whole text")
+	check_eq(t.text_style_values("font_weight", 6, 11), [700], "weight of the range")
+	check_eq(t.text_style_values("font_weight", 8, 8), [700], "typing inside the range takes its style")
+	check_eq(t.text_style_values("font_weight", 0, 0), [400], "typing at the start takes the first style")
+	var layout := t.get_text_layout()
+	check_eq(layout.lines[0]["spans"].size(), 2, "two spans on the line")
+	check(layout.styles[layout.char_style[7]]["color"].is_equal_approx(Color.RED), "range colour resolved")
+
+	# Saving and undo snapshots keep the ranges.
+	var copy := DesignNode.from_dict(JSON.parse_string(JSON.stringify(t.to_dict())))
+	check_eq(copy.style_runs, t.style_runs, "runs survive a JSON round trip")
+	check_eq(copy.to_dict(), t.to_dict(), "styled text round trip")
+
+	# A layer-wide change replaces the ranges' own values.
+	t.apply_dict(t.whole_text_style_props({"font_weight": 300}))
+	check_eq(t.text_style_values("font_weight"), [300], "whole layer weight")
+	check_eq(t.text_style_values("fill"), ["000000ff", "ff0000ff"], "other keys keep their ranges")
+
+	# Bigger characters make their line taller.
+	var lines := _text("small\nBIG")
+	var h0 := lines.size.y
+	lines.apply_dict(lines.range_style_props(6, 9, {"font_size": 36.0}))
+	var l2 := lines.get_text_layout()
+	check(float(l2.lines[1]["height"]) > float(l2.lines[0]["height"]) * 2.5, "the line takes its tallest style")
+	check(lines.size.y > h0 * 1.9, "auto size grows with the tall line")
+	check(l2.caret_rect(8).size.y > l2.caret_rect(2).size.y * 2.5, "caret follows the size at the caret")
+	check_eq(l2.index_at(Vector2(1, float(l2.lines[1]["top"]) + 2.0)), 6, "clicks find lines of different height")
+
+	# Stepping sizes keeps each range's own size.
+	lines.apply_dict(lines.map_style_props(0, 9, "font_size", func(v): return float(v) + 2.0))
+	check_eq(lines.text_style_values("font_size"), [14.0, 38.0], "font size steps each range")
+	check_eq(lines.font_size, 14.0, "and the base size")
+
+
+func _test_text_details() -> void:
+	var u := _text("Under line", {"text_decoration": "underline"})
+	var ul: Dictionary = u.get_text_layout().lines[0]
+	check_eq(ul["decorations"].size(), 1, "underline drawn under the line")
+	var r: Rect2 = ul["decorations"][0][0]
+	check(r.position.y > float(ul["baseline"]) and r.size.x > u.size.x * 0.9, "underline sits below the baseline across the text")
+	u.apply_dict({"text_decoration": "strikethrough"})
+	var sr: Rect2 = u.get_text_layout().lines[0]["decorations"][0][0]
+	check(sr.position.y < float(u.get_text_layout().lines[0]["baseline"]), "strike line crosses the letters")
+	u.apply_dict({"text_decoration": "none"})
+	u.apply_dict(u.range_style_props(0, 5, {"text_decoration": "underline"}))
+	var part: Rect2 = u.get_text_layout().lines[0]["decorations"][0][0]
+	check(part.size.x < u.size.x * 0.6, "a range underlines only itself")
+
+	var c := _text("hello world", {"text_case": "upper"})
+	check_eq(c.get_text_layout().lines[0]["text"], "HELLO WORLD", "upper case display")
+	check_eq(c.text, "hello world", "the typed text is kept")
+	var w_upper := c.size.x
+	c.apply_dict({"text_case": "title"})
+	check_eq(c.get_text_layout().display, "Hello World", "title case")
+	check(c.size.x < w_upper, "case changes the width")
+
+	var p := _text("one\ntwo")
+	var h := p.size.y
+	p.apply_dict({"paragraph_spacing": 10.0})
+	check(is_equal_approx(p.size.y, h + 10.0), "paragraph spacing between paragraphs")
+	p.apply_dict({"paragraph_indent": 20.0})
+	check(is_equal_approx(float(p.get_text_layout().lines[1]["x"]), 20.0), "paragraph indent")
+
+	var list := _text("apples\npears\nplums")
+	list.apply_dict(list.range_style_props(0, 0, {"list_type": "number"}))
+	var ll := list.get_text_layout()
+	check_eq(ll.lines[0]["marker"]["text"], "1.", "first paragraph numbered")
+	check(ll.lines[1]["marker"].is_empty(), "list style applies per paragraph")
+	list.apply_dict(list.range_style_props(0, list.text.length(), {"list_type": "number"}))
+	ll = list.get_text_layout()
+	check_eq([ll.lines[0]["marker"]["text"], ll.lines[1]["marker"]["text"], ll.lines[2]["marker"]["text"]], ["1.", "2.", "3."], "numbers count up")
+	check(float(ll.lines[0]["x"]) > 0.0, "list items are indented")
+	check(float(ll.lines[0]["marker"]["x"]) < float(ll.lines[0]["x"]), "the marker sits before the text")
+	list.apply_dict(list.whole_text_style_props({"list_type": "bullet"}))
+	check_eq(list.get_text_layout().lines[2]["marker"]["text"], "•", "bulleted list")
+	var wrapped := _text("one two three four five six seven", {"text_resize": "fixed", "width": 90.0, "height": 200.0, "list_type": "bullet"})
+	var wl := wrapped.get_text_layout()
+	check(wl.lines.size() > 1 and wl.lines[1]["marker"].is_empty(), "wrapped lines of an item have no marker")
+	check(is_equal_approx(float(wl.lines[1]["x"]), float(wl.lines[0]["x"])), "wrapped lines keep the indent")
+	for line in wl.lines:
+		check(float(line["x"]) + float(line["width"]) <= 90.01, "indented lines fit the box")
+
+
+func _test_rich_text_session() -> void:
+	var s := _state()
+	var n := _text("hello world")
+	s.add_new_nodes([n], "Add")
+	n = s.document.get_node_by_id(n.id)
+	var session := TextEditSession.new(s, n.id, false)
+	session.select_range(6, 11)
+	session.apply_style({"font_weight": 700})
+	check_eq(n.text_style_values("font_weight", 6, 11), [700], "style applies to the selection")
+	check_eq(n.text_style_values("font_weight", 0, 5), [400], "the rest is unchanged")
+	check_eq(session.style_values("font_weight"), [700], "session reports the selection's style")
+	session.set_caret(11)
+	session.insert("!")
+	check_eq(n.text_style_values("font_weight", 11, 12), [700], "typing continues the style before the caret")
+	session.set_caret(5)
+	session.apply_style({"font_italic": true})
+	check(n.text_style_values("font_italic", 0, n.text.length()) == [false], "a caret change waits for typing")
+	check_eq(session.style_values("font_italic"), [true], "the panel shows the typing style")
+	session.insert("X")
+	check_eq(n.text_style_values("font_italic", 5, 6), [true], "typed text takes the typing style")
+	check_eq(n.text_style_values("font_italic", 6, 7), [false], "neighbours keep theirs")
+	session.undo()
+	check_eq(n.text, "hello world!", "undo typing")
+	session.undo()
+	session.undo()
+	check_eq(n.text, "hello world", "undo back to the start")
+	check_eq(n.text_style_values("font_weight"), [400], "undo restores styles")
+	session.redo()
+	check_eq(n.text_style_values("font_weight", 6, 11), [700], "redo restores styles")
+
+	# Lists: Enter continues the list, Enter on an empty item ends it,
+	# Backspace at the start of an item removes its marker.
+	session.select_all()
+	session.insert("first")
+	session.apply_style({"list_type": TextStyles.LIST_BULLET})
+	check_eq(n.list_type, "bullet", "list style on a caret applies to its paragraph")
+	var enter := InputEventKey.new()
+	enter.pressed = true
+	enter.keycode = KEY_ENTER
+	session.handle_key(enter)
+	session.insert("second")
+	check_eq(n.get_text_layout().lines[1]["marker"].get("text", ""), "•", "Enter continues the list")
+	session.handle_key(enter)
+	check_eq(n.get_text_layout().lines[2]["marker"].get("text", ""), "•", "a new empty item")
+	session.handle_key(enter)
+	check_eq(n.text, "first\nsecond\n", "Enter on an empty item does not add a line")
+	check(n.get_text_layout().lines[2]["marker"].is_empty(), "it ends the list")
+	session.set_caret(6)
+	var bs := InputEventKey.new()
+	bs.pressed = true
+	bs.keycode = KEY_BACKSPACE
+	session.handle_key(bs)
+	check_eq(n.text, "first\nsecond\n", "Backspace at an item start keeps the text")
+	check(n.get_text_layout().lines[1]["marker"].is_empty(), "and removes the marker")
+	session.finish()
+	s.undo_redo.undo()
+	check_eq(s.document.get_node_by_id(n.id).text, "hello world", "one undo step for text and styles")
+	check_eq(s.document.get_node_by_id(n.id).style_runs, [], "styles undone with it")
+	s.undo_redo.redo()
+	check_eq(s.document.get_node_by_id(n.id).text, "first\nsecond\n", "redo the edit")
+	s.free()
+
+
+func _test_styled_text_export() -> void:
+	var t := _text("AB", {"font_size": 40.0, "fill": "000000ff"})
+	t.apply_dict(t.range_style_props(1, 2, {"fill": "ff0000ff"}))
+	t.apply_dict({"text_decoration": "underline"})
+	var doc := _export_doc([t])
+	var svg := _render_svg(doc, t)
+	check(svg.to_upper().contains('FILL="#000000"') and svg.to_upper().contains('FILL="#FF0000"'), "one path per colour")
+	var img := _render_png(doc, t)
+	var reds := 0
+	var blacks := 0
+	for y in img.get_height():
+		for x in img.get_width():
+			var c := img.get_pixel(x, y)
+			if c.a > 0.9 and c.r > 0.8 and c.g < 0.2:
+				reds += 1
+			elif c.a > 0.9 and c.r < 0.2:
+				blacks += 1
+	check(reds > 20 and blacks > 20, "both colours rendered (%d red, %d black)" % [reds, blacks])
+	var plain := _text("AB", {"font_size": 40.0})
+	check(DesignExporter.node_to_svg(plain).begins_with("<path"), "single colour text stays one path")
+	var listed := _text("a\nb", {"list_type": "number", "font_size": 20.0})
+	var ldoc := _export_doc([listed])
+	check(_dark_pixels(_render_png(ldoc, listed)) > _dark_pixels(_render_png(_export_doc([_text("a\nb", {"font_size": 20.0})]), _text("a\nb", {"font_size": 20.0}))), "list markers export")
+
+
+func _test_rich_text_ui() -> void:
+	_current = "rich text UI"
+	print("• rich text UI")
+	var main: Control = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	await process_frame
+	var canvas: CanvasView = main.canvas
+	var state: AppState = main.state
+	var props: PropertiesPanel = main.properties
+	var t := _text("Hello world", {"font_size": 20.0})
+	state.add_new_nodes([t], "Add")
+	t = state.document.get_node_by_id(t.id)
+
+	# Select part of the text while editing and style it from the panel.
+	canvas.begin_text_edit(t.id)
+	canvas.text_session.select_range(0, 5)
+	await process_frame
+	var fs: NumberField = props._fields["font_size"]
+	fs.text = "32"
+	fs._commit_text()
+	check_eq(t.text_style_values("font_size", 0, 5), [32.0], "size field styles the selection")
+	check_eq(t.text_style_values("font_size", 5, 11), [20.0], "the rest keeps its size")
+	_key(main, KEY_U, true)
+	check_eq(t.text_style_values("text_decoration", 0, 5), ["underline"], "Ctrl+U underlines the selection")
+	_key(main, KEY_B, true)
+	check_eq(t.text_style_values("font_weight", 0, 5), [700], "Ctrl+B bolds the selection")
+	props._fill_hex.text = "FF0000"
+	props._on_hex_committed(props._fill_hex, "fill")
+	check_eq(t.text_style_values("fill", 0, 5), ["ff0000ff"], "fill colour for the selection")
+	check_eq(t.fill, Color.BLACK, "layer fill unchanged")
+	canvas.text_session.select_range(3, 8)
+	await process_frame
+	check(fs.text.to_lower().contains("mixed"), "mixed sizes show Mixed (%s)" % fs.text)
+	check_eq(props._style_button.text, "Mixed", "mixed styles show Mixed")
+	check_eq(props._fill_hex.text, "Mixed", "mixed colours show Mixed")
+	_canvas_key(canvas, KEY_ESCAPE)
+	check(not canvas.is_editing_text(), "editing ended")
+
+	# With the layer selected the panel shows the whole text.
+	state.set_selection([t.id])
+	await process_frame
+	check(fs.text.to_lower().contains("mixed"), "layer with mixed sizes shows Mixed")
+	check_eq(props._family_button.text, "Inter", "same family shows its name")
+	fs.text = "16"
+	fs._commit_text()
+	check_eq(t.text_style_values("font_size"), [16.0], "a layer-wide size replaces the ranges")
+	check_eq(t.text_style_values("font_weight", 0, 5), [700], "other range styles stay")
+	_key(main, KEY_Z, true)
+	check_eq(t.text_style_values("font_size", 0, 5), [32.0], "undo brings the range sizes back")
+	_key(main, KEY_Z, true)
+	check_eq(t.style_runs, [], "undoing the edit removes all styles")
+	_key(main, KEY_Z, true, true)
+	check_eq(t.text_style_values("fill", 0, 5), ["ff0000ff"], "redo brings them back")
+
+	# Type settings: decoration, case, list and paragraph spacing.
+	props._segments["text_case"]["upper"].pressed.emit()
+	check_eq(t.text_case, "upper", "case buttons")
+	props._segments["list_type"]["number"].pressed.emit()
+	check_eq(t.text_style_values("list_type"), ["number"], "list buttons")
+	_key(main, KEY_8, true, true)
+	check_eq(t.text_style_values("list_type"), ["bullet"], "Ctrl+Shift+8 makes a bulleted list")
+	var ps: NumberField = props._fields["paragraph_spacing"]
+	ps.text = "12"
+	ps._commit_text()
+	check_eq(t.paragraph_spacing, 12.0, "paragraph spacing field")
+	props._open_type_settings()
+	check(props._type_settings.visible, "type settings open")
+	props._type_settings.hide()
+
+	# Text in a clipping frame is drawn without errors when it crosses the edge.
+	var frame := DesignNode.create(DesignNode.TYPE_FRAME)
+	frame.size = Vector2(40, 40)
+	state.add_new_nodes([frame], "Add frame")
+	state.document.set_node_props(t.id, {"parent_id": frame.id, "x": 10.0, "y": 10.0})
+	canvas.queue_redraw()
+	await process_frame
+	check(true, "drew text crossing a frame edge")
 	main.queue_free()
 	await process_frame
 

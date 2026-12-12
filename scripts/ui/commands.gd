@@ -85,6 +85,10 @@ static func table() -> Dictionary:
 			"edit_text": ["Edit text", KEY_ENTER],
 			"text_bold": ["Bold", c | KEY_B],
 			"text_italic": ["Italic", c | KEY_I],
+			"text_underline": ["Underline", c | KEY_U],
+			"text_strikethrough": ["Strikethrough", c | s | KEY_X],
+			"text_bullet_list": ["Bulleted list", c | s | KEY_8],
+			"text_number_list": ["Numbered list", c | s | KEY_7],
 			"text_bigger": ["Increase font size", c | s | KEY_PERIOD],
 			"text_smaller": ["Decrease font size", c | s | KEY_COMMA],
 		}
@@ -163,7 +167,13 @@ static func for_event(k: InputEventKey) -> String:
 			KEY_C:
 				return "copy"
 			KEY_X:
-				return "cut"
+				return "text_strikethrough" if shift else "cut"
+			KEY_U:
+				return "text_underline"
+			KEY_8, KEY_ASTERISK:
+				return "text_bullet_list" if shift else ""
+			KEY_7, KEY_AMPERSAND:
+				return "text_number_list" if shift else ""
 			KEY_V:
 				return "paste"
 			KEY_D:

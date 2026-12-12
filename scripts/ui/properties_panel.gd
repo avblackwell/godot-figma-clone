@@ -11,6 +11,11 @@ extends VBoxContainer
 ## commit one undo step. Moving, resizing or rotating a frame or group carries
 ## its children along (see AppState.transform_subtrees).
 ## The fill swatch opens a PaintPopover for solid colours and image fills.
+##
+## Typography and the fill of text follow the characters they act on: while
+## a text layer is edited on the canvas they show and change the selected
+## characters (or what the caret will type next); otherwise they act on whole
+## layers, and a property whose characters differ shows as Mixed.
 
 ## Asks the canvas to start cropping a layer's image fill.
 signal crop_requested(id: String)
@@ -54,6 +59,8 @@ var _style_button: DropdownField
 var _style_menu: PopupMenu
 var _font_picker: FontPicker
 var _line_height_field: LineHeightField
+var _type_settings: PopupPanel
+var _type_settings_button: ToolbarButton
 ## key -> {value: ToolbarButton} for segmented controls.
 var _segments := {}
 var _align_buttons: Array = []
@@ -89,6 +96,7 @@ func setup(p_state: AppState) -> void:
 
 	state.selection_changed.connect(_queue_refresh)
 	state.document.changed.connect(_queue_refresh)
+	state.text_edit_changed.connect(_queue_refresh)
 	_refresh()
 
 
@@ -385,7 +393,78 @@ func _build_typography_section() -> void:
 		[DesignNode.ALIGN_CENTER, "align_middle", "Align middle"],
 		[DesignNode.ALIGN_BOTTOM, "align_bottom", "Align bottom"],
 	], "Change vertical alignment"))
+	_type_settings_button = ToolbarButton.new("type_settings", "Type settings", Vector2(28, 28))
+	_type_settings_button.pressed.connect(_open_type_settings)
+	align_row.add_child(_type_settings_button)
 	_typography_box.add_child(align_row)
+	_build_type_settings()
+
+
+## The Type settings popover: decoration, letter case, list style and
+## paragraph spacing and indent.
+func _build_type_settings() -> void:
+	_type_settings = PopupPanel.new()
+	_type_settings.popup_hide.connect(func(): _type_settings_button.active = false)
+	var margin := MarginContainer.new()
+	_margins(margin, 12, 10, 12, 12)
+	_type_settings.add_child(margin)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 8)
+	box.custom_minimum_size = Vector2(240, 0)
+	margin.add_child(box)
+	var title := Label.new()
+	title.text = "Type settings"
+	title.theme_type_variation = "SectionLabel"
+	box.add_child(title)
+	box.add_child(_setting_row("Decoration", _segmented("text_decoration", [
+		[TextStyles.DECORATION_NONE, "minus", "None"],
+		[TextStyles.DECORATION_UNDERLINE, "underline", "Underline"],
+		[TextStyles.DECORATION_STRIKETHROUGH, "strikethrough", "Strikethrough"],
+	], "Change decoration")))
+	box.add_child(_setting_row("Case", _segmented("text_case", [
+		[TextStyles.CASE_ORIGINAL, "minus", "As typed"],
+		[TextStyles.CASE_UPPER, "txt:AA", "Uppercase"],
+		[TextStyles.CASE_LOWER, "txt:aa", "Lowercase"],
+		[TextStyles.CASE_TITLE, "txt:Aa", "Title case"],
+	], "Change case")))
+	box.add_child(_setting_row("List style", _segmented("list_type", [
+		[TextStyles.LIST_NONE, "minus", "No list"],
+		[TextStyles.LIST_BULLET, "list_bullet", "Bulleted list"],
+		[TextStyles.LIST_NUMBER, "list_number", "Numbered list"],
+	], "Change list style")))
+	var spacing := _number("paragraph_spacing", "", "", 0.0)
+	spacing.tooltip_text = "Paragraph spacing"
+	box.add_child(_setting_row("Paragraph spacing", spacing))
+	var indent := _number("paragraph_indent", "", "", 0.0)
+	indent.tooltip_text = "Paragraph indent"
+	box.add_child(_setting_row("Paragraph indent", indent))
+	add_child(_type_settings)
+
+
+func _setting_row(label: String, control: Control) -> HBoxContainer:
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	var l := Label.new()
+	l.text = label
+	l.theme_type_variation = "SecondaryLabel"
+	l.custom_minimum_size = Vector2(110, 0)
+	row.add_child(l)
+	control.size_flags_horizontal = SIZE_EXPAND_FILL
+	control.custom_minimum_size.y = 28
+	row.add_child(control)
+	return row
+
+
+func _open_type_settings() -> void:
+	_refresh()
+	_type_settings.reset_size()
+	var pos := _type_settings_button.get_screen_position()
+	var popup_size := _type_settings.get_contents_minimum_size()
+	# Open to the left of the design panel, like the fill editor.
+	pos.x = get_screen_position().x - popup_size.x - 8.0
+	pos.y = clampf(pos.y - 40.0, 8.0, maxf(8.0, get_viewport_rect().size.y - popup_size.y - 16.0))
+	_type_settings_button.active = true
+	_type_settings.popup(Rect2i(Vector2i(pos), Vector2i.ZERO))
 
 
 ## A row of icon buttons for one text property, one button per value.
@@ -419,35 +498,117 @@ func _text_ids() -> Array:
 	return state.get_selected_nodes().filter(func(n): return n.type == DesignNode.TYPE_TEXT and not n.locked).map(func(n): return n.id)
 
 
-## Sets properties on the selected text layers as one undo step.
+## The text session the panel acts on, if a text layer is being edited.
+func _session() -> TextEditSession:
+	var session := state.text_session
+	if session and session.get_node() and state.selection == [session.node_id]:
+		return session
+	return null
+
+
+## Sets properties on the selected text layers as one undo step. Character
+## properties go to the edited characters while editing text; on whole
+## layers they replace the ranges' own values.
 func _set_text_props(props: Dictionary, action: String) -> void:
+	var session := _session()
+	var char_props := {}
+	var layer_props := {}
+	for key in props:
+		if TextStyles.CHAR_KEYS.has(key) and session:
+			char_props[key] = props[key]
+		else:
+			layer_props[key] = props[key]
+	if not char_props.is_empty():
+		session.apply_style(char_props)
+	if layer_props.is_empty():
+		return
 	var ids := _text_ids()
-	if not ids.is_empty():
-		state.set_props(ids, props, action)
+	if ids.is_empty():
+		return
+	var before := state.snapshot(ids)
+	var after := {}
+	for id in before:
+		after[id] = DesignNode.whole_text_style_data(before[id], layer_props)
+	state.commit_props(action, before, after)
+
+
+## Distinct values of a character key: over the edited characters while
+## editing text, otherwise over every character of the selected text layers.
+func _char_values(key: String) -> Array:
+	var session := _session()
+	if session:
+		return session.style_values(key)
+	var out := []
+	for n in state.get_selected_nodes():
+		if n.type != DesignNode.TYPE_TEXT:
+			continue
+		for v in n.text_style_values(key):
+			if not out.any(func(o): return _same(o, v)):
+				out.append(v)
+	return out
+
+
+static func _same(a: Variant, b: Variant) -> bool:
+	if typeof(a) == TYPE_ARRAY and typeof(b) == TYPE_ARRAY:
+		return a.size() == b.size() and range(a.size()).all(func(i): return TextStyles.same_value(a[i], b[i]))
+	return TextStyles.same_value(a, b)
+
+
+## Changes a character key with `fn` (old -> new value), keeping each
+## range's own starting value. One undo step (merged for repeats when
+## `merge` is set, as for keyboard steps).
+func _map_text_style(key: String, fn: Callable, action: String, merge := false) -> void:
+	var session := _session()
+	if session:
+		session.map_style(key, fn)
+		return
+	var ids := _text_ids()
+	var before := state.snapshot(ids)
+	var after := {}
+	for id in before:
+		var node := state.document.get_node_by_id(id)
+		var d: Dictionary = before[id].duplicate()
+		d.merge(node.map_style_props(0, node.text.length(), key, fn), true)
+		after[id] = d
+	state.commit_props(action, before, after, false, merge)
 
 
 func toggle_bold() -> void:
-	var nodes := state.get_selected_nodes().filter(func(n): return n.type == DesignNode.TYPE_TEXT)
-	if not nodes.is_empty():
-		var bold := not nodes.all(func(n): return n.font_weight >= 700)
+	var weights := _char_values("font_weight")
+	if not weights.is_empty():
+		var bold := not weights.all(func(w): return int(w) >= 700)
 		_set_text_props({"font_weight": 700 if bold else 400}, "Bold")
 
 
 func toggle_italic() -> void:
-	var nodes := state.get_selected_nodes().filter(func(n): return n.type == DesignNode.TYPE_TEXT)
-	if not nodes.is_empty():
-		_set_text_props({"font_italic": not nodes.all(func(n): return n.font_italic)}, "Italic")
+	var italics := _char_values("font_italic")
+	if not italics.is_empty():
+		_set_text_props({"font_italic": not italics.all(func(i): return bool(i))}, "Italic")
 
 
-## Grows or shrinks each selected text layer's font size by `step`.
+## Turns a decoration (underline or strikethrough) on, or off when all the
+## text already has it.
+func toggle_decoration(decoration: String) -> void:
+	var values := _char_values("text_decoration")
+	if not values.is_empty():
+		var on := values.all(func(v): return v == decoration)
+		_set_text_props({"text_decoration": TextStyles.DECORATION_NONE if on else decoration}, "Change decoration")
+
+
+## Turns a list style on for the edited paragraphs (or the layers), or off
+## when they already have it.
+func toggle_list(list: String) -> void:
+	var values := _char_values("list_type")
+	if not values.is_empty():
+		var on := values.all(func(v): return v == list)
+		_set_text_props({"list_type": TextStyles.LIST_NONE if on else list}, "Change list style")
+
+
+## Grows or shrinks the font size of the selected text by `step`.
 func step_font_size(step: float) -> void:
-	var before := state.snapshot(_text_ids())
-	var after := {}
-	for id in before:
-		var d: Dictionary = before[id].duplicate()
-		d["font_size"] = maxf(1.0, float(d["font_size"]) + step)
-		after[id] = d
-	state.commit_props("Change font size", before, after, false, true)
+	if _char_values("font_size").is_empty():
+		return
+	_map_text_style("font_size", func(v): return maxf(1.0, float(v) + step), "Change font size", true)
 
 
 # --- Refresh ----------------------------------------------------------------
@@ -531,13 +692,25 @@ func _refresh() -> void:
 		var filled: DesignNode = nodes.filter(func(n): return n.has_fill())[0]
 		var c: Color = filled.fill
 		var is_image := filled.has_image_fill()
+		# Text colours come from its characters (the edited ones while
+		# editing); shapes in the selection add their own.
+		var colors := []
+		for n in nodes:
+			if n.type != DesignNode.TYPE_TEXT and n.has_fill():
+				colors.append(n.fill)
+		if nodes.any(func(n): return n.type == DesignNode.TYPE_TEXT):
+			for v in _char_values("fill"):
+				colors.append(DesignNode.parse_color(v, Color.BLACK))
+		if not is_image and not colors.is_empty():
+			c = colors[0]
+		var same_color := colors.all(func(o: Color): return Color(o, 1.0).is_equal_approx(Color(colors[0], 1.0)))
 		_fill_swatch.color = Color(c, 1.0)
 		_fill_swatch.texture = state.document.get_image_thumbnail(filled.fill_image) if is_image else null
 		_fill_hex.visible = not is_image
 		_fill_image_label.visible = is_image
 		if not _fill_hex.has_focus():
-			_fill_hex.text = _hex(c)
-		_set_field("fill_opacity", nodes, func(n): return n.fill.a * 100.0)
+			_fill_hex.text = _hex(c) if same_color else "Mixed"
+		_set_values("fill_opacity", colors.map(func(o: Color): return o.a * 100.0) if not colors.is_empty() else [c.a * 100.0])
 	if _fill_popover.visible:
 		if has_fill:
 			_sync_fill_popover()
@@ -579,21 +752,48 @@ func _refresh_typography(nodes: Array) -> void:
 	if texts.is_empty():
 		return
 	var first: DesignNode = texts[0]
-	_family_button.text = first.font_family if texts.all(func(n): return n.font_family == first.font_family) else "Mixed"
-	var same_style := texts.all(func(n): return n.font_weight == first.font_weight and n.font_italic == first.font_italic)
-	_style_button.text = FontLibrary.style_name(first.font_weight, first.font_italic) if same_style else "Mixed"
-	_set_field("font_size", texts, func(n): return n.font_size)
-	_set_field("letter_spacing", texts, func(n): return n.letter_spacing)
-	_line_height_field.auto_px = first.get_text_layout().line_height
-	if texts.all(func(n): return n.line_height_unit == first.line_height_unit and is_equal_approx(n.line_height, first.line_height)):
-		_line_height_field.set_line_height(first.line_height, first.line_height_unit)
+	var families := _char_values("font_family")
+	_family_button.text = str(families[0]) if families.size() == 1 else "Mixed"
+	var weights := _char_values("font_weight")
+	var italics := _char_values("font_italic")
+	_style_button.text = FontLibrary.style_name(int(weights[0]), bool(italics[0])) if weights.size() == 1 and italics.size() == 1 else "Mixed"
+	_set_values("font_size", _char_values("font_size"))
+	_set_values("letter_spacing", _char_values("letter_spacing"))
+	_set_values("paragraph_spacing", texts.map(func(n): return n.paragraph_spacing))
+	_set_values("paragraph_indent", texts.map(func(n): return n.paragraph_indent))
+	var layout := first.get_text_layout()
+	var session := _session()
+	_line_height_field.auto_px = layout.styles[layout.style_at_caret(session.caret)]["line_height"] if session else layout.line_height
+	var heights := _char_values("line_height")
+	if heights.size() == 1:
+		_line_height_field.set_line_height(float(heights[0][0]), str(heights[0][1]))
 	else:
 		_line_height_field.set_mixed()
 	for key in _segments:
-		var value: String = first.get(key)
-		var same := texts.all(func(n): return n.get(key) == value)
+		var values := _char_values(key) if TextStyles.CHAR_KEYS.has(key) else _distinct(texts.map(func(n): return n.get(key)))
 		for option in _segments[key]:
-			_segments[key][option].active = same and option == value
+			_segments[key][option].active = values.size() == 1 and option == values[0]
+
+
+static func _distinct(values: Array) -> Array:
+	var out := []
+	for v in values:
+		if not out.has(v):
+			out.append(v)
+	return out
+
+
+## Shows one value in a number field, or Mixed.
+func _set_values(key: String, values: Array) -> void:
+	var f: NumberField = _fields[key]
+	var distinct := []
+	for v in values:
+		if not distinct.any(func(o): return is_equal_approx(float(o), float(v))):
+			distinct.append(v)
+	if distinct.size() == 1:
+		f.set_value(float(distinct[0]))
+	else:
+		f.set_mixed()
 
 
 ## Shows or hides a section made by _section() along with its separator.
@@ -643,7 +843,30 @@ func _on_scrub_started() -> void:
 	_scrub_before = state.snapshot_subtrees(state.get_editable_ids())
 
 
+## Number fields that act on the edited characters while editing text.
+const SESSION_FIELDS := ["font_size", "letter_spacing", "line_height", "fill_opacity"]
+
+
+## Applies a character field to the text being edited. False when the
+## field acts on layers instead.
+func _session_field(value: float, key: String, kind: String) -> bool:
+	var session := _session()
+	if session == null or not SESSION_FIELDS.has(key):
+		return false
+	_scrub_before = {}
+	match key:
+		"line_height":
+			session.apply_style({"line_height": value, "line_height_unit": _line_height_field.unit}, kind)
+		"fill_opacity":
+			session.map_style("fill", func(c): return Color(DesignNode.parse_color(c, Color.BLACK), clampf(value / 100.0, 0.0, 1.0)).to_html(true), kind)
+		_:
+			session.apply_style({key: value}, kind)
+	return true
+
+
 func _on_field_scrubbed(value: float, key: String) -> void:
+	if _session_field(value, key, "scrub"):
+		return
 	if _scrub_before.is_empty():
 		return
 	var after := _compute(key, value, _scrub_before)
@@ -653,6 +876,9 @@ func _on_field_scrubbed(value: float, key: String) -> void:
 
 func _on_field_committed(value: float, key: String) -> void:
 	if _updating:
+		return
+	if _session_field(value, key, "style"):
+		_queue_refresh()
 		return
 	var label := "Change " + key.replace("_", " ")
 	if not _scrub_before.is_empty():
@@ -715,11 +941,15 @@ func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 				d[key] = clampf(value / 100.0, DesignNode.MIN_STAR_RATIO, 1.0)
 			"font_size", "letter_spacing":
 				if d.get("type") == DesignNode.TYPE_TEXT:
-					d[key] = value
+					d = DesignNode.whole_text_style_data(d, {key: value})
+			"paragraph_spacing", "paragraph_indent":
+				if d.get("type") == DesignNode.TYPE_TEXT:
+					d[key] = maxf(value, 0.0)
 			"line_height":
 				if d.get("type") == DesignNode.TYPE_TEXT:
-					d["line_height"] = value
-					d["line_height_unit"] = _line_height_field.unit
+					d = DesignNode.whole_text_style_data(d, {"line_height": value, "line_height_unit": _line_height_field.unit})
+			"fill_opacity" when d.get("type") == DesignNode.TYPE_TEXT:
+				d.merge(_map_data(d, "fill", func(c): return Color(DesignNode.parse_color(c, Color.BLACK), clampf(value / 100.0, 0.0, 1.0)).to_html(true)), true)
 			"fill_opacity", "stroke_opacity":
 				var paint := "fill" if key == "fill_opacity" else "stroke"
 				var c := DesignNode.parse_color(d[paint], Color.BLACK)
@@ -728,6 +958,12 @@ func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 					d[paint] = c.to_html(true)
 		after[id] = d
 	return after
+
+
+## map_style_props() over the whole text of a text layer's snapshot.
+static func _map_data(d: Dictionary, key: String, fn: Callable) -> Dictionary:
+	var node := DesignNode.from_dict(d)
+	return node.map_style_props(0, node.text.length(), key, fn)
 
 
 func _line_ids() -> Array:
@@ -818,25 +1054,51 @@ func _on_paint_toggle(key: String) -> void:
 		return
 	var has_paint := nodes.any(func(n): return n.has_fill() if key == "fill" else n.stroke.a > 0.0)
 	var ids := nodes.map(func(n): return n.id)
+	var props := {}
 	if has_paint:
-		var props := {key: Color(0, 0, 0, 0).to_html(true)}
+		props = {key: Color(0, 0, 0, 0).to_html(true)}
 		if key == "fill":
 			props["fill_image"] = ""
-		state.set_props(ids, props, "Remove " + key)
 	else:
 		var color := DesignNode.DEFAULT_FILL if key == "fill" else Color.BLACK
-		state.set_props(ids, {key: color.to_html(true)}, "Add " + key)
+		if key == "fill" and nodes.all(func(n): return n.type == DesignNode.TYPE_TEXT):
+			color = DesignNode.DEFAULT_TEXT_COLOR
+		props = {key: color.to_html(true)}
+	# Text loses the colours of its ranges along with its fill.
+	var before := state.snapshot(ids)
+	var after := {}
+	for id in before:
+		after[id] = DesignNode.whole_text_style_data(before[id], props) if key == "fill" else _merged(before[id], props)
+	state.commit_props(("Remove " if has_paint else "Add ") + key, before, after)
+
+
+static func _merged(d: Dictionary, props: Dictionary) -> Dictionary:
+	var out := d.duplicate()
+	out.merge(props, true)
+	return out
 
 
 func _on_color_opened() -> void:
-	_color_before = state.snapshot(state.get_editable_ids())
+	_color_before = {} if _session() else state.snapshot(state.get_editable_ids())
+
+
+## Colour `color` keeping the opacity of `old` (html), as a fill value.
+static func _recolor(old: Variant, color: Color) -> String:
+	var c := DesignNode.parse_color(old, Color.BLACK)
+	return Color(color, c.a if c.a > 0.0 else 1.0).to_html(true)
 
 
 func _on_color_live(color: Color, key: String) -> void:
+	if key == "fill" and _session():
+		_session().map_style("fill", _recolor.bind(color), "scrub")
+		return
 	for id in _color_before:
-		var old := DesignNode.parse_color(_color_before[id][key], Color.BLACK)
-		var c := Color(color, old.a if old.a > 0.0 else 1.0)
-		state.document.set_node_props(id, {key: c.to_html(true)})
+		var d: Dictionary = _color_before[id]
+		if key == "fill" and d.get("type") == DesignNode.TYPE_TEXT:
+			# Every range takes the colour, keeping its own opacity.
+			state.document.set_node_props(id, _map_data(d, "fill", _recolor.bind(color)))
+			continue
+		state.document.set_node_props(id, {key: _recolor(d[key], color)})
 
 
 func _on_color_closed(key: String) -> void:
@@ -855,12 +1117,18 @@ func _on_hex_committed(hex: LineEdit, key: String) -> void:
 		_queue_refresh()
 		return
 	var picked := Color.html(text)
+	if key == "fill" and _session():
+		_session().map_style("fill", _recolor.bind(picked))
+		_queue_refresh()
+		return
 	var before := state.snapshot(state.get_editable_ids())
 	var after := {}
 	for id in before:
 		var d: Dictionary = before[id].duplicate()
-		var old := DesignNode.parse_color(d[key], Color.BLACK)
-		d[key] = Color(picked, old.a if old.a > 0.0 else 1.0).to_html(true)
+		if key == "fill" and d.get("type") == DesignNode.TYPE_TEXT:
+			d.merge(_map_data(d, "fill", _recolor.bind(picked)), true)
+		else:
+			d[key] = _recolor(d[key], picked)
 		after[id] = d
 	state.commit_props("Change " + key, before, after)
 	_queue_refresh()
@@ -923,7 +1191,7 @@ func _sync_fill_popover() -> void:
 		var mixed := nodes.any(func(n): return n.image_mode != first.image_mode)
 		_fill_popover.show_image(state.document.get_image_thumbnail(first.fill_image), first.image_mode, first.image_scale, mixed)
 	else:
-		_fill_popover.show_solid(first.fill)
+		_fill_popover.show_solid(Color(_fill_swatch.color, first.fill.a))
 
 
 func _image_fill_ids() -> Array:

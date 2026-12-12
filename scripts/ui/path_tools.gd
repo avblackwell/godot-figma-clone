@@ -72,6 +72,13 @@ var _mirror_length := false
 var _marquee_base := []
 var _marquee_rect := Rect2()
 
+# Snapping to other layers and to the path's own points, with the guides to
+# draw for the point being placed or dragged (document coordinates).
+var _snapper: Snapping
+var _guides := []
+var _snap_on := true
+var _hover_guides := []
+
 
 func _init(p_canvas: CanvasView, p_state: AppState) -> void:
 	canvas = p_canvas
@@ -126,6 +133,9 @@ func press(mb: InputEventMouseButton) -> bool:
 	_press_screen = mb.position
 	_press_world = world
 	_moved = false
+	_snap_on = not mb.ctrl_pressed
+	_guides = []
+	_snapper = null
 	match state.tool:
 		AppState.Tool.PEN:
 			_pen_press(mb, world)
@@ -152,6 +162,7 @@ func drag(mm: InputEventMouseMotion) -> void:
 		return
 	_moved = true
 	var world := _ref_xf.affine_inverse() * canvas.screen_to_world(mm.position)
+	_snap_on = not mm.ctrl_pressed
 	match _mode:
 		Mode.PEN_HANDLE:
 			_pen_drag(world, mm.shift_pressed, mm.alt_pressed)
@@ -189,6 +200,8 @@ func release(_mb: InputEventMouseButton) -> void:
 		Mode.MARQUEE:
 			_marquee_rect = Rect2()
 	_before = {}
+	_snapper = null
+	_guides = []
 	canvas.queue_redraw()
 
 
@@ -197,6 +210,7 @@ func hover(pos: Vector2) -> void:
 	if _hover_screen == pos:
 		return
 	_hover_screen = pos
+	_guides = []
 	if is_drawing() or state.tool == AppState.Tool.PEN or state.is_editing_path():
 		canvas.queue_redraw()
 
@@ -213,14 +227,16 @@ static func _edit_action(mode: Mode) -> String:
 # --- Pen --------------------------------------------------------------------
 
 func _pen_press(mb: InputEventMouseButton, world: Vector2) -> void:
-	var p := world.round()
 	if not is_drawing():
 		if state.is_editing_path() and _pen_edit_press(world):
 			return
 		_ref_xf = Transform2D.IDENTITY
 		_ref_rect = Rect2()
-		_start_pen(canvas.screen_to_world(mb.position).round())
+		_snapper = canvas.make_point_snapper([], PackedVector2Array())
+		_start_pen(_snap_ref(canvas.screen_to_world(mb.position)))
 		return
+	_snapper = _pen_snapper()
+	var p := _snap_ref(world, not mb.shift_pressed)
 	# Close the path by clicking its first point.
 	if _pts.size() >= 2 and _ref_scr(_pts[0]).distance_to(mb.position) <= CLOSE_GRAB:
 		_closed = true
@@ -229,7 +245,7 @@ func _pen_press(mb: InputEventMouseButton, world: Vector2) -> void:
 		_apply_pen()
 		return
 	if mb.shift_pressed:
-		p = PathGeometry.snap_angle(_pts[_pts.size() - 1], p).round()
+		p = canvas._px(PathGeometry.snap_angle(_pts[_pts.size() - 1], world))
 	if p == _pts[_pts.size() - 1]:
 		# Clicking the last point again (or double-clicking) ends the path.
 		if _pts.size() >= 2:
@@ -326,9 +342,9 @@ func _pen_drag(world: Vector2, shift: bool, alt: bool) -> void:
 	if _drag_index < 0:
 		return
 	var anchor := _pts[_drag_index]
-	var p := world.round()
+	var p := _snap_ref(world, not shift)
 	if shift:
-		p = PathGeometry.snap_angle(anchor, p).round()
+		p = canvas._px(PathGeometry.snap_angle(anchor, world))
 	var h := p - anchor
 	_outs[_drag_index] = h
 	_ins[_drag_index] = _drag_in_start if alt else -h
@@ -438,6 +454,57 @@ func _apply_live(pts: PackedVector2Array, ins: PackedVector2Array, outs: PackedV
 	state.document.set_node_props(id, DesignNode.path_props(pts, ins, outs, closed))
 
 
+# --- Snapping ---------------------------------------------------------------
+
+## Snaps `p` (in the reference frame) to other layers and the path's own
+## points, rounds it to the pixel grid, and records guides for it. Snapping
+## only happens while the reference frame lines up with the page and Ctrl is
+## not held.
+func _snap_ref(p: Vector2, enabled := true, snap_x := true, snap_y := true) -> Vector2:
+	_guides = []
+	var aligned := CanvasView._is_axis_aligned(_ref_xf)
+	if not enabled or not _snap_on or _snapper == null or not aligned:
+		return canvas._px(p) if aligned else p.round()
+	var w := _snapper.snap_point(_ref_xf * p, snap_x, snap_y)
+	var out := canvas._px(_ref_xf.affine_inverse() * w)
+	_guides = _snapper.guides_for_point(_ref_xf * out)
+	return out
+
+
+## Targets while drawing: other layers, and the points already placed.
+func _pen_snapper() -> Snapping:
+	var own := PackedVector2Array()
+	for p in _pts:
+		own.append(_ref_xf * p)
+	return canvas.make_point_snapper([_pen_id] if _pen_id != "" else [], own)
+
+
+## Targets while editing points: other layers, and the path's points that
+## are not in `moving` (indices).
+func _edit_snapper(moving: Array) -> Snapping:
+	var node := state.get_editing_node()
+	if node == null:
+		return null
+	var own := PackedVector2Array()
+	for i in _base_pts.size():
+		if not moving.has(i):
+			own.append(_ref_xf * _base_pts[i])
+	return canvas.make_point_snapper([node.id], own)
+
+
+## The point a points drag snaps by: the one pressed, else the first selected.
+func _lead_point() -> int:
+	var node := state.get_editing_node()
+	if node:
+		var pressed := _point_at(_node_scr(node, _press_world))
+		if pressed >= 0 and state.point_selection.has(pressed):
+			return pressed
+	for i in state.point_selection:
+		if i < _base_pts.size():
+			return i
+	return -1
+
+
 # --- Point editing ----------------------------------------------------------
 
 func _edit_press(mb: InputEventMouseButton, world: Vector2) -> void:
@@ -526,12 +593,23 @@ func _commit_edit_geometry(pts: PackedVector2Array, ins: PackedVector2Array, out
 
 
 func _drag_points(world: Vector2, constrain: bool) -> void:
-	var delta := (world - _press_world).round()
+	var delta := world - _press_world
 	if constrain:
 		if absf(delta.x) > absf(delta.y):
 			delta.y = 0.0
 		else:
 			delta.x = 0.0
+	# The point under the pointer (or the first selected one) snaps, and the
+	# rest of the selection follows it.
+	var lead := _lead_point()
+	if lead >= 0:
+		if _snapper == null:
+			_snapper = _edit_snapper(state.point_selection)
+		var start := _base_pts[lead]
+		var moved := _snap_ref(start + delta, true, not (constrain and delta.x == 0.0), not (constrain and delta.y == 0.0))
+		delta = moved - start
+	else:
+		delta = delta.round() if canvas.snap_to_pixel_grid else delta
 	var pts := _base_pts.duplicate()
 	for i in state.point_selection:
 		if i < pts.size():
@@ -542,9 +620,11 @@ func _drag_points(world: Vector2, constrain: bool) -> void:
 func _drag_handle(world: Vector2, snap: bool, independent: bool) -> void:
 	var i := _handle_index
 	var anchor := _base_pts[i]
-	var p := world.round()
+	if _snapper == null:
+		_snapper = _edit_snapper([])
+	var p := _snap_ref(world, not snap)
 	if snap:
-		p = PathGeometry.snap_angle(anchor, p).round()
+		p = canvas._px(PathGeometry.snap_angle(anchor, world))
 	var h := p - anchor
 	var ins := _base_ins.duplicate()
 	var outs := _base_outs.duplicate()
@@ -563,9 +643,11 @@ func _drag_handle(world: Vector2, snap: bool, independent: bool) -> void:
 func _drag_bend(world: Vector2, snap: bool) -> void:
 	var i := _handle_index
 	var anchor := _base_pts[i]
-	var p := world.round()
+	if _snapper == null:
+		_snapper = _edit_snapper([])
+	var p := _snap_ref(world, not snap)
 	if snap:
-		p = PathGeometry.snap_angle(anchor, p).round()
+		p = canvas._px(PathGeometry.snap_angle(anchor, world))
 	var ins := _base_ins.duplicate()
 	var outs := _base_outs.duplicate()
 	outs[i] = p - anchor
@@ -777,6 +859,7 @@ func draw_overlay() -> void:
 	if _mode == Mode.MARQUEE and _moved:
 		canvas.draw_rect(_marquee_rect, Color(ACCENT, 0.08))
 		canvas.draw_rect(_marquee_rect, ACCENT, false, 1.0)
+	canvas.draw_guide_lines(_guides)
 
 
 func _draw_pen_overlay() -> void:
@@ -790,10 +873,12 @@ func _draw_pen_overlay() -> void:
 	# Preview of the next segment.
 	if _mode == Mode.NONE and _hover_screen.x >= 0.0 and not _closed and not _pts.is_empty():
 		var last := _pts.size() - 1
-		var target := (_ref_xf.affine_inverse() * canvas.screen_to_world(_hover_screen)).round()
+		var target := hover_target()
 		var snap_close := _pts.size() >= 2 and _ref_scr(_pts[0]).distance_to(_hover_screen) <= CLOSE_GRAB
 		if snap_close:
 			target = _pts[0]
+		else:
+			canvas.draw_guide_lines(_hover_guides)
 		var seg := [_pts[last], _pts[last] + _outs[last], target + (_ins[0] if snap_close else Vector2.ZERO), target]
 		var preview := PackedVector2Array()
 		for s in PathGeometry.FLATTEN_STEPS + 1:
@@ -807,6 +892,20 @@ func _draw_pen_overlay() -> void:
 		_draw_handles_of(_pts[show], _ins[show], _outs[show])
 	for i in _pts.size():
 		_draw_point(_ref_scr(_pts[i]), i == show)
+
+
+## Where the next pen point would go if clicked now, snapped like a click.
+## Also sets the guides shown for it.
+func hover_target() -> Vector2:
+	var raw := _ref_xf.affine_inverse() * canvas.screen_to_world(_hover_screen)
+	var keep := _guides
+	_snapper = _pen_snapper()
+	_snap_on = not Input.is_key_pressed(KEY_CTRL)
+	var target := _snap_ref(raw)
+	_hover_guides = _guides
+	_guides = keep
+	_snapper = null
+	return target
 
 
 func _draw_edit_overlay() -> void:
