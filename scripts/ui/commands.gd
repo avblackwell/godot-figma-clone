@@ -56,6 +56,11 @@ static func table() -> Dictionary:
 			"frame_selection": ["Frame selection", c | a | KEY_G],
 			"group": ["Group selection", c | KEY_G],
 			"ungroup": ["Ungroup", c | s | KEY_G],
+			"boolean_union": ["Union selection", a | s | KEY_U],
+			"boolean_subtract": ["Subtract selection", a | s | KEY_S],
+			"boolean_intersect": ["Intersect selection", a | s | KEY_I],
+			"boolean_exclude": ["Exclude selection", a | s | KEY_E],
+			"flatten": ["Flatten", c | KEY_E],
 			"select_children": ["Select children", KEY_ENTER],
 			"select_parent": ["Select parent", s | KEY_ENTER],
 			"align_left": ["Align left", a | KEY_A],
@@ -149,7 +154,7 @@ static func for_event(k: InputEventKey) -> String:
 			KEY_O:
 				return "open"
 			KEY_E:
-				return "export" if shift else ""
+				return "export" if shift else "flatten"
 			KEY_N:
 				return "new"
 			KEY_W:
@@ -200,6 +205,17 @@ static func for_event(k: InputEventKey) -> String:
 				return "text_smaller" if shift else ""
 			KEY_G:
 				return "frame_selection" if alt else ("ungroup" if shift else "group")
+		return ""
+	if alt and shift:
+		match code:
+			KEY_U:
+				return "boolean_union"
+			KEY_S:
+				return "boolean_subtract"
+			KEY_I:
+				return "boolean_intersect"
+			KEY_E:
+				return "boolean_exclude"
 		return ""
 	if alt:
 		match code:

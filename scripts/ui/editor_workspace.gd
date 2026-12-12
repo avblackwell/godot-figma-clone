@@ -140,6 +140,10 @@ func run_command(command: String) -> void:
 			state.group_selected()
 		"ungroup":
 			state.ungroup_selected()
+		"boolean_union", "boolean_subtract", "boolean_intersect", "boolean_exclude":
+			state.boolean_selected(command.trim_prefix("boolean_"))
+		"flatten":
+			state.flatten_selected()
 		"select_children":
 			var picked := state.get_selected_nodes()
 			if picked.size() == 1 and picked[0].type == DesignNode.TYPE_TEXT:
@@ -399,7 +403,7 @@ func _main_menu() -> PopupMenu:
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_minimize", "toggle_ui"]],
 		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_bigger", "text_smaller"]],
-		["Object", ["frame_selection", "group", "ungroup", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
+		["Object", ["frame_selection", "group", "ungroup", "-", "boolean_union", "boolean_subtract", "boolean_intersect", "boolean_exclude", "flatten", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
 	]:
 		menu.add_submenu_node_item(entry[0], Commands.make_menu(entry[1], _send))
 	menu.add_separator()
@@ -612,6 +616,10 @@ func _show_context_menu(screen_position: Vector2) -> void:
 		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "frame_selection", "group"]
 		if state.get_selected_nodes().any(func(n): return n.is_container()):
 			items.append("ungroup")
+		items.append("-")
+		if state.can_boolean():
+			items += ["boolean_union", "boolean_subtract", "boolean_intersect", "boolean_exclude"]
+		items.append("flatten")
 		items += ["-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "-", "toggle_visible", "toggle_lock"]
 	Commands.fill_menu(_context_menu, items)
 	_context_menu.reset_size()

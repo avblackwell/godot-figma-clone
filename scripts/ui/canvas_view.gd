@@ -1177,7 +1177,7 @@ func _draw() -> void:
 	var child_map := state.document.get_child_map()
 	if outline_mode:
 		for node in state.document.nodes:
-			if node.is_group() or not state.document.is_effectively_visible(node):
+			if node.fits_children() or not state.document.is_effectively_visible(node):
 				continue
 			if node.type == DesignNode.TYPE_TEXT:
 				# Text stays readable in outline mode, in plain black.
@@ -1221,8 +1221,14 @@ func _draw_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: Pac
 		for child in child_map.get(node.id, []):
 			_draw_tree(child, child_map, a, clip)
 		return
+	if node.is_boolean():
+		# The children only shape the result; they are not drawn themselves.
+		var result := state.document.get_boolean_result(node)
+		_draw_region(node, result["rings"], result["fills"], a, clip)
+		return
 	if node.is_vector():
 		_draw_vector(node, a, clip)
+		return
 	if node.type == DesignNode.TYPE_TEXT:
 		_draw_text(node, a, Color(0, 0, 0, 0), clip)
 		return
@@ -1305,7 +1311,70 @@ func _draw_frame_labels(roots: Array) -> void:
 		draw_string(font, r.position + Vector2(0, font.get_ascent(FRAME_LABEL_SIZE)), node.name, HORIZONTAL_ALIGNMENT_LEFT, r.size.x, FRAME_LABEL_SIZE, color, TextServer.JUSTIFICATION_NONE)
 
 
+## Paints an area given as rings (outlines that do not cross) and convex
+## fill pieces, with the layer's fill and a stroke along every ring.
+func _draw_region(node: DesignNode, rings: Array, fills: Array, alpha: float, clip: PackedVector2Array, stroke_rings := true) -> void:
+	var has_stroke := node.stroke.a > 0.0 and node.stroke_width > 0.0
+	if node.has_fill():
+		var fill_color := _fade(node.fill, alpha)
+		for poly: PackedVector2Array in fills:
+			var parts: Array = [poly] if clip.is_empty() else Geometry2D.intersect_polygons(poly, clip)
+			for part: PackedVector2Array in parts:
+				if part.size() < 3:
+					continue
+				if node.has_image_fill():
+					_draw_image_fill(node, part, alpha)
+				else:
+					draw_colored_polygon(part, fill_color)
+		if not has_stroke and fill_color.a >= 0.99 and not node.has_image_fill():
+			# Polygons are not antialiased; a hairline of the fill smooths the edge.
+			for ring: PackedVector2Array in rings:
+				var pieces: Array = [_closed(ring)] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(_closed(ring), clip)
+				for piece: PackedVector2Array in pieces:
+					if piece.size() >= 2:
+						draw_polyline(piece, fill_color, 1.0 / zoom, true)
+	if has_stroke and stroke_rings:
+		var color := _fade(node.stroke, alpha)
+		for ring: PackedVector2Array in rings:
+			var pieces: Array = [_closed(ring)] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(_closed(ring), clip)
+			for piece: PackedVector2Array in pieces:
+				if piece.size() >= 2:
+					draw_polyline(piece, color, node.stroke_width, true)
+
+
+## A vector layer with several sub-paths: the area they enclose together
+## (non-zero rule), stroked along each sub-path.
+func _draw_multi_vector(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
+	var xf := node.get_transform()
+	var region := node.get_path_region()
+	var rings := []
+	for ring in region["rings"]:
+		rings.append(xf * ring)
+	var fills := []
+	for poly in region["fills"]:
+		fills.append(xf * poly)
+	_draw_region(node, rings, fills, alpha, clip, false)
+	if node.stroke.a <= 0.0 or node.stroke_width <= 0.0:
+		return
+	var color := _fade(node.stroke, alpha)
+	var ranges := node.get_subpath_ranges()
+	var lines := node.get_path_polylines()
+	for k in lines.size():
+		var line: PackedVector2Array = xf * lines[k]
+		if line.size() < 2:
+			continue
+		if ranges[k][2]:
+			line = _closed(line)
+		var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
+		for piece: PackedVector2Array in pieces:
+			if piece.size() >= 2:
+				draw_polyline(piece, color, node.stroke_width, true)
+
+
 func _draw_vector(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
+	if node.has_subpaths():
+		_draw_multi_vector(node, alpha, clip)
+		return
 	var xf := node.get_transform()
 	var pts := xf * node.get_path_polyline()
 	if pts.size() < 2:
@@ -1500,6 +1569,26 @@ func _draw_text_session() -> void:
 
 
 func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
+	if node.is_boolean() or (node.is_vector() and node.has_subpaths()):
+		var lines := []
+		if node.is_boolean():
+			for ring in state.document.get_boolean_result(node)["rings"]:
+				lines.append(_closed(ring))
+		else:
+			var xf := node.get_transform()
+			var ranges := node.get_subpath_ranges()
+			var polys := node.get_path_polylines()
+			for k in polys.size():
+				lines.append(_closed(xf * polys[k]) if ranges[k][2] else xf * polys[k])
+		if lines.is_empty():
+			draw_rect(_bounds_to_screen(node.get_bounds()), color, false, width)
+		for line: PackedVector2Array in lines:
+			var screen_pts := PackedVector2Array()
+			for p in line:
+				screen_pts.append(world_to_screen(p))
+			if screen_pts.size() >= 2:
+				draw_polyline(screen_pts, color, width, true)
+		return
 	if node.is_container():
 		draw_rect(_bounds_to_screen(node.get_bounds()), color, false, width)
 		return

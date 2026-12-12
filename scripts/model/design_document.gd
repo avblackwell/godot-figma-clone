@@ -72,6 +72,9 @@ var _by_id: Dictionary:
 var images := {}
 var _textures := {}
 var _image_sizes := {}
+## While > 0, fitting groups to their children waits for end_batch().
+var _batch := 0
+var _pending_refit := {}
 
 
 func _init() -> void:
@@ -143,8 +146,8 @@ func set_node_props(id: String, props: Dictionary) -> void:
 	if node.parent_id != old_parent:
 		_refit_groups_from(old_parent)
 		order_changed.emit()
-	if node.is_group():
-		_refit_group(node)
+	if node.fits_children():
+		_refit_groups_from(node.id)
 	_refit_groups_from(node.parent_id)
 	changed.emit()
 
@@ -257,13 +260,21 @@ func _is_valid_parent(node: DesignNode, parent_id: String) -> bool:
 	return not is_ancestor_of(node.id, parent_id)
 
 
-## Fits a group to the union of its children's bounds.
+## Fits a group to the union of its children's bounds, and a boolean group
+## to its result (or to its children while the result is empty).
 func _refit_group(group: DesignNode) -> void:
 	var has_any := false
 	var bounds := Rect2()
-	for child in get_children(group.id):
-		bounds = child.get_bounds() if not has_any else bounds.merge(child.get_bounds())
-		has_any = true
+	if group.is_boolean():
+		group.boolean_cache = {}
+		var result := get_boolean_result(group)
+		if not result["paths"].is_empty():
+			bounds = result["bounds"]
+			has_any = true
+	if not has_any:
+		for child in get_children(group.id):
+			bounds = child.get_bounds() if not has_any else bounds.merge(child.get_bounds())
+			has_any = true
 	if not has_any:
 		return
 	if group.position != bounds.position or group.size != bounds.size:
@@ -273,15 +284,96 @@ func _refit_group(group: DesignNode) -> void:
 
 
 func _refit_groups_from(id: String) -> void:
+	if _batch > 0:
+		if id != "":
+			_pending_refit[id] = true
+		return
 	var guard := 0
 	while id != "" and guard < 1000:
 		var node := get_node_by_id(id)
 		if node == null:
 			return
-		if node.is_group():
+		if node.fits_children():
 			_refit_group(node)
 		id = node.parent_id
 		guard += 1
+
+
+## Groups many edits so that groups and boolean groups are fitted to their
+## children once, at end_batch(), instead of after every edit.
+func begin_batch() -> void:
+	_batch += 1
+
+
+func end_batch() -> void:
+	_batch = maxi(_batch - 1, 0)
+	if _batch > 0 or _pending_refit.is_empty():
+		return
+	var containers := {}
+	for id in _pending_refit:
+		var node := get_node_by_id(id)
+		var guard := 0
+		while node != null and guard < 1000:
+			if node.fits_children():
+				containers[node.id] = node
+			node = get_node_by_id(node.parent_id) if node.parent_id != "" else null
+			guard += 1
+	_pending_refit.clear()
+	var list := containers.values()
+	list.sort_custom(func(a, b): return get_depth(a.id) > get_depth(b.id))
+	for node in list:
+		_refit_group(node)
+	if not list.is_empty():
+		changed.emit()
+
+
+# --- Paths and boolean groups -----------------------------------------------
+
+## A layer's outline as a path set (see PathBoolean) in document
+## coordinates. Groups give the union of their visible children, boolean
+## groups their result.
+func get_paths(node: DesignNode) -> Array:
+	if node.is_boolean():
+		return get_boolean_result(node)["paths"]
+	if node.is_group():
+		var operands := []
+		for child in get_children(node.id):
+			if child.visible:
+				operands.append(get_paths(child))
+		if operands.size() == 1:
+			return operands[0]
+		return PathBoolean.combine(operands, PathBoolean.OP_UNION)["paths"]
+	return ShapePaths.world_paths(node)
+
+
+## The combined shape of a boolean group, cached until one of its
+## descendants changes: {"paths", "rings", "fills", "bounds"} in document
+## coordinates ("fills" are convex pieces for drawing).
+func get_boolean_result(node: DesignNode) -> Dictionary:
+	if node.boolean_cache.is_empty():
+		var operands := []
+		for child in get_children(node.id):
+			if child.visible:
+				operands.append(get_paths(child))
+		var result := PathBoolean.combine(operands, node.boolean_op)
+		node.boolean_cache = {
+			"paths": result["paths"],
+			"rings": result["rings"],
+			"fills": PathBoolean.fill_polygons(result["rings"]),
+			"bounds": PathBoolean.paths_bounds(result["paths"]),
+		}
+	return node.boolean_cache
+
+
+## True when `point` is on a boolean group's result (its area or stroke).
+func boolean_hit(node: DesignNode, point: Vector2, tolerance: float) -> bool:
+	var result := get_boolean_result(node)
+	if result["rings"].is_empty() or not result["bounds"].grow(tolerance + node.stroke_width).has_point(point):
+		return false
+	if PathBoolean.rings_contain(result["rings"], point):
+		return true
+	var reach := tolerance + (node.stroke_width * 0.5 if node.stroke.a > 0.0 else 0.0)
+	return PathBoolean.rings_distance(result["rings"], point) <= reach
 
 
 ## Reorders layers to match `order` (ids back to front). Ids that are not in
@@ -333,6 +425,12 @@ func _node_at_in(child_map: Dictionary, parent_id: String, point: Vector2, toler
 		var node: DesignNode = list[i]
 		if not node.visible or node.locked:
 			continue
+		if node.is_boolean():
+			# Only the combined shape counts, not the parts it cuts away.
+			if not boolean_hit(node, point, tolerance):
+				continue
+			var inner := _node_at_in(child_map, node.id, point, tolerance)
+			return inner if inner else node
 		if node.is_container():
 			var inside := not (node.is_frame() and node.clip_content) or node.get_bounds().has_point(point)
 			if inside:
@@ -584,7 +682,7 @@ func _repair_tree() -> void:
 	var by_depth := nodes.duplicate()
 	by_depth.sort_custom(func(a, b): return get_depth(a.id) > get_depth(b.id))
 	for node in by_depth:
-		if node.is_group():
+		if node.fits_children():
 			_refit_group(node)
 
 

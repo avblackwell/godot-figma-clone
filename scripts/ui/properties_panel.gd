@@ -20,6 +20,12 @@ var state: AppState
 ## (see AppState.import_image_file). Set by the window.
 var image_chooser: Callable
 var _title: Label
+## Selection actions next to the title: the boolean operation button (shows
+## the last one used, or the selected boolean group's) and its menu.
+var _boolean_box: HBoxContainer
+var _boolean_button: ToolbarButton
+var _boolean_menu: PopupMenu
+var _last_boolean := PathBoolean.OP_UNION
 var _page_section: VBoxContainer
 var _selection_section: VBoxContainer
 var _background_swatch: ColorPickerButton
@@ -74,10 +80,15 @@ func setup(p_state: AppState) -> void:
 
 	var title_row := MarginContainer.new()
 	_margins(title_row, 16, 10, 16, 2)
+	var title_box := HBoxContainer.new()
+	title_box.add_theme_constant_override("separation", 0)
+	title_row.add_child(title_box)
 	_title = Label.new()
 	_title.text = ""
 	_title.theme_type_variation = "SectionLabel"
-	title_row.add_child(_title)
+	_title.size_flags_horizontal = SIZE_EXPAND_FILL
+	title_box.add_child(_title)
+	title_box.add_child(_build_boolean_actions())
 	add_child(title_row)
 
 	_build_page_section()
@@ -92,6 +103,53 @@ func setup(p_state: AppState) -> void:
 
 
 # --- Building ---------------------------------------------------------------
+
+func _build_boolean_actions() -> Control:
+	_boolean_box = HBoxContainer.new()
+	_boolean_box.add_theme_constant_override("separation", 0)
+	_boolean_button = ToolbarButton.new("boolean_union", "", Vector2(28, 28))
+	_boolean_button.pressed.connect(func(): _apply_boolean(_shown_boolean()))
+	_boolean_box.add_child(_boolean_button)
+	var more := ToolbarButton.new("chevron_down", "Boolean operations", Vector2(16, 28))
+	more.icon_size = 12
+	_boolean_box.add_child(more)
+	_boolean_menu = PopupMenu.new()
+	for op in PathBoolean.OPS:
+		var command: String = "boolean_" + op
+		_boolean_menu.add_radio_check_item(PathBoolean.op_label(op), -1, Commands.accel(command))
+		_boolean_menu.set_item_metadata(_boolean_menu.item_count - 1, op)
+	_boolean_menu.add_separator()
+	_boolean_menu.add_item(Commands.label("flatten"), -1, Commands.accel("flatten"))
+	_boolean_menu.set_item_metadata(_boolean_menu.item_count - 1, "flatten")
+	_boolean_menu.index_pressed.connect(func(i):
+		var choice := str(_boolean_menu.get_item_metadata(i))
+		if choice == "flatten":
+			state.flatten_selected()
+		else:
+			_apply_boolean(choice))
+	more.add_child(_boolean_menu)
+	more.pressed.connect(func():
+		var current := state.selected_boolean_op()
+		for i in _boolean_menu.item_count:
+			if _boolean_menu.is_item_radio_checkable(i):
+				_boolean_menu.set_item_checked(i, _boolean_menu.get_item_metadata(i) == current)
+		_boolean_menu.reset_size()
+		var pos := _boolean_button.get_screen_position() + Vector2(0, _boolean_button.size.y + 4)
+		_boolean_menu.popup(Rect2i(Vector2i(pos), Vector2i.ZERO)))
+	return _boolean_box
+
+
+func _apply_boolean(op: String) -> void:
+	_last_boolean = op
+	state.boolean_selected(op)
+	_queue_refresh()
+
+
+## The operation the boolean button applies: the selected boolean group's,
+## else the last one used.
+func _shown_boolean() -> String:
+	var current := state.selected_boolean_op()
+	return current if current != "" else _last_boolean
 
 func _margins(c: MarginContainer, l: int, t: int, r: int, b: int) -> void:
 	c.add_theme_constant_override("margin_left", l)
@@ -457,6 +515,14 @@ func _refresh() -> void:
 	_refresh_queued = false
 	_updating = true
 	var nodes := state.get_selected_nodes()
+	_boolean_box.visible = state.can_boolean()
+	if _boolean_box.visible:
+		var op := _shown_boolean()
+		_boolean_button.icon_name = "boolean_" + op
+		_boolean_button.tooltip_text = "%s (%s)" % [Commands.label("boolean_" + op), Commands.shortcut_text("boolean_" + op)]
+		_boolean_button.active = state.selected_boolean_op() != ""
+		_boolean_button.soft_active = true
+		_boolean_button.queue_redraw()
 	_page_section.visible = nodes.is_empty()
 	_selection_section.visible = not nodes.is_empty()
 	if nodes.is_empty():

@@ -27,6 +27,16 @@ extends RefCounted
 ## and resizing work like any other layer: changing the size without new
 ## points scales the path.
 ##
+## Boolean groups are containers too: they combine their children's shapes
+## with `boolean_op` (PathBoolean.OPS) and paint the result with their own
+## fill and stroke, while the children stay editable. Like a group, a boolean
+## group stores no rotation and DesignDocument fits its box to the result.
+##
+## A vector layer can hold several sub-paths (after flattening or a boolean
+## result): `path_subpaths` lists [vertex count, closed] for each, in order,
+## over the shared vertex arrays. It is empty for the usual single path, whose
+## closed flag is `path_closed`.
+##
 ## Frames and groups are containers: other layers point at them through
 ## `parent_id`. Every layer keeps absolute document coordinates, so moving a
 ## container means moving its descendants too (AppState does that). A group's
@@ -49,8 +59,12 @@ const TYPE_VECTOR := "vector"
 const TYPE_TEXT := "text"
 const TYPE_FRAME := "frame"
 const TYPE_GROUP := "group"
-const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_POLYGON, TYPE_STAR, TYPE_VECTOR, TYPE_TEXT, TYPE_FRAME, TYPE_GROUP]
-const CONTAINER_TYPES := [TYPE_FRAME, TYPE_GROUP]
+const TYPE_BOOLEAN := "boolean"
+const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_POLYGON, TYPE_STAR, TYPE_VECTOR, TYPE_TEXT, TYPE_FRAME, TYPE_GROUP, TYPE_BOOLEAN]
+const CONTAINER_TYPES := [TYPE_FRAME, TYPE_GROUP, TYPE_BOOLEAN]
+## Layers that can be turned into an editable vector path (Flatten, or
+## Enter / double-click to edit their points).
+const PATH_CONVERTIBLE_TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_POLYGON, TYPE_STAR]
 
 ## Stroke end caps for lines, in the order the design panel lists them.
 const CAP_NONE := "none"
@@ -125,6 +139,14 @@ var path_points := PackedVector2Array()
 var path_in := PackedVector2Array()
 var path_out := PackedVector2Array()
 var path_closed := false
+## Vector layers with more than one sub-path: [count, closed] for each.
+var path_subpaths: Array = []
+## Boolean groups only: one of PathBoolean.OPS.
+var boolean_op := PathBoolean.OP_UNION
+## Cached fill of a multi-path vector layer (relative to `position`).
+var _region: Dictionary = {}
+## Cached result of a boolean group (filled in by DesignDocument).
+var boolean_cache: Dictionary = {}
 var rotation := 0.0
 var flip_x := false
 var flip_y := false
@@ -183,6 +205,13 @@ static func create(node_type: String) -> DesignNode:
 	return node
 
 
+## A boolean group combining its children with `op`.
+static func create_boolean(op: String) -> DesignNode:
+	var node := create(TYPE_BOOLEAN)
+	node.boolean_op = op if PathBoolean.OPS.has(op) else PathBoolean.OP_UNION
+	return node
+
+
 ## A line with a line-arrow end cap, as the Arrow tool draws it.
 static func create_arrow() -> DesignNode:
 	var node := create(TYPE_LINE)
@@ -203,6 +232,8 @@ func is_arrow() -> bool:
 
 ## Icon name for this layer in the layers panel.
 func get_icon() -> String:
+	if type == TYPE_BOOLEAN:
+		return "boolean_" + boolean_op
 	if has_image_fill():
 		return "image"
 	return "arrow" if is_arrow() else type
@@ -232,6 +263,8 @@ static func type_label(node_type: String) -> String:
 			return "Frame"
 		TYPE_GROUP:
 			return "Group"
+		TYPE_BOOLEAN:
+			return "Boolean group"
 	return "Layer"
 
 
@@ -270,6 +303,16 @@ func is_group() -> bool:
 	return type == TYPE_GROUP
 
 
+func is_boolean() -> bool:
+	return type == TYPE_BOOLEAN
+
+
+## Groups and boolean groups: containers whose box always fits their
+## contents and whose children scale with them.
+func fits_children() -> bool:
+	return type == TYPE_GROUP or type == TYPE_BOOLEAN
+
+
 func has_fill() -> bool:
 	return type != TYPE_LINE and (fill_image != "" or fill.a > 0.0)
 
@@ -298,6 +341,98 @@ func is_vector() -> bool:
 	return type == TYPE_VECTOR
 
 
+## Sub-paths as [start index, vertex count, closed].
+func get_subpath_ranges() -> Array:
+	if path_subpaths.is_empty():
+		return [[0, path_points.size(), path_closed]]
+	var out := []
+	var start := 0
+	for entry in path_subpaths:
+		out.append([start, entry[0], entry[1]])
+		start += entry[0]
+	return out
+
+
+func has_subpaths() -> bool:
+	return path_subpaths.size() > 1
+
+
+## Segments as vertex index pairs [i, j], across all sub-paths.
+func get_segment_pairs() -> Array:
+	var out := []
+	for r in get_subpath_ranges():
+		var start: int = r[0]
+		var count: int = r[1]
+		for k in PathGeometry.segment_count(count, r[2]):
+			out.append([start + k, start + (k + 1) % count])
+	return out
+
+
+## The sub-path range [start, count, closed] holding vertex `index`.
+func subpath_of(index: int) -> Array:
+	for r in get_subpath_ranges():
+		if index >= r[0] and index < r[0] + r[1]:
+			return r
+	return [0, path_points.size(), path_closed]
+
+
+## Neighbouring vertices of `index` within its sub-path: [prev, next], -1
+## at the ends of an open sub-path.
+func path_neighbors(index: int) -> Array:
+	var r := subpath_of(index)
+	var start: int = r[0]
+	var count: int = r[1]
+	var k := index - start
+	var prev := start + k - 1 if k > 0 else (start + count - 1 if r[2] else -1)
+	var next := start + k + 1 if k < count - 1 else (start if r[2] else -1)
+	return [prev, next]
+
+
+## The path as a path set (see PathBoolean) in unrotated document
+## coordinates.
+func get_path_set() -> Array:
+	var out := []
+	var world := get_path_world_points()
+	for r in get_subpath_ranges():
+		var start: int = r[0]
+		var count: int = r[1]
+		out.append({"points": world.slice(start, start + count), "ins": path_in.slice(start, start + count),
+			"outs": path_out.slice(start, start + count), "closed": r[2]})
+	return out
+
+
+## Sub-path lists for a vertex list made by concatenating `paths`.
+static func subpaths_for(paths: Array) -> Array:
+	if paths.size() <= 1:
+		return []
+	return paths.map(func(sp): return [sp["points"].size(), bool(sp["closed"])])
+
+
+## Flattened sub-paths in unrotated document coordinates.
+func get_path_polylines() -> Array:
+	var out := []
+	for sp in get_path_set():
+		out.append(PathGeometry.flatten(sp["points"], sp["ins"], sp["outs"], sp["closed"]))
+	return out
+
+
+## The filled area of a multi-path vector layer, cached: {"rings", "fills"}
+## in unrotated document coordinates (non-zero rule).
+func get_path_region() -> Dictionary:
+	if _region.is_empty():
+		var local := PathBoolean.transform_paths(get_path_set(), Transform2D(0.0, -position))
+		var result := PathBoolean.combine([local], PathBoolean.OP_UNION)
+		_region = {"rings": result["rings"], "fills": PathBoolean.fill_polygons(result["rings"])}
+	var shift := Transform2D(0.0, position)
+	var rings := []
+	for ring in _region["rings"]:
+		rings.append(shift * ring)
+	var fills := []
+	for poly in _region["fills"]:
+		fills.append(shift * poly)
+	return {"rings": rings, "fills": fills}
+
+
 ## Vertices in document coordinates.
 func get_path_world_points() -> PackedVector2Array:
 	var out := PackedVector2Array()
@@ -306,16 +441,20 @@ func get_path_world_points() -> PackedVector2Array:
 	return out
 
 
-## The flattened curve in document coordinates.
+## The flattened curve in document coordinates (for several sub-paths, the
+## first one; see get_path_polylines()).
 func get_path_polyline() -> PackedVector2Array:
+	if has_subpaths():
+		return get_path_polylines()[0]
 	return PathGeometry.flatten(get_path_world_points(), path_in, path_out, path_closed)
 
 
 ## Properties for a vector layer whose vertices are given in document
 ## coordinates. Works out the position and size from the curve bounds and
 ## stores vertices relative to it. Use with DesignDocument.set_node_props().
-static func path_props(world_points: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool) -> Dictionary:
-	var b := PathGeometry.bounds(world_points, ins, outs, closed)
+## `subpaths` (see path_subpaths) splits the vertices into several sub-paths.
+static func path_props(world_points: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool, subpaths: Array = []) -> Dictionary:
+	var b := _multi_bounds(world_points, ins, outs, closed, subpaths)
 	var local := []
 	for i in world_points.size():
 		var p := world_points[i] - b.position
@@ -329,15 +468,53 @@ static func path_props(world_points: PackedVector2Array, ins: PackedVector2Array
 		"height": b.size.y,
 		"points": local,
 		"closed": closed,
+		"subpaths": subpaths.duplicate(true),
 	}
 
+
+static func _multi_bounds(pts: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool, subpaths: Array) -> Rect2:
+	if subpaths.size() <= 1:
+		return PathGeometry.bounds(pts, ins, outs, closed)
+	var out := Rect2()
+	var start := 0
+	for entry in subpaths:
+		var count: int = entry[0]
+		var b := PathGeometry.bounds(pts.slice(start, start + count), ins.slice(start, start + count), outs.slice(start, start + count), entry[1])
+		out = b if start == 0 else out.merge(b)
+		start += count
+	return out
+
+
+## Path properties for a path set (see PathBoolean) in unrotated document
+## coordinates.
+static func path_set_props(paths: Array) -> Dictionary:
+	var pts := PackedVector2Array()
+	var ins := PackedVector2Array()
+	var outs := PackedVector2Array()
+	for sp in paths:
+		pts.append_array(sp["points"])
+		ins.append_array(sp["ins"])
+		outs.append_array(sp["outs"])
+	var closed: bool = paths.all(func(sp): return sp["closed"]) if not paths.is_empty() else false
+	return path_props(pts, ins, outs, closed, subpaths_for(paths))
 
 ## Like path_props(), for new vertices of this layer given in its unrotated
 ## frame as it was when `ref_rect` was its box. For a rotated or flipped
 ## layer the box moves so that vertices that did not change stay where they
-## are drawn, even though the box (and so its pivot) changed.
-func path_props_keep(world_points: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool, ref_rect := Rect2()) -> Dictionary:
-	var props := path_props(world_points, ins, outs, closed)
+## are drawn, even though the box (and so its pivot) changed. Without
+## `subpaths`, the layer's own sub-paths are kept when the vertex count did
+## not change.
+func path_props_keep(world_points: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool, ref_rect := Rect2(), subpaths: Variant = null) -> Dictionary:
+	if subpaths == null:
+		subpaths = path_subpaths if world_points.size() == path_points.size() else []
+	var props := path_props(world_points, ins, outs, closed, subpaths)
+	return keep_frame(props, ref_rect)
+
+
+## Moves the box in `props` (from path_props()) so that, for a rotated or
+## flipped layer, unchanged geometry stays where it is drawn. See
+## path_props_keep().
+func keep_frame(props: Dictionary, ref_rect := Rect2()) -> Dictionary:
 	if not is_transformed():
 		return props
 	if ref_rect == Rect2():
@@ -395,6 +572,8 @@ func _scale_path(old_size: Vector2) -> void:
 		path_points[i] *= factor
 		path_in[i] *= factor
 		path_out[i] *= factor
+
+
 func get_center() -> Vector2:
 	return position + size * 0.5
 
@@ -589,6 +768,17 @@ func hit_test(point: Vector2, tolerance: float) -> bool:
 		TYPE_VECTOR:
 			if not get_rect().grow(tolerance + stroke_width * 0.5).has_point(point):
 				return false
+			if has_subpaths():
+				var reach_all := tolerance + maxf(stroke_width * 0.5, 0.0)
+				var lines := get_path_polylines()
+				var ranges := get_subpath_ranges()
+				for k in lines.size():
+					var line: PackedVector2Array = lines[k]
+					var segs: int = line.size() if ranges[k][2] else line.size() - 1
+					for i in segs:
+						if Geometry2D.get_closest_point_to_segment(point, line[i], line[(i + 1) % line.size()]).distance_to(point) <= reach_all:
+							return true
+				return fill.a > 0.0 and PathBoolean.rings_contain(get_path_region()["rings"], point)
 			var pts := get_path_polyline()
 			if pts.size() == 1:
 				return pts[0].distance_to(point) <= tolerance
@@ -609,8 +799,9 @@ func hit_test(point: Vector2, tolerance: float) -> bool:
 				return false
 			var d := (point - b.get_center()) / r
 			return d.length_squared() <= 1.0
-		TYPE_GROUP:
-			# A group is only hit through its children (see DesignDocument).
+		TYPE_GROUP, TYPE_BOOLEAN:
+			# Groups are only hit through their children, boolean groups
+			# through their result (see DesignDocument).
 			return false
 		TYPE_FRAME:
 			return get_rect().has_point(point)
@@ -632,7 +823,7 @@ func intersects_rect(rect: Rect2) -> bool:
 ## True for layers whose own box can be turned or flipped. Lines turn their
 ## end points instead, and groups turn their children.
 func has_own_rotation() -> bool:
-	return type != TYPE_LINE and type != TYPE_GROUP
+	return type != TYPE_LINE and type != TYPE_GROUP and type != TYPE_BOOLEAN
 
 
 ## Turns the layer about `pivot` by `degrees` (positive is counter-clockwise).
@@ -725,6 +916,10 @@ func to_dict() -> Dictionary:
 	if type == TYPE_VECTOR:
 		d["points"] = _path_to_array()
 		d["closed"] = path_closed
+		if not path_subpaths.is_empty():
+			d["subpaths"] = path_subpaths.duplicate(true)
+	if type == TYPE_BOOLEAN:
+		d["boolean_op"] = boolean_op
 	if type == TYPE_TEXT:
 		d.merge({
 			"text": text,
@@ -837,11 +1032,20 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		flip_y = false
 	if type != TYPE_LINE:
 		size = size.max(Vector2.ZERO)
+	if data.has("boolean_op"):
+		var op := str(data["boolean_op"])
+		boolean_op = op if PathBoolean.OPS.has(op) else PathBoolean.OP_UNION
 	if type == TYPE_VECTOR:
 		if data.has("points"):
 			_path_from_array(data["points"])
+			_region = {}
+			if data.has("subpaths"):
+				path_subpaths = _parse_subpaths(data["subpaths"], path_points.size())
+			elif _subpath_total() != path_points.size():
+				path_subpaths = []
 		elif size != old_size:
 			_scale_path(old_size)
+			_region = {}
 	if type == TYPE_TEXT:
 		if auto_name and data.has("text"):
 			name = name_for_text(text)
@@ -933,6 +1137,33 @@ static func _parse_crop(value: Variant) -> Rect2:
 		if r.size.x > 0.0 and r.size.y > 0.0:
 			return r
 	return Rect2(0, 0, 1, 1)
+
+
+func _subpath_total() -> int:
+	var total := 0
+	for entry in path_subpaths:
+		total += int(entry[0])
+	return total if not path_subpaths.is_empty() else path_points.size()
+
+
+## Cleans a sub-path list read from a file: entries must add up to `total`
+## vertices, else the vertices form one path. One entry is the same as none.
+static func _parse_subpaths(raw: Variant, total: int) -> Array:
+	var out := []
+	if not (raw is Array):
+		return out
+	var sum := 0
+	for item in raw:
+		if not (item is Array) or item.is_empty():
+			return []
+		var count := int(item[0])
+		if count < 1:
+			return []
+		out.append([count, bool(item[1]) if item.size() > 1 else true])
+		sum += count
+	if sum != total or out.size() <= 1:
+		return []
+	return out
 
 
 static func _parse_cap(value: Variant) -> String:

@@ -180,7 +180,9 @@ static func render_bounds(node: DesignNode, child_map := {}) -> Rect2:
 					for p in shape:
 						r = r.expand(p - Vector2(half, half)).expand(p + Vector2(half, half))
 			return r
-		DesignNode.TYPE_RECT, DesignNode.TYPE_ELLIPSE, DesignNode.TYPE_TEXT:
+		DesignNode.TYPE_RECT, DesignNode.TYPE_ELLIPSE, DesignNode.TYPE_TEXT, DesignNode.TYPE_BOOLEAN:
+			return node.get_bounds().grow(half)
+		DesignNode.TYPE_VECTOR when node.has_subpaths():
 			return node.get_bounds().grow(half)
 	var pts := node.get_outline()
 	if pts.is_empty():
@@ -298,7 +300,8 @@ static func _svg_document(target: Dictionary, view: Rect2, out_size: Vector2, ba
 static func _emit_tree(node: DesignNode, child_map: Dictionary, out: PackedStringArray, ctx: Dictionary) -> void:
 	if not node.visible:
 		return
-	if not node.is_container():
+	# A boolean group is written as its result; its children only shape it.
+	if not node.is_container() or node.is_boolean():
 		var el := node_to_svg(node, ctx)
 		if el != "":
 			out.append(el)
@@ -346,7 +349,7 @@ static func node_to_svg(node: DesignNode, ctx := {}) -> String:
 ## A closed shape with its fill (colour or image) and stroke. Opacity is left
 ## out for frames, whose opacity wraps their children too.
 static func _shape_svg(node: DesignNode, ctx: Dictionary, with_fill: bool, with_stroke: bool, with_opacity: bool) -> String:
-	var geom := _geometry(node)
+	var geom := _geometry(node, ctx)
 	if geom == "":
 		return ""
 	var xf := _transform_attr(node)
@@ -367,7 +370,7 @@ static func _shape_svg(node: DesignNode, ctx: Dictionary, with_fill: bool, with_
 
 ## The unrotated shape as an unclosed SVG element (no paint, no transform),
 ## or "" when it has no area to draw.
-static func _geometry(node: DesignNode) -> String:
+static func _geometry(node: DesignNode, ctx := {}) -> String:
 	var r := node.get_rect()
 	match node.type:
 		DesignNode.TYPE_RECT, DesignNode.TYPE_FRAME:
@@ -381,6 +384,15 @@ static func _geometry(node: DesignNode) -> String:
 				return ""
 			var c := r.get_center()
 			return '<ellipse cx="%s" cy="%s" rx="%s" ry="%s"' % [_num(c.x), _num(c.y), _num(r.size.x * 0.5), _num(r.size.y * 0.5)]
+		DesignNode.TYPE_BOOLEAN:
+			var doc: DesignDocument = ctx.get("document")
+			if doc == null:
+				return ""
+			var d := PathBoolean.to_svg_path(doc.get_boolean_result(node)["paths"], _num)
+			return '<path d="%s"' % d if d != "" else ""
+		DesignNode.TYPE_VECTOR when node.has_subpaths():
+			var d := PathBoolean.to_svg_path(node.get_path_set(), _num)
+			return '<path d="%s"' % d if d != "" else ""
 		DesignNode.TYPE_VECTOR:
 			var pts := node.get_path_world_points()
 			if pts.size() < 2:

@@ -28,7 +28,14 @@ func _draw() -> void:
 	for node in document.nodes:
 		if node.is_group() or not document.is_effectively_visible(node):
 			continue
+		if document.get_ancestors(node.id).any(func(a): return a.is_boolean()):
+			continue
 		var c := Color(node.fill, node.fill.a * node.opacity)
+		if node.is_boolean():
+			if c.a > 0.0:
+				for poly in document.get_boolean_result(node)["fills"]:
+					draw_colored_polygon(poly, c)
+			continue
 		if node.type == DesignNode.TYPE_LINE:
 			draw_line(node.position, node.get_end(), Color(node.stroke, node.stroke.a * node.opacity), maxf(node.stroke_width, 1.0 / scale_factor), true)
 			continue
