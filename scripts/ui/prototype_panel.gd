@@ -291,11 +291,24 @@ func get_interaction(index: int) -> Dictionary:
 	return list[index]
 
 
-## Layer id -> name for every layer on the page (for summaries and menus).
+## Id -> name for every layer on the page, the variants Change to can
+## show, and the variables, collections and modes (for summaries, menus and
+## expressions).
 func layer_names() -> Dictionary:
 	var out := {}
 	for n in state.document.nodes:
 		out[n.id] = n.name
+	for entry in state.document.get_components():
+		var comp: DesignNode = entry["node"]
+		if state.document.get_component_set_of(comp) != null:
+			out[comp.id] = comp.name
+	var lib := state.document.library
+	for c in lib.collections:
+		out[c["id"]] = c["name"]
+		for m in c["modes"]:
+			out[m["id"]] = m["name"]
+	for v in lib.variables:
+		out[v["id"]] = v["name"]
 	return out
 
 

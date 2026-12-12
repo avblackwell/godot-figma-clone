@@ -6,8 +6,13 @@ extends RefCounted
 ## this says and animates the changes; this class has no drawing of its own,
 ## so the whole behaviour runs headless in tests.
 ##
-## It plays a private copy of the page (see copy_page_into()), so scrolling
-## and smart animate can move layers without touching the open document.
+## It plays a private copy of the document (see copy_page_into()), so
+## scrolling, smart animate, variant changes and variable actions can change
+## layers without touching the open document. Interactive components (Change
+## to) switch instances to another variant with the document's own instance
+## syncing, turned on just for the switch; variables live in the copy's
+## library, and setting one writes the new value into every layer bound to
+## it.
 ## Scrolling moves a frame's children (all but those fixed in place) and
 ## remembers the offset per frame.
 ##
@@ -23,6 +28,12 @@ signal overlays_changed(change: Dictionary)
 ## A frame scrolled (to animate: {"frame", "from", "to", "interaction"}).
 signal scroll_requested(change: Dictionary)
 signal link_requested(url: String)
+## An instance switched variant: {"instance": id, "from": component id,
+## "to": component id, "interaction", "before": the instance's layers before
+## the switch, for smart animate (see prepare_variant_smart())}.
+signal variant_changed(change: Dictionary)
+## A variable's value or a page's variable mode changed.
+signal variables_changed
 ## A click landed where nothing happens: show where the hotspots are.
 signal hint_requested
 
@@ -49,16 +60,36 @@ var _momentary: Array = []
 var _timers: Array = []
 var _hovered: Array = []
 var _pressed: Array = []
+## The document as it was when playing started (for restart()).
+var _initial_pages: Array = []
+var _initial_library := {}
+## Undo records of the actions the last perform() ran (for momentary
+## triggers): {"undo": "back" | "close" | "variant", ...}.
+var _records: Array = []
+## Actions run by the current perform() (guards against runaway chains).
+var _budget := 0
+const ACTION_BUDGET := 256
 
 
-## Fills `target` (an empty document) with a copy of `source`'s active page
-## for playing. Images are shared, not copied.
+## Fills `target` (an empty document) with a copy of `source` for playing,
+## with `source`'s active page active: every page (so instances can switch to
+## variants kept on other pages) and the library. Images are shared, not
+## copied.
 static func copy_page_into(target: DesignDocument, source: DesignDocument) -> void:
-	var page := DesignPage.from_dict(source.current_page.to_dict(), {})
-	page.id = source.current_page.id
+	var taken := {}
+	var copies: Array[DesignPage] = []
+	var active: DesignPage = null
+	for p in source.pages:
+		var page := DesignPage.from_dict(p.to_dict(), taken)
+		page.id = p.id
+		copies.append(page)
+		if p == source.current_page:
+			active = page
 	target.sync_enabled = false
-	target.pages = [page]
-	target.current_page = page
+	target.library = DesignLibrary.new()
+	target.library.load_dict(source.library.to_dict())
+	target.pages = copies
+	target.current_page = active
 	target.images = source.images
 	target._image_sizes = source._image_sizes
 	target._textures = source._textures
@@ -96,6 +127,9 @@ func _init(p_document: DesignDocument, device := Vector2.ZERO) -> void:
 	device_size = device
 	for node in document.nodes:
 		_originals[node.id] = node.to_dict()
+	for page in document.pages:
+		_initial_pages.append(page.to_dict())
+	_initial_library = document.library.to_dict()
 
 
 # --- Screens ----------------------------------------------------------------
@@ -111,14 +145,28 @@ func start(frame_id: String) -> void:
 	screen_changed.emit({"kind": "start", "from": "", "to": frame_id, "interaction": Prototype.normalize({})})
 
 
-## Back to the flow's first frame with nothing remembered.
+## Back to the flow's first frame with nothing remembered: layers, variants,
+## variable values and modes as they were in the file.
 func restart() -> void:
-	for id in _originals:
-		var node := document.get_node_by_id(id)
-		if node:
-			node.apply_dict(_originals[id], false)
+	var active := document.current_page.id
+	var taken := {}
+	var copies: Array[DesignPage] = []
+	var current_copy: DesignPage = null
+	for data in _initial_pages:
+		var page := DesignPage.from_dict(data, taken)
+		page.id = str(data.get("id", page.id))
+		copies.append(page)
+		if page.id == active:
+			current_copy = page
+	document.pages = copies
+	document.current_page = current_copy if current_copy else copies[0]
+	document.library = DesignLibrary.new()
+	document.library.load_dict(_initial_library)
 	scroll.clear()
+	_timers.clear()
+	document.reset.emit()
 	document.changed.emit()
+	variables_changed.emit()
 	start(start_frame)
 
 
@@ -165,6 +213,8 @@ func navigate(dest: String, interaction: Dictionary) -> bool:
 	history.append({"frame": from, "interaction": interaction})
 	if not bool(interaction.get("preserve_scroll", false)):
 		reset_scroll_in(dest)
+	if bool(interaction.get("reset_components", false)):
+		reset_components_in(dest)
 	current = dest
 	_reschedule()
 	screen_changed.emit({"kind": "navigate", "from": from, "to": dest, "interaction": interaction})
@@ -507,12 +557,34 @@ func hotspots() -> Array:
 	return out
 
 
-## Runs an interaction's action. Returns true if something happened.
+## Runs an interaction's actions in order. Returns true if something
+## happened. The undo records of what ran are left in _records.
 func perform(node_id: String, interaction: Dictionary) -> bool:
+	_records = []
+	_budget = ACTION_BUDGET
+	return run_actions(node_id, Prototype.actions_of(interaction))
+
+
+## Runs `actions` (for the layer `node_id`) one after another.
+func run_actions(node_id: String, actions: Array) -> bool:
+	var done := false
+	for a in actions:
+		if _budget <= 0:
+			break
+		_budget -= 1
+		done = run_action(node_id, a) or done
+	return done
+
+
+## Runs one action. Returns true if something happened.
+func run_action(node_id: String, interaction: Dictionary) -> bool:
 	var dest := str(interaction.get("destination", ""))
 	match str(interaction.get("action", Prototype.NONE)):
 		Prototype.NAVIGATE:
-			return navigate(dest, interaction)
+			if navigate(dest, interaction):
+				_records.append({"undo": "back", "frame": current})
+				return true
+			return false
 		Prototype.BACK:
 			return back()
 		Prototype.SCROLL_TO:
@@ -526,25 +598,308 @@ func perform(node_id: String, interaction: Dictionary) -> bool:
 			link_requested.emit(url)
 			return true
 		Prototype.OPEN_OVERLAY:
-			return open_overlay(dest, interaction, node_id)
+			if open_overlay(dest, interaction, node_id):
+				_records.append({"undo": "close", "frame": overlays[overlays.size() - 1]["frame"]})
+				return true
+			return false
 		Prototype.SWAP_OVERLAY:
-			return swap_overlay(dest, interaction, node_id)
+			var had_overlay := not overlays.is_empty()
+			if swap_overlay(dest, interaction, node_id):
+				if had_overlay:
+					_records.append({"undo": "close", "frame": overlays[overlays.size() - 1]["frame"]})
+				else:
+					_records.append({"undo": "back", "frame": current})
+				return true
+			return false
 		Prototype.CLOSE_OVERLAY:
 			var root := _root_of(node_id)
 			return close_overlay(root if overlays.any(func(o): return o["frame"] == root) else "", interaction)
+		Prototype.CHANGE_TO:
+			return change_to(node_id, dest, interaction)
+		Prototype.SET_VARIABLE:
+			return set_variable(node_id, str(interaction.get("variable", "")), str(interaction.get("value", "")))
+		Prototype.SET_VARIABLE_MODE:
+			return set_variable_mode(str(interaction.get("collection", "")), str(interaction.get("mode", "")))
+		Prototype.CONDITIONAL:
+			var met := PrototypeExpression.truthy(evaluate(node_id, str(interaction.get("condition", ""))))
+			return run_actions(node_id, interaction.get("if_actions" if met else "else_actions", []))
 	return false
+
+
+# --- Interactive components -------------------------------------------------
+
+## The instance that a Change to on layer `node_id` switches to variant
+## `variant_id`: the nearest instance (the layer itself or one around it)
+## of a variant in the same component set. null when there is none.
+func variant_instance_for(node_id: String, variant_id: String) -> DesignNode:
+	var variant := document.get_node_anywhere(variant_id)
+	var node := document.get_node_by_id(node_id)
+	if variant == null or not variant.is_component() or node == null:
+		return null
+	var set_node := document.get_component_set_of(variant)
+	for each in [node] + document.get_ancestors(node_id):
+		if not each.is_instance():
+			continue
+		var main := document.get_node_anywhere(each.component_id)
+		if main == null:
+			continue
+		if main.id == variant_id or (set_node != null and document.get_component_set_of(main) == set_node):
+			return each
+	return null
+
+
+## Change to: switches the instance that layer `node_id` belongs to over to
+## variant `variant_id`. Returns true if it changed.
+func change_to(node_id: String, variant_id: String, interaction := {}) -> bool:
+	var inst := variant_instance_for(node_id, variant_id)
+	if inst == null or inst.component_id == variant_id:
+		return false
+	var old := inst.component_id
+	var before := capture_layers(inst.id)
+	switch_variant(inst.id, variant_id)
+	_records.append({"undo": "variant", "instance": inst.id, "component": old, "to": variant_id, "interaction": interaction})
+	variant_changed.emit({"instance": inst.id, "from": old, "to": variant_id,
+		"interaction": interaction if not interaction.is_empty() else Prototype.normalize_action({}), "before": before})
+	return true
+
+
+## Makes instance `inst_id` an instance of `variant_id`, keeping changes on
+## layers that share a name (as the design panel's variant menus do), and
+## schedules the After delay interactions of the variant it now shows.
+func switch_variant(inst_id: String, variant_id: String) -> void:
+	var inst := document.get_node_by_id(inst_id)
+	var variant := document.get_node_anywhere(variant_id)
+	if inst == null or variant == null:
+		return
+	document.sync_enabled = true
+	document.begin_batch()
+	document.remap_instance_sources(inst, variant)
+	document.set_node_props(inst_id, {"component_id": variant_id})
+	document.end_batch()
+	document.sync_enabled = false
+	# Scroll offsets inside the old variant's layers no longer apply.
+	for id in [inst_id] + document.get_descendant_ids(inst_id):
+		if id != inst_id:
+			scroll.erase(id)
+	var inside := {}
+	for id in [inst_id] + document.get_descendant_ids(inst_id):
+		inside[id] = true
+	_timers = _timers.filter(func(t): return not inside.has(t["node"]) and document.get_node_by_id(t["node"]) != null)
+	_reschedule()
+	document.changed.emit()
+
+
+## Puts the interactive components inside `root` back to the variants they
+## had when playing started (Navigate to with Reset component state).
+func reset_components_in(root: String) -> void:
+	var guard := 0
+	var changed := true
+	while changed and guard < 64:
+		changed = false
+		guard += 1
+		for id in [root] + document.get_descendant_ids(root):
+			var node := document.get_node_by_id(id)
+			if node == null or not node.is_instance() or not _originals.has(id):
+				continue
+			var first := str(_originals[id].get("component_id", ""))
+			if first != "" and first != node.component_id and document.get_node_anywhere(first) != null:
+				switch_variant(id, first)
+				changed = true
+				break
+
+
+## Smart animate data for the layers of `root` (and `root`): name path ->
+## absolute properties. Paths are "" for `root` itself.
+func capture_layers(root: String) -> Dictionary:
+	var out := {}
+	var node := document.get_node_by_id(root)
+	if node == null:
+		return out
+	out[""] = _abs_props(node)
+	var paths := document.name_paths(root)
+	for path in paths:
+		var n := document.get_node_by_id(paths[path])
+		if n:
+			out[path] = _abs_props(n)
+	return out
+
+
+func _abs_props(node: DesignNode) -> Dictionary:
+	return {"x": node.position.x, "y": node.position.y, "width": node.size.x, "height": node.size.y,
+		"rotation": node.rotation, "opacity": node.opacity, "corner_radius": node.corner_radius,
+		"fill": node.fill, "solid": node.fills.size() == 1 and node.fills[0].get("type") == Paint.SOLID}
+
+
+## How a variant change animates: layers of the new variant with the same
+## name path as one in `before` (see capture_layers()) move, resize and fade
+## from their old values; the rest fade in. `transition` is Dissolve (only
+## colour and opacity change) or Smart animate.
+func prepare_variant_smart(inst_id: String, before: Dictionary, transition: String) -> Dictionary:
+	var pairs := []
+	var appearing := []
+	var node := document.get_node_by_id(inst_id)
+	if node == null:
+		return {"pairs": [], "appearing": []}
+	var paths := {"": inst_id}
+	paths.merge(document.name_paths(inst_id))
+	for path in paths:
+		var n := document.get_node_by_id(paths[path])
+		if n == null:
+			continue
+		var b := _abs_props(n)
+		if before.has(path):
+			var a: Dictionary = before[path].duplicate()
+			if transition != Prototype.SMART_ANIMATE:
+				for k in ["x", "y", "width", "height", "rotation", "corner_radius"]:
+					a[k] = b[k]
+			pairs.append({"id": n.id, "a": a, "b": b})
+		else:
+			appearing.append({"id": n.id, "opacity": n.opacity})
+	return {"pairs": pairs, "appearing": appearing}
+
+
+## Applies variant-change progress `t` (eased; may overshoot). At t = 1
+## every layer is exactly as the new variant has it.
+func apply_variant_smart(plan: Dictionary, t: float) -> void:
+	for p in plan["pairs"]:
+		var node := document.get_node_by_id(p["id"])
+		if node == null:
+			continue
+		var a: Dictionary = p["a"]
+		var b: Dictionary = p["b"]
+		var props := {}
+		var tt := t if t < 1.0 else 1.0
+		for k in ["x", "y", "width", "height", "rotation", "corner_radius"]:
+			props[k] = lerpf(float(a[k]), float(b[k]), tt)
+		props["width"] = maxf(0.0, props["width"])
+		props["height"] = maxf(0.0, props["height"])
+		if node.type == DesignNode.TYPE_TEXT or node.is_group():
+			props.erase("width")
+			props.erase("height")
+		if node.type == DesignNode.TYPE_LINE:
+			props.erase("rotation")
+		props["opacity"] = clampf(lerpf(float(a["opacity"]), float(b["opacity"]), tt), 0.0, 1.0)
+		if a["solid"] and b["solid"]:
+			props["fill"] = (a["fill"] as Color).lerp(b["fill"], clampf(tt, 0.0, 1.0))
+		_apply_raw(node, props)
+	for entry in plan["appearing"]:
+		var node := document.get_node_by_id(entry["id"])
+		if node:
+			node.opacity = float(entry["opacity"]) * clampf(t, 0.0, 1.0)
+	document.changed.emit()
+
+
+# --- Variables --------------------------------------------------------------
+
+## The value of expression `text` as layer `node_id` sees it (its modes pick
+## the variables' values), or null.
+func evaluate(node_id: String, text: String) -> Variant:
+	var node := document.get_node_by_id(node_id)
+	var lib := document.library
+	return PrototypeExpression.evaluate(text, func(ref: String) -> Variant:
+		var v := lib.get_variable(ref)
+		if v.is_empty():
+			v = find_variable(ref)
+		if v.is_empty():
+			return null
+		var value: Variant = document.resolve_for(node, v["id"]) if node else lib.resolve(v["id"], func(c): return str(document.current_page.variable_modes.get(c, "")))
+		if value == null:
+			return null
+		match str(v["type"]):
+			DesignLibrary.TYPE_COLOR:
+				return DesignLibrary.to_color(value)
+			DesignLibrary.TYPE_NUMBER:
+				return float(value)
+			DesignLibrary.TYPE_BOOLEAN:
+				return bool(value)
+		return str(value))
+
+
+## A variable by name ("" when none has it).
+func find_variable(variable_name: String) -> Dictionary:
+	for v in document.library.variables:
+		if v["name"] == variable_name:
+			return v
+	return {}
+
+
+## Set variable: gives `variable_id` the value of `expression` in the mode
+## that layer `node_id` sees for the variable's collection (so a layer set
+## to one mode changes only that mode's value). Returns true if it changed.
+func set_variable(node_id: String, variable_id: String, expression: String) -> bool:
+	var lib := document.library
+	var v := lib.get_variable(variable_id)
+	if v.is_empty():
+		return false
+	var value: Variant = evaluate(node_id, expression)
+	if value == null:
+		return false
+	var type := str(v["type"])
+	if type == DesignLibrary.TYPE_NUMBER and not (value is float or value is int):
+		if value is bool:
+			value = 1.0 if value else 0.0
+		elif value is String and (value as String).is_valid_float():
+			value = (value as String).to_float()
+		else:
+			return false
+	elif type == DesignLibrary.TYPE_BOOLEAN and not (value is bool):
+		value = PrototypeExpression.truthy(value)
+	elif type == DesignLibrary.TYPE_COLOR and not (value is Color):
+		if not (value is String and Color.html_is_valid(str(value).trim_prefix("#"))):
+			return false
+		value = Color.html(str(value).trim_prefix("#"))
+	elif type == DesignLibrary.TYPE_STRING:
+		value = PrototypeExpression._as_text(value)
+	var collection := str(v["collection"])
+	var node := document.get_node_by_id(node_id)
+	var mode := document.mode_for(node, collection) if node else str(document.current_page.variable_modes.get(collection, ""))
+	if mode == "" or not lib.has_mode(collection, mode):
+		mode = lib.default_mode(collection)
+	var clean: Variant = DesignLibrary.clean_value(type, value)
+	var values: Dictionary = v["values"]
+	if values.get(mode) == clean:
+		return false
+	values[mode] = clean
+	_refresh_variables()
+	return true
+
+
+## Set variable mode: the page (and every layer on it whose mode for
+## `collection_id` is Auto) switches to `mode_id`. It stays switched on
+## other screens. Returns true if it changed.
+func set_variable_mode(collection_id: String, mode_id: String) -> bool:
+	if not document.library.has_mode(collection_id, mode_id):
+		return false
+	var page := document.current_page
+	var modes := page.variable_modes.duplicate()
+	if str(modes.get(collection_id, document.library.default_mode(collection_id))) == mode_id:
+		return false
+	modes[collection_id] = mode_id
+	page.variable_modes = modes
+	_refresh_variables()
+	return true
+
+
+func _refresh_variables() -> void:
+	var was := document.sync_enabled
+	document.sync_enabled = false
+	document.refresh_links(document.nodes.map(func(n): return n.id))
+	document.sync_enabled = was
+	# Layers bound to a variable may have appeared or gone.
+	_reschedule()
+	variables_changed.emit()
+	document.changed.emit()
 
 
 ## Runs a momentary interaction and remembers how to undo it.
 func _perform_momentary(node_id: String, interaction: Dictionary) -> bool:
-	var action := str(interaction["action"])
 	if not perform(node_id, interaction):
 		return false
-	if action == Prototype.NAVIGATE:
-		_momentary.append({"node": node_id, "trigger": interaction["trigger"], "undo": "back", "frame": current})
-	elif Prototype.is_overlay_action(action):
-		var top: Dictionary = overlays[overlays.size() - 1] if not overlays.is_empty() else {}
-		_momentary.append({"node": node_id, "trigger": interaction["trigger"], "undo": "close", "frame": top.get("frame", current)})
+	for r in _records:
+		var m: Dictionary = r.duplicate()
+		m["node"] = node_id
+		m["trigger"] = interaction["trigger"]
+		_momentary.append(m)
 	return true
 
 
@@ -554,10 +909,19 @@ func _end_momentary(node_id: String, trigger: String) -> void:
 		if m["node"] != node_id or m["trigger"] != trigger:
 			continue
 		_momentary.remove_at(i)
-		if m["undo"] == "close":
-			close_overlay(m["frame"])
-		elif current == m["frame"]:
-			back()
+		match str(m["undo"]):
+			"close":
+				close_overlay(m["frame"])
+			"variant":
+				var inst := document.get_node_by_id(m["instance"])
+				if inst and inst.component_id == m["to"] and document.get_node_anywhere(m["component"]) != null:
+					var before := capture_layers(inst.id)
+					switch_variant(inst.id, m["component"])
+					variant_changed.emit({"instance": inst.id, "from": m["to"], "to": m["component"],
+						"interaction": m["interaction"], "before": before})
+			_:
+				if current == m["frame"]:
+					back()
 
 
 ## The pointer moved: fires Mouse enter / Mouse leave and While hovering
@@ -654,11 +1018,14 @@ func key(keycode: int) -> bool:
 
 func _reschedule() -> void:
 	var roots := visible_roots()
-	_timers = _timers.filter(func(t): return roots.has(t["root"]))
+	_timers = _timers.filter(func(t): return roots.has(t["root"]) and _root_of(t["node"]) == t["root"])
+	var known := {}
+	for t in _timers:
+		known[t["node"]] = true
 	for root in roots:
-		if _timers.any(func(t): return t["root"] == root):
-			continue
 		for id in [root] + document.get_descendant_ids(root):
+			if known.has(id):
+				continue
 			var node := document.get_node_by_id(id)
 			if node == null or not document.is_effectively_visible(node):
 				continue
@@ -738,7 +1105,17 @@ func prepare_smart(from_root: String, to_root: String) -> Dictionary:
 		paired_from[p["from"]] = true
 	var root_a := _smart_props(from_root, from_root)
 	var root_b := _smart_props(to_root, to_root)
+	# Both screens as they are now, to put back when the animation ends
+	# (variants switched and variables set while playing stay).
+	var saved := {}
+	var opacities := {}
+	for id in [from_root, to_root] + document.get_descendant_ids(from_root) + document.get_descendant_ids(to_root):
+		var n := document.get_node_by_id(id)
+		if n:
+			saved[id] = n.to_dict()
+			opacities[id] = n.opacity
 	return {
+		"saved": saved, "opacities": opacities,
 		"from": from_root, "to": to_root, "pairs": pairs,
 		"appearing": document.get_descendant_ids(to_root).filter(func(id): return not paired_to.has(id)),
 		"leaving": document.get_descendant_ids(from_root).filter(func(id): return not paired_from.has(id)),
@@ -779,7 +1156,7 @@ func apply_smart(plan: Dictionary, t: float) -> void:
 	for id in plan["appearing"]:
 		var node := document.get_node_by_id(id)
 		if node:
-			node.opacity = float(_originals.get(id, {}).get("opacity", 1.0)) * clampf(t, 0.0, 1.0)
+			node.opacity = float(plan.get("opacities", {}).get(id, _originals.get(id, {}).get("opacity", 1.0))) * clampf(t, 0.0, 1.0)
 	var rf: Array = plan["root_fill"]
 	if rf[2]:
 		to_root.fill = (rf[0] as Color).lerp(rf[1], clampf(t, 0.0, 1.0))
@@ -815,6 +1192,26 @@ func hide_paired_sources(plan: Dictionary) -> void:
 		root.fills = []
 		root.strokes = []
 		root.effects = []
+	document.changed.emit()
+
+
+const SMART_KEYS := ["x", "y", "width", "height", "rotation", "opacity", "corner_radius", "fills", "strokes", "effects", "visible", "points"]
+
+
+## Puts both screens of a smart animate back as they were before it.
+func finish_smart(plan: Dictionary) -> void:
+	var saved: Dictionary = plan.get("saved", {})
+	for id in saved:
+		var node := document.get_node_by_id(id)
+		if node == null:
+			continue
+		# Only what smart animate touches: a variant switched or a variable
+		# set during the animation keeps its effect.
+		var props := {}
+		for k in SMART_KEYS:
+			if saved[id].has(k):
+				props[k] = saved[id][k]
+		node.apply_dict(props, false)
 	document.changed.emit()
 
 

@@ -1135,11 +1135,7 @@ static func _copy_dicts(data: Array, parent_id: String, offset: Vector2) -> Arra
 		# Interactions that point inside the copied layers point at the
 		# copies; a copy is never another flow starting point.
 		if not node.interactions.is_empty():
-			var list := node.interactions.duplicate(true)
-			for i in list:
-				if new_ids.has(i["destination"]):
-					i["destination"] = new_ids[i["destination"]]
-			node.interactions = list
+			node.interactions = node.interactions.map(func(i): return Prototype.remap_destinations(i, new_ids))
 		node.flow_name = ""
 		node.flow_description = ""
 		out.append(node)
@@ -3348,6 +3344,17 @@ func connect_layers(source_id: String, dest_id: String) -> bool:
 	var dest := document.get_node_by_id(dest_id)
 	if source == null or dest == null or not dest.is_frame() or source_id == dest_id:
 		return false
+	var set_node := change_to_set(source_id)
+	if dest.is_component() and set_node != null and document.get_component_set_of(dest) == set_node:
+		# Between variants of one set: an interactive component.
+		var changes := source.interactions.duplicate(true)
+		for i in changes.size():
+			if changes[i]["trigger"] == Prototype.ON_CLICK and changes[i]["action"] == Prototype.CHANGE_TO:
+				changes[i]["destination"] = dest_id
+				edit_interactions(func(_l): return changes, "Change connection", false, [source_id])
+				return true
+		edit_interactions(func(l): l.append(Prototype.create_change_to(dest_id)); return l, "Add connection", false, [source_id])
+		return true
 	var list := source.interactions.duplicate(true)
 	for i in list.size():
 		if list[i]["trigger"] == Prototype.ON_CLICK and Prototype.FRAME_ACTIONS.has(list[i]["action"]):
@@ -3356,6 +3363,24 @@ func connect_layers(source_id: String, dest_id: String) -> bool:
 			return true
 	edit_interactions(func(l): l.append(Prototype.create(dest_id)); return l, "Add connection", false, [source_id])
 	return true
+
+
+## The component set whose variants a Change to on layer `node_id` can
+## switch to: the set of the variant it is or sits in, or of the instance it
+## sits in. null when there is none.
+func change_to_set(node_id: String) -> DesignNode:
+	var node := document.get_node_by_id(node_id)
+	if node == null:
+		return null
+	for each in [node] + document.get_ancestors(node_id):
+		var found: DesignNode = null
+		if each.is_component():
+			found = document.get_component_set_of(each)
+		elif each.is_instance():
+			found = get_instance_set(each)
+		if found:
+			return found
+	return null
 
 
 ## Where Present mode starts: the top-level frame of the selection, else
@@ -4389,41 +4414,14 @@ func swap_instance(inst_id: String, comp_id: String, action := "Swap instance") 
 
 
 ## Points the layers inside `inst` at the layers they will copy once it is
-## an instance of `comp`, matched by name and place, so their changes carry
-## over. Unmatched layers are left to be replaced.
+## an instance of `comp` (see DesignDocument.remap_instance_sources()).
 func _remap_sources(inst: DesignNode, comp: DesignNode) -> void:
-	var src_root := comp
-	if inst.source_id != "":
-		# A nested instance going back to the component its main-component
-		# layer uses copies that layer's layers.
-		var orig := document.get_node_anywhere(inst.source_id)
-		if orig and orig.is_instance() and orig.component_id == comp.id:
-			src_root = orig
-	var page := document.find_page_of(src_root.id)
-	var targets: Dictionary = document.with_page(page, func(): return _name_paths(src_root.id))
-	var mine := _name_paths(inst.id)
-	for path in mine:
-		var node := document.get_node_by_id(mine[path])
-		var target: DesignNode = document.get_node_anywhere(targets.get(path, ""))
-		var new_source := target.id if target and target.type == node.type else ""
-		if node.source_id != new_source:
-			document.set_node_props(node.id, {"source_id": new_source})
+	document.remap_instance_sources(inst, comp)
 
 
-## Every layer below `root_id` on the active page by its path of names from
-## there ("Card/Title#2" for the second layer named Title).
+## Every layer below `root_id` on the active page by its path of names.
 func _name_paths(root_id: String) -> Dictionary:
-	var out := {}
-	var walk := func(parent_id: String, prefix: String, self_ref: Callable) -> void:
-		var seen := {}
-		for child in document.get_children(parent_id):
-			var k: int = seen.get(child.name, 0) + 1
-			seen[child.name] = k
-			var path: String = prefix + child.name + ("#%d" % k if k > 1 else "")
-			out[path] = child.id
-			self_ref.call(child.id, path + "/", self_ref)
-	walk.call(root_id, "", walk)
-	return out
+	return document.name_paths(root_id)
 
 
 ## What an instance can be swapped for (and the choices of an instance swap
