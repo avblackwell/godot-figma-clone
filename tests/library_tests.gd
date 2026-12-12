@@ -402,3 +402,158 @@ func _test_library_components() -> void:
 	check_eq(copy.corner_radius, 9.0, "main component changes still sync")
 	check_eq(copy.fill, Color.NAVY_BLUE, "and the instance keeps its mode")
 	check(inst.variable_modes.has(lib["collection"]), "the instance keeps its mode setting")
+
+
+# --- UI -----------------------------------------------------------------------
+
+func run_ui() -> void:
+	t._current = "styles and variables UI"
+	print("• styles and variables UI")
+	var main: Control = load("res://main.tscn").instantiate()
+	t.root.add_child(main)
+	await t.process_frame
+	await t.process_frame
+	var state: AppState = main.state
+	var props: PropertiesPanel = main.properties
+	var r := _rect(state, Color.RED)
+	r.size = Vector2(200, 100)
+	await t.process_frame
+
+	# Nothing selected: the styles list.
+	state.set_selection([])
+	await t.process_frame
+	await t.process_frame
+	var styles := props.local_styles
+	check(styles.is_visible_in_tree(), "the styles list shows with nothing selected")
+	check_eq(styles.get_listed(DesignLibrary.KIND_PAINT), [], "no colour styles yet")
+
+	# Create a style from the fill section's style list.
+	state.set_selection([r.id])
+	await t.process_frame
+	await t.process_frame
+	var fills: PaintSection = props._fill_section
+	fills.style_requested.emit(fills, fills.anchor_for(-1))
+	await t.process_frame
+	var picker := props.library_picker
+	check(picker.visible, "the styles button opens the style list")
+	picker.create_requested.emit()
+	await t.process_frame
+	await t.process_frame
+	var sid := r.fill_style_id
+	check(sid != "", "+ in the style list creates a style from the fill")
+	check(props.style_editor.visible, "and opens it for editing")
+	check(fills._style_row.visible, "the fill shows the style instead of paint rows")
+	check(not fills._rows.visible, "paint rows are hidden while a style is used")
+	props.style_editor._name.text = "Brand/Red"
+	props.style_editor._name.text_submitted.emit("Brand/Red")
+	check_eq(state.document.library.get_style(sid)["name"], "Brand/Red", "the style editor renames the style")
+	props.style_editor._set_paint_color(0, Color.BLUE, false)
+	check_eq(r.fill, Color.BLUE, "editing the style's colour updates the layer")
+	props.style_editor.hide()
+
+	# Listed with nothing selected.
+	state.set_selection([])
+	await t.process_frame
+	await t.process_frame
+	check_eq(styles.get_listed(DesignLibrary.KIND_PAINT), [sid], "the style is listed")
+
+	# Apply from the picker to another layer, then detach.
+	var r2 := _rect(state, Color.GREEN)
+	state.set_selection([r2.id])
+	await t.process_frame
+	fills.style_requested.emit(fills, fills.anchor_for(-1))
+	await t.process_frame
+	check(picker.get_entries().has(["style", sid]), "the picker lists the style")
+	picker.choose("style", sid)
+	check_eq(r2.fill_style_id, sid, "choosing a style applies it")
+	await t.process_frame
+	await t.process_frame
+	fills.style_requested.emit(fills, fills.anchor_for(-1))
+	await t.process_frame
+	check(picker.get_entries().has(["detach", ""]), "a linked layer can detach from the list")
+	picker.choose("detach", "")
+	check_eq(r2.fill_style_id, "", "detach clears the style")
+	check_eq(r2.fill, Color.BLUE, "and keeps its colour")
+
+	# Variables window.
+	props.open_variables()
+	await t.process_frame
+	var win := props.variables_window
+	check(win.visible, "the variables window opens")
+	var vid := win.create_variable(DesignLibrary.TYPE_COLOR)
+	await t.process_frame
+	await t.process_frame
+	check(vid != "", "Create variable makes one")
+	check_eq(state.document.library.collections.size(), 1, "and a collection to hold it")
+	var rows := win._table.get_children().filter(func(c): return c.has_meta("variable_id"))
+	check_eq(rows.size(), 1, "the table lists the variable")
+	state.add_mode(win.collection_id, "Dark")
+	await t.process_frame
+	await t.process_frame
+	var header: HBoxContainer = win._table.get_child(0)
+	check_eq(header.get_child_count(), 4, "the header has a column per mode and +")
+	var cid := win.collection_id
+	var dark: String = state.document.library.get_collection(cid)["modes"][1]["id"]
+	state.set_variable_value(vid, dark, Color.BLACK)
+	state.set_variable_value(vid, state.document.library.default_mode(cid), Color.WHITE)
+	var num := win.create_variable(DesignLibrary.TYPE_NUMBER)
+	state.set_variable_value(num, state.document.library.default_mode(cid), 24)
+	check_eq(win.alias_targets(num), [], "only variables of the same type can be aliases")
+	win.hide()
+
+	# Bind a colour variable to the fill from the paint row, and a number
+	# to the corner radius from its field.
+	state.set_selection([r2.id])
+	await t.process_frame
+	await t.process_frame
+	fills.style_requested.emit(fills, fills.anchor_for(-1))
+	await t.process_frame
+	check(picker.get_entries().has(["variable", vid]), "the fill list offers colour variables")
+	picker.choose("variable", vid)
+	check_eq(r2.fills[0].get("variable"), vid, "choosing a colour variable binds the fill")
+	check_eq(r2.fill, Color.WHITE, "the fill shows the variable's colour")
+	await t.process_frame
+	await t.process_frame
+	check_eq(fills._row_controls[0].kind.text, str(state.document.library.get_variable(vid)["name"]), "the row shows the variable's name")
+	var radius: NumberField = props._fields["corner_radius"]
+	check_eq(radius.variable_key, "corner_radius", "the radius field takes variables")
+	radius.variable_requested.emit(radius)
+	await t.process_frame
+	check(picker.get_entries().has(["variable", num]), "the radius field lists number variables")
+	check(not picker.get_entries().has(["variable", vid]), "but not colour variables")
+	picker.choose("variable", num)
+	check_eq(r2.corner_radius, 24.0, "the radius follows the variable")
+	await t.process_frame
+	await t.process_frame
+	check_eq(radius.text, DesignLibrary.leaf_name(state.document.library.get_variable(num)["name"]), "a bound field shows the variable name")
+
+	# Modes on the selection from the Appearance section.
+	var modes: VariableModesControl = props._layer_modes
+	check(modes.header_button.visible, "collections with modes show the modes button")
+	modes.set_mode(cid, dark)
+	check_eq(r2.fill, Color.BLACK, "a mode set on the layer changes its colour")
+	await t.process_frame
+	await t.process_frame
+	check_eq(modes.current_modes().get(cid), dark, "the control shows the mode")
+	modes.set_mode(cid, "")
+	check_eq(r2.fill, Color.WHITE, "Auto goes back to the inherited mode")
+
+	# Text styles from the Typography section.
+	var text := DesignNode.create(DesignNode.TYPE_TEXT)
+	text.apply_dict({"text": "Title", "font_size": 30.0})
+	state.add_new_nodes([text], "Add")
+	text = state.document.get_node_by_id(text.id)
+	state.set_selection([text.id])
+	await t.process_frame
+	await t.process_frame
+	props._text_style_button.pressed.emit()
+	await t.process_frame
+	picker.create_requested.emit()
+	await t.process_frame
+	await t.process_frame
+	check(text.text_style_id != "", "a text style is created from the Typography section")
+	check(props._text_style_row.visible, "Typography shows the text style")
+	check(not props._family_button.visible, "and hides the font controls it sets")
+	props.style_editor.hide()
+	main.queue_free()
+	await t.process_frame

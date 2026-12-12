@@ -1275,6 +1275,19 @@ func mode_for(node: DesignNode, collection_id: String) -> String:
 	return str(current_page.variable_modes.get(collection_id, ""))
 
 
+## Value of variable `variable_id` for a layer with snapshot `data` on the
+## active page (its own modes, then its parent's chain and the page's).
+func resolve_for_data(data: Dictionary, variable_id: String) -> Variant:
+	var own: Dictionary = data.get("variable_modes", {})
+	var parent := get_node_by_id(str(data.get("parent_id", "")))
+	return library.resolve(variable_id, func(c):
+		if own.has(c):
+			return str(own[c])
+		if parent:
+			return mode_for(parent, c)
+		return str(current_page.variable_modes.get(c, "")))
+
+
 ## Value of variable `variable_id` as `node` sees it, or null.
 func resolve_for(node: DesignNode, variable_id: String) -> Variant:
 	return library.resolve(variable_id, func(c): return mode_for(node, c))

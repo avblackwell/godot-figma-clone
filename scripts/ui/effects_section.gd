@@ -8,7 +8,16 @@ extends VBoxContainer
 ## With several layers selected the rows edit all of them when their effects
 ## match; otherwise the section says the effects are mixed and + replaces them.
 
+## The styles button was pressed or the style row clicked.
+signal style_requested(anchor: Vector2)
+signal style_edit_requested(style_id: String, anchor: Vector2)
+
 var state: AppState
+## Effect style every selected layer uses, or "".
+var style_id := ""
+var _style_button: ToolbarButton
+var _style_row: HBoxContainer
+var _style_name: Button
 var _rows: VBoxContainer
 var _mixed_label: Label
 var _add_button: ToolbarButton
@@ -37,10 +46,43 @@ func setup(p_state: AppState) -> void:
 	title.theme_type_variation = "SectionLabel"
 	title.size_flags_horizontal = SIZE_EXPAND_FILL
 	header.add_child(title)
+	_style_button = ToolbarButton.new("styles", "Effect styles", Vector2(24, 24))
+	_style_button.pressed.connect(func(): style_requested.emit(_anchor()))
+	header.add_child(_style_button)
 	_add_button = ToolbarButton.new("plus", "Add effect", Vector2(24, 24))
 	_add_button.pressed.connect(add_effect)
 	header.add_child(_add_button)
 	box.add_child(header)
+
+	_style_row = HBoxContainer.new()
+	_style_row.add_theme_constant_override("separation", 2)
+	var field := PanelContainer.new()
+	field.size_flags_horizontal = SIZE_EXPAND_FILL
+	field.add_theme_stylebox_override("panel", UiTheme.box(UiTheme.FIELD, 5, 2, 1))
+	_style_row.add_child(field)
+	var inner := HBoxContainer.new()
+	field.add_child(inner)
+	var preview := Button.new()
+	preview.flat = true
+	preview.focus_mode = FOCUS_NONE
+	preview.custom_minimum_size = Vector2(24, 24)
+	preview.tooltip_text = "Edit style"
+	preview.draw.connect(func(): Icons.draw(preview, "style_effect", Rect2(4, 4, 16, 16), UiTheme.TEXT))
+	preview.pressed.connect(func(): style_edit_requested.emit(style_id, _anchor()))
+	inner.add_child(preview)
+	_style_name = Button.new()
+	_style_name.flat = true
+	_style_name.focus_mode = FOCUS_NONE
+	_style_name.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	_style_name.clip_text = true
+	_style_name.size_flags_horizontal = SIZE_EXPAND_FILL
+	_style_name.pressed.connect(func(): style_requested.emit(_anchor()))
+	inner.add_child(_style_name)
+	var detach := ToolbarButton.new("unlink", "Detach style", Vector2(24, 24))
+	detach.pressed.connect(func(): state.detach_style("effect_style_id"))
+	_style_row.add_child(detach)
+	_style_row.visible = false
+	box.add_child(_style_row)
 
 	_mixed_label = Label.new()
 	_mixed_label.text = "Click + to replace mixed effects"
@@ -57,7 +99,12 @@ func setup(p_state: AppState) -> void:
 
 	state.selection_changed.connect(_on_selection_changed)
 	state.document.changed.connect(_queue_refresh)
+	state.document.library_changed.connect(_queue_refresh)
 	_refresh()
+
+
+func _anchor() -> Vector2:
+	return Vector2(get_global_rect().position.x, get_global_rect().position.y)
 
 
 # --- Reading ----------------------------------------------------------------
@@ -107,6 +154,12 @@ func _refresh() -> void:
 	var editable := not _editable_nodes().is_empty()
 	_add_button.disabled = not editable
 	_add_button.queue_redraw()
+	var first := str(nodes[0].effect_style_id)
+	style_id = first if first != "" and nodes.all(func(n): return n.effect_style_id == first) and state.document.library.has_style(first) else ""
+	_style_row.visible = style_id != ""
+	if style_id != "":
+		_style_name.text = str(state.document.library.get_style(style_id)["name"])
+		effects = []
 	_mixed_label.visible = effects == null
 	var list: Array = effects if effects != null else []
 	# Rebuild rows only when the list's shape changes, so typing and hovering

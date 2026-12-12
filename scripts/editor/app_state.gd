@@ -1097,6 +1097,14 @@ func capture() -> Dictionary:
 ## reorder.
 func commit_structure(action: String, before: Dictionary) -> void:
 	var after := capture()
+	var detached := detach_edited_links(after["data"], before["data"])
+	if detached != after["data"]:
+		document.begin_batch()
+		for id in detached:
+			if detached[id] != after["data"][id]:
+				document.set_node_props(id, detached[id])
+		document.end_batch()
+		after = capture()
 	var do_ops := _diff_ops(before, after)
 	if do_ops.is_empty():
 		return
@@ -2109,18 +2117,19 @@ func _keep_cut_component_ids(copies: Array) -> void:
 
 ## Layers whose style or variable value was changed by hand stop using that
 ## style or variable (as in other design tools): a fill edit detaches the fill
-## style, typing a width unbinds the width variable, and so on. Returns
-## `after` with those links removed.
-static func detach_edited_links(after: Dictionary, before: Dictionary) -> Dictionary:
+## style, typing a width unbinds the width variable, and so on. A link stays
+## while the layer's value is still what the link gives it, so values that
+## change because a layer moved into another variable mode keep their links.
+## Returns `after` with the edited links removed.
+func detach_edited_links(after: Dictionary, before: Dictionary) -> Dictionary:
 	var out := after
 	for id in after:
 		if not before.has(id):
 			continue
 		var a: Dictionary = after[id]
-		var b: Dictionary = before[id]
-		if not (DesignLibrary.data_has_links(a) and DesignLibrary.data_has_links(b)):
+		if a == before[id] or not DesignLibrary.data_has_links(a):
 			continue
-		var d := _detached(a, b)
+		var d := _detached(a, before[id])
 		if d != a:
 			if out == after:
 				out = after.duplicate()
@@ -2128,27 +2137,30 @@ static func detach_edited_links(after: Dictionary, before: Dictionary) -> Dictio
 	return out
 
 
-static func _detached(a: Dictionary, b: Dictionary) -> Dictionary:
+func _detached(a: Dictionary, b: Dictionary) -> Dictionary:
+	var lib := document.library
 	var d := a.duplicate()
-	for pair in [["fill_style_id", "fills"], ["stroke_style_id", "strokes"], ["effect_style_id", "effects"]]:
-		var sk: String = pair[0]
-		var pk: String = pair[1]
-		if str(a.get(sk, "")) != "" and a.get(sk) == b.get(sk) and a.get(pk) != b.get(pk):
-			# Colours that variables give a style's paints may differ by mode.
-			if pk == "effects" or DesignLibrary.unresolved({pk: a.get(pk, [])}) != DesignLibrary.unresolved({pk: b.get(pk, [])}):
+	var ua := DesignLibrary.unresolved(a)
+	for sk in DesignLibrary.STYLE_KEYS:
+		var style := lib.get_style(str(a.get(sk, "")))
+		if style.is_empty() or a.get(sk) != b.get(sk):
+			continue
+		var given := DesignLibrary.unresolved(DesignLibrary.style_props(style, sk, a))
+		for k in given:
+			if k == "styles" or not a.has(k) or DesignDocument._same_value(a[k], b.get(k)):
+				continue
+			if not DesignDocument._same_value(ua[k], given[k]):
 				d[sk] = ""
-	if str(a.get("text_style_id", "")) != "" and a.get("text_style_id") == b.get("text_style_id"):
-		for k in DesignLibrary.TEXT_KEYS:
-			if a.has(k) and not DesignDocument._same_value(a.get(k), b.get(k)):
-				d["text_style_id"] = ""
 				break
-	var bound_a: Dictionary = a.get("bound_variables", {})
-	var bound_b: Dictionary = b.get("bound_variables", {})
-	var kept := bound_a.duplicate()
-	for k in bound_a:
-		if bound_b.get(k) == bound_a[k] and a.has(k) and not DesignDocument._same_value(a[k], b.get(k)):
+	var bound: Dictionary = a.get("bound_variables", {})
+	var kept := bound.duplicate()
+	for k in bound:
+		if not a.has(k) or DesignDocument._same_value(a[k], b.get(k)) or b.get("bound_variables", {}).get(k) != bound[k]:
+			continue
+		var value: Variant = document.resolve_for_data(a, str(bound[k]))
+		if value == null or not DesignDocument._same_value(a[k], DesignLibrary.prop_value(k, value)):
 			kept.erase(k)
-	if kept.size() != bound_a.size():
+	if kept.size() != bound.size():
 		d["bound_variables"] = kept
 	for key in ["fills", "strokes"]:
 		var sa: Array = a.get(key, [])
@@ -2160,9 +2172,12 @@ static func _detached(a: Dictionary, b: Dictionary) -> Dictionary:
 			var v := str(p.get("variable", ""))
 			if v != "" and i < sb.size() and str(sb[i].get("variable", "")) == v \
 					and (p.get("color") != sb[i].get("color") or not is_equal_approx(float(p.get("opacity", 1.0)), float(sb[i].get("opacity", 1.0)))):
-				p = p.duplicate()
-				p.erase("variable")
-				touched = true
+				var value: Variant = document.resolve_for_data(a, v)
+				var c := DesignLibrary.to_color(value) if value != null else Color.TRANSPARENT
+				if value == null or p.get("color") != c.to_html(false) or not is_equal_approx(float(p.get("opacity", 1.0)), c.a):
+					p = p.duplicate()
+					p.erase("variable")
+					touched = true
 			stack.append(p)
 		if touched:
 			d[key] = stack

@@ -79,6 +79,7 @@ func _run() -> void:
 	print("• components UI")
 	await load("res://tests/component_tests.gd").new(self).run_ui()
 	await load("res://tests/paint_tests.gd").new(self).run()
+	await load("res://tests/library_tests.gd").new(self).run_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
 

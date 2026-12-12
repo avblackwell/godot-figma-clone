@@ -66,6 +66,7 @@ static func table() -> Dictionary:
 			"reset_overrides": ["Reset all changes", 0],
 			"go_to_main": ["Go to main component", 0],
 			"assets": ["Assets", 0],
+			"variables": ["Open variables", 0],
 			"select_children": ["Select children", KEY_ENTER],
 			"select_parent": ["Select parent", s | KEY_ENTER],
 			"align_left": ["Align left", a | KEY_A],
