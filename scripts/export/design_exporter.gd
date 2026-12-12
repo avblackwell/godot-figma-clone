@@ -19,6 +19,8 @@ const FORMAT_PNG := "PNG"
 const FORMAT_JPG := "JPG"
 const FORMAT_SVG := "SVG"
 const FORMATS := [FORMAT_PNG, FORMAT_JPG, FORMAT_SVG]
+## Key of the glyph path painted with a text layer's fill stack.
+const STACK_KEY := "stack"
 const SCALE_PRESETS := ["0.5x", "0.75x", "1x", "1.5x", "2x", "3x", "4x", "512w", "512h"]
 const MIN_SCALE := 0.01
 const MAX_SCALE := 32.0
@@ -503,7 +505,7 @@ static func node_to_svg(node: DesignNode, ctx := {}) -> String:
 		DesignNode.TYPE_LINE:
 			return _line_svg(node, ctx)
 		DesignNode.TYPE_TEXT:
-			return _text_svg(node)
+			return _text_svg(node, ctx)
 		DesignNode.TYPE_GROUP, DesignNode.TYPE_SLICE:
 			return ""
 	return _shape_svg(node, ctx, true, true, true)
@@ -736,21 +738,31 @@ static func _points(pts: PackedVector2Array) -> String:
 ## own SVG rasterizer, which does not draw <text>). Glyphs are placed exactly
 ## where the text layout puts them on the canvas. Each colour used in the
 ## text becomes one path holding its glyphs, underlines, strike lines and
-## list markers.
-static func _text_svg(node: DesignNode) -> String:
+## list markers. Text painted with its fill stack (gradients, images or
+## several fills) puts the characters without a colour of their own into one
+## path that every fill paints in turn, as shapes do.
+static func _text_svg(node: DesignNode, ctx := {}) -> String:
 	if node.text == "":
 		return ""
 	var layout := node.get_text_layout()
 	var ts := TextServerManager.get_primary_interface()
-	## colour html -> PackedStringArray of path data, in first-use order.
+	var stacked := node.uses_text_paints()
+	## colour html (or STACK_KEY) -> PackedStringArray of path data, in
+	## first-use order.
 	var paths := {}
+	var path_for := func(st: Dictionary) -> Variant:
+		if stacked and not st.get("own_fill", false):
+			if not paths.has(STACK_KEY):
+				paths[STACK_KEY] = PackedStringArray()
+			return paths[STACK_KEY]
+		return _color_path(paths, st["color"])
 	for line in layout.lines:
 		var t: String = line["text"]
 		var origin := node.position + Vector2(float(line["x"]), float(line["baseline"]))
 		var carets: PackedFloat32Array = line["carets"]
 		for span in layout.draw_spans(line):
 			var st: Dictionary = layout.styles[span[2]]
-			var d: Variant = _color_path(paths, st["color"])
+			var d: Variant = path_for.call(st)
 			if d == null:
 				continue
 			var a: int = span[0]
@@ -763,7 +775,7 @@ static func _text_svg(node: DesignNode) -> String:
 				if c != " " and c != "\t":
 					_glyph_path(ts, st["font"], c, origin + Vector2(carets[i], 0.0), st["scale"], d)
 		for deco in line["decorations"]:
-			var d: Variant = _color_path(paths, layout.styles[deco[1]]["color"])
+			var d: Variant = path_for.call(layout.styles[deco[1]])
 			if d != null:
 				var r: Rect2 = deco[0]
 				r.position += node.position
@@ -771,7 +783,7 @@ static func _text_svg(node: DesignNode) -> String:
 		var marker: Dictionary = line["marker"]
 		if not marker.is_empty():
 			var st: Dictionary = layout.styles[marker["style"]]
-			var d: Variant = _color_path(paths, st["color"])
+			var d: Variant = path_for.call(st)
 			if d != null:
 				_glyph_path(ts, st["font"], marker["text"], node.position + Vector2(float(marker["x"]), float(line["baseline"])), st["scale"], d)
 	var used := paths.keys().filter(func(c): return not paths[c].is_empty())
@@ -779,11 +791,34 @@ static func _text_svg(node: DesignNode) -> String:
 		return ""
 	var els := PackedStringArray()
 	for html in used:
+		if html == STACK_KEY:
+			var painted := _text_paints_svg(node, '<path d="%s"' % " ".join(paths[html]), ctx)
+			if painted != "":
+				els.append(painted)
+			continue
 		var c := Color.html(html)
-		els.append('<path d="%s" fill="%s"%s' % [" ".join(paths[html]), _hex(c), _opacity_attr("fill-opacity", c.a)])
-	if els.size() == 1:
-		return els[0] + "%s%s/>" % [_opacity_attr("opacity", node.opacity), _transform_attr(node)]
-	return "<g%s%s>\n%s\n</g>" % [_opacity_attr("opacity", node.opacity), _transform_attr(node), "/>\n".join(els) + "/>"]
+		els.append('<path d="%s" fill="%s"%s/>' % [" ".join(paths[html]), _hex(c), _opacity_attr("fill-opacity", c.a)])
+	if els.is_empty():
+		return ""
+	if els.size() == 1 and not used.has(STACK_KEY):
+		return els[0].trim_suffix("/>") + "%s%s/>" % [_opacity_attr("opacity", node.opacity), _transform_attr(node)]
+	return "<g%s%s>\n%s\n</g>" % [_opacity_attr("opacity", node.opacity), _transform_attr(node), "\n".join(els)]
+
+
+## Every visible fill of a text layer painting `geom` (an unclosed glyph
+## path element), bottom fill first, in the layer's unrotated box.
+static func _text_paints_svg(node: DesignNode, geom: String, ctx: Dictionary) -> String:
+	var u2s := node.get_transform().affine_inverse() * Paint.unit_to_world(node)
+	var r := node.get_rect()
+	var out := PackedStringArray()
+	for paint in node.fills:
+		if not Paint.is_visible(paint) or float(paint.get("opacity", 1.0)) <= 0.0:
+			continue
+		if Paint.is_image(paint):
+			out.append(_image_fill_svg(node, paint, ctx, geom, PaintSvg.blend_style(paint.get("blend", Paint.BLEND_NORMAL))))
+		else:
+			out.append(PaintSvg.painted(geom, paint, "fill", u2s, r, ctx, out))
+	return "\n".join(out)
 
 
 ## The path data list for a colour (null for a transparent one).

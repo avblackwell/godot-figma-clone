@@ -135,8 +135,9 @@ func backspace(word := false) -> void:
 	if caret == 0:
 		return
 	if not word and _at_list_item_start():
-		# Backspace at the start of a list item ends the list there first.
-		apply_style({"list_type": TextStyles.LIST_NONE}, "list")
+		# Backspace at the start of a nested list item moves it out a level;
+		# at the first level it ends the list there.
+		_outdent_or_end_list()
 		return
 	var from := _word_left(caret) if word else caret - 1
 	_record("delete")
@@ -253,6 +254,73 @@ func _paragraph_list(index: int) -> String:
 		return node.list_type
 	var ov := TextStyles.at(node.style_runs, a if a < t.length() else a - 1)
 	return str(ov.get("list_type", node.list_type))
+
+
+## Nesting level of the paragraph holding `index` (0 outside lists).
+func _paragraph_level(index: int) -> int:
+	var node := get_node()
+	var t := node.text
+	var a := index
+	while a > 0 and t[a - 1] != "\n":
+		a -= 1
+	if t == "" or node.style_runs.is_empty():
+		return node.list_level
+	var ov := TextStyles.at(node.style_runs, a if a < t.length() else a - 1)
+	return int(ov.get("list_level", node.list_level))
+
+
+## True when the caret's paragraph, or any selected one, is a list item.
+func _in_list() -> bool:
+	var node := get_node()
+	if node == null:
+		return false
+	var r := selection_range()
+	if r.x == r.y or node.text == "":
+		return _paragraph_list(caret) != TextStyles.LIST_NONE
+	var p := TextStyles.paragraph_range(node.text, r.x, r.y)
+	return node.text_style_values("list_type", p.x, p.y).any(func(v): return v != TextStyles.LIST_NONE)
+
+
+## Moves the list items of the caret's paragraph (or of every selected
+## paragraph) `delta` levels deeper (negative: back out), each from its own
+## level. Paragraphs that are not list items stay as they are.
+func change_list_level(delta: int) -> void:
+	var node := get_node()
+	if node == null:
+		return
+	var r := selection_range()
+	var p := TextStyles.paragraph_range(node.text, r.x, r.y) if node.text != "" else Vector2i.ZERO
+	var before := str(node.style_runs) + str(node.list_level)
+	var props := {}
+	if node.text == "" or (p.x <= 0 and p.y >= node.text.length() and not node.has_mixed_styles()):
+		props = {"list_level": clampi(node.list_level + delta, 0, TextStyles.MAX_LIST_LEVEL)} if node.list_type != TextStyles.LIST_NONE else {}
+	else:
+		var n := node.text.length()
+		var chars := TextStyles.expand(node.style_runs, n)
+		var base := node.base_text_style()
+		var cache := {}
+		for i in range(p.x, p.y):
+			var ov: Dictionary = chars[i]
+			if str(ov.get("list_type", node.list_type)) == TextStyles.LIST_NONE:
+				continue
+			if not cache.has(ov):
+				var level := clampi(int(ov.get("list_level", node.list_level)) + delta, 0, TextStyles.MAX_LIST_LEVEL)
+				cache[ov] = TextStyles.merge_overrides(ov, {"list_level": level}, base)
+			chars[i] = cache[ov]
+		props = {"styles": TextStyles.compress(chars)}
+	if props.is_empty() or str(props.get("styles", node.style_runs)) + str(props.get("list_level", node.list_level)) == before:
+		return
+	_record("list")
+	state.document.set_node_props(node_id, props)
+	_last_edit_kind = ""
+	changed.emit()
+
+
+func _outdent_or_end_list() -> void:
+	if _paragraph_level(caret) > 0:
+		change_list_level(-1)
+	else:
+		apply_style({"list_type": TextStyles.LIST_NONE, "list_level": 0}, "list")
 
 
 func _at_list_item_start() -> bool:
@@ -479,13 +547,19 @@ func handle_key(k: InputEventKey) -> bool:
 			if cmd:
 				return false # Ctrl+Enter ends editing.
 			if _on_empty_list_item():
-				# Enter on an empty list item ends the list.
-				apply_style({"list_type": TextStyles.LIST_NONE}, "list")
+				# Enter on an empty list item moves it out a level, or ends
+				# the list at the first level.
+				_outdent_or_end_list()
 				return true
 			insert("\n", "newline")
 			return true
 		KEY_TAB:
-			insert("\t", "type")
+			# In a list, Tab nests the item one level deeper and Shift+Tab
+			# moves it back out; elsewhere Tab types a tab.
+			if _in_list():
+				change_list_level(-1 if shift else 1)
+			elif not shift:
+				insert("\t", "type")
 			return true
 	if cmd:
 		match k.keycode:

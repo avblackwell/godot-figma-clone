@@ -51,7 +51,7 @@ const COPIED_PROPERTIES := ["fills", "strokes", "stroke_width", "stroke_align", 
 	"effects", "corner_radius", "fill_style_id", "stroke_style_id", "effect_style_id", "exports"]
 const TEXT_PROPERTIES := ["font_family", "font_weight", "font_italic", "font_size", "line_height",
 	"line_height_unit", "letter_spacing", "text_align", "text_align_vertical", "text_decoration", "text_case",
-	"paragraph_spacing", "paragraph_indent", "list_type", "text_style_id"]
+	"paragraph_spacing", "paragraph_indent", "list_type", "list_level", "text_style_id"]
 ## Room left around layers wrapped in a new section.
 const SECTION_PADDING := 40.0
 
@@ -2781,7 +2781,7 @@ func set_image_fill(ids: Array, key: String, action := "Set image fill") -> void
 	for id in before:
 		var d: Dictionary = before[id].duplicate()
 		var node := DesignNode.from_dict(d)
-		if not node.accepts_image_fill():
+		if not node.can_hold_image_paint():
 			continue
 		var i := node.image_paint_index()
 		var stack: Array = node.fills.duplicate(true)
@@ -3557,10 +3557,11 @@ func get_style_users(style_id: String) -> Array:
 	var out := []
 	for page in document.pages:
 		for node in page.nodes:
-			for k in DesignLibrary.STYLE_KEYS:
-				if node.get(k) == style_id:
-					out.append({"page": page, "node": node})
-					break
+			var uses := DesignLibrary.STYLE_KEYS.any(func(k): return node.get(k) == style_id)
+			if not uses and node.type == DesignNode.TYPE_TEXT:
+				uses = node.style_runs.any(func(r): return str(r.get("text_style_id", "")) == style_id)
+			if uses:
+				out.append({"page": page, "node": node})
 	return out
 
 

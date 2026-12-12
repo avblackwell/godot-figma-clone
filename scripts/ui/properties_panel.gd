@@ -971,7 +971,11 @@ func _refresh_typography(nodes: Array) -> void:
 		return
 	var first: DesignNode = texts[0]
 	var sid: String = first.text_style_id
-	_text_style_id = sid if sid != "" and texts.all(func(n): return n.text_style_id == sid) and state.document.library.has_style(sid) and _session() == null else ""
+	_text_style_id = sid if sid != "" and texts.all(func(n): return n.text_style_id == sid) and state.document.library.has_style(sid) else ""
+	if _session():
+		# While editing, the style of the selected characters.
+		var sids := _session().style_values("text_style_id")
+		_text_style_id = str(sids[0]) if sids.size() == 1 and state.document.library.has_style(str(sids[0])) else ""
 	_text_style_row.visible = _text_style_id != ""
 	for c in _text_style_fields:
 		c.visible = _text_style_id == ""
@@ -1288,7 +1292,7 @@ func _open_picker(section: PaintSection, index: int, anchor: Vector2) -> void:
 		return
 	_picker_merge = false
 	state.set_paint_focus({"key": section.key, "index": index, "stop": 0})
-	_picker.allow_image = section.key == "fills" and state.get_selected_nodes().all(func(n): return n.accepts_image_fill())
+	_picker.allow_image = section.key == "fills" and state.get_selected_nodes().all(func(n): return n.can_hold_image_paint())
 	_picker.open(stack[index], 0, get_viewport().get_screen_transform() * anchor, _image_info(stack[index]))
 
 
@@ -1525,7 +1529,11 @@ func _build_text_style_row() -> void:
 	_text_style_name.pressed.connect(func(): _open_style_picker("text_style_id", _typography_box.get_global_rect().position))
 	inner.add_child(_text_style_name)
 	var detach := ToolbarButton.new("unlink", "Detach style", Vector2(24, 24))
-	detach.pressed.connect(func(): state.detach_style("text_style_id"))
+	detach.pressed.connect(func():
+		if _session():
+			_session().apply_style({"text_style_id": ""})
+		else:
+			state.detach_style("text_style_id"))
 	_text_style_row.add_child(detach)
 	_text_style_row.visible = false
 	_typography_box.add_child(_text_style_row)
@@ -1575,12 +1583,30 @@ func _refresh_bindings(nodes: Array) -> void:
 			f.tooltip_text = "Variable: " + str(state.document.library.get_variable(id)["name"])
 
 
+## Makes a text style from the selected characters (the first one's values)
+## and applies it to them. Returns the new style's id.
+func _create_range_text_style(session: TextEditSession) -> String:
+	var node := session.get_node()
+	var values := node.base_text_style()
+	var r := session.selection_range()
+	values.merge(TextStyles.at(node.style_runs, r.x) if r.x < r.y else node.typing_overrides(r.x), true)
+	values.merge(session.typing_style, true)
+	values["paragraph_spacing"] = node.paragraph_spacing
+	values["paragraph_indent"] = node.paragraph_indent
+	var style := DesignLibrary.make_style(DesignLibrary.KIND_TEXT, state.next_style_name(DesignLibrary.KIND_TEXT), DesignLibrary.style_value_from(values, DesignLibrary.KIND_TEXT))
+	state.edit_library(func(lib: DesignLibrary): lib.styles.append(style), "Create style")
+	session.apply_style(DesignLibrary.range_style_props(style))
+	return str(style["id"])
+
+
 ## Opens the style list for `style_key` (with colour variables for fills
 ## and strokes).
 func _open_style_picker(style_key: String, anchor: Vector2) -> void:
 	var kind := DesignLibrary.kind_for_key(style_key)
 	var nodes := state.get_selected_nodes()
 	var ids := nodes.map(func(n): return str(n.get(style_key)))
+	if style_key == "text_style_id" and _session():
+		ids = _session().style_values("text_style_id").map(func(v): return str(v))
 	_pick_context = {"style_key": style_key}
 	if kind == DesignLibrary.KIND_PAINT:
 		_pick_context["paint_key"] = "strokes" if style_key == "stroke_style_id" else "fills"
@@ -1620,7 +1646,10 @@ func _open_paint_variable(section: PaintSection, index: int, anchor: Vector2) ->
 
 func _on_library_picked(kind: String, id: String) -> void:
 	var ctx := _pick_context
-	if kind == "style" and ctx.has("style_key"):
+	if kind == "style" and ctx.get("style_key") == "text_style_id" and _session():
+		# While editing text, a text style applies to the selected characters.
+		_session().apply_style(DesignLibrary.range_style_props(state.document.library.get_style(id)))
+	elif kind == "style" and ctx.has("style_key"):
 		state.apply_style(id, ctx["style_key"])
 	elif kind == "variable" and ctx.has("field_keys"):
 		for k in ctx["field_keys"]:
@@ -1634,6 +1663,8 @@ func _on_library_detach() -> void:
 	var ctx := _pick_context
 	if ctx.has("paint_index"):
 		state.bind_paint_variable(ctx["paint_key"], ctx["paint_index"], "")
+	elif ctx.get("style_key") == "text_style_id" and _session():
+		_session().apply_style({"text_style_id": ""})
 	elif ctx.has("style_key"):
 		state.detach_style(ctx["style_key"])
 	elif ctx.has("field_keys"):
@@ -1645,6 +1676,10 @@ func _on_library_create() -> void:
 	var ctx := _pick_context
 	if not ctx.has("style_key"):
 		return
-	var id := state.create_style(ctx["style_key"])
+	var id := ""
+	if ctx["style_key"] == "text_style_id" and _session():
+		id = _create_range_text_style(_session())
+	else:
+		id = state.create_style(ctx["style_key"])
 	if id != "":
 		style_editor.open(id, library_picker.position + Vector2i(LibraryPicker.WIDTH + 24, 0))

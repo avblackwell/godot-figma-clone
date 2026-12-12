@@ -61,35 +61,62 @@ func clear() -> void:
 
 ## Draws `node` with its effects onto the canvas's current drawing target
 ## (a CanvasContent surface, or a proxy canvas), whose transform is the
-## document transform.
-func draw_layer(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
+## document transform. `part` "under" draws only what goes below the layer
+## (background blur and drop shadows) and "over" only what goes above it
+## (inner shadows), so CanvasContent can draw the layer itself in between;
+## neither is used for layers with a layer blur.
+func draw_layer(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array, part := "all") -> void:
 	var effects := DesignEffect.active(node.effects)
 	var entry := _prepare(node, child_map, effects)
 	if entry.is_empty():
-		canvas._draw_tree_content(node, child_map, alpha, clip)
+		if part == "all":
+			canvas._draw_tree_content(node, child_map, alpha, clip)
 		return
 	_used[node.id] = true
 	var rect: Rect2 = entry["rect"]
 	var modulate := Color(1, 1, 1, alpha)
 	var outputs: Array = entry["outputs"]
 	var has_layer_blur := false
-	# Background blur and drop shadows go under the layer, bottom row first.
-	for i in range(effects.size() - 1, -1, -1):
-		var t: String = effects[i]["type"]
-		if t == DesignEffect.BACKGROUND_BLUR or t == DesignEffect.DROP_SHADOW:
-			_blit(outputs[i], rect, modulate, clip)
-		elif t == DesignEffect.LAYER_BLUR:
-			has_layer_blur = true
-	if has_layer_blur:
+	if part != "over":
+		# Background blur and drop shadows go under the layer, bottom row first.
 		for i in range(effects.size() - 1, -1, -1):
-			if effects[i]["type"] == DesignEffect.LAYER_BLUR:
+			var t: String = effects[i]["type"]
+			if t == DesignEffect.BACKGROUND_BLUR or t == DesignEffect.DROP_SHADOW:
 				_blit(outputs[i], rect, modulate, clip)
-				break
-	else:
-		canvas._draw_tree_content(node, child_map, alpha, clip)
+			elif t == DesignEffect.LAYER_BLUR:
+				has_layer_blur = true
+		if part == "under":
+			return
+		if has_layer_blur:
+			for i in range(effects.size() - 1, -1, -1):
+				if effects[i]["type"] == DesignEffect.LAYER_BLUR:
+					_blit(outputs[i], rect, modulate, clip)
+					break
+		else:
+			canvas._draw_tree_content(node, child_map, alpha, clip)
 	for i in range(effects.size() - 1, -1, -1):
 		if effects[i]["type"] == DesignEffect.INNER_SHADOW:
 			_blit(outputs[i], rect, modulate, clip)
+
+
+## True when a layer with effects has to be drawn as "under", its contents,
+## then "over" (see draw_layer()): it holds text painted with a fill stack,
+## which needs a surface of its own, and has no layer blur.
+static func needs_split(node: DesignNode, child_map: Dictionary) -> bool:
+	if DesignEffect.active(node.effects).any(func(e): return e["type"] == DesignEffect.LAYER_BLUR):
+		return false
+	return _has_text_paints(node, child_map)
+
+
+static func _has_text_paints(node: DesignNode, child_map: Dictionary) -> bool:
+	if not node.visible:
+		return false
+	if node.uses_text_paints():
+		return true
+	for child in child_map.get(node.id, []):
+		if _has_text_paints(child, child_map):
+			return true
+	return false
 
 
 func _blit(tex: Texture2D, rect: Rect2, modulate: Color, clip: PackedVector2Array) -> void:

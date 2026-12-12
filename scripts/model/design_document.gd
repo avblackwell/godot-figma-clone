@@ -1712,7 +1712,17 @@ func _link_props(node: DesignNode, skip: Dictionary, force: bool) -> Dictionary:
 			continue
 		if style_key == "text_style_id" and node.type != DesignNode.TYPE_TEXT:
 			continue
-		props.merge(DesignLibrary.style_props(style, style_key, data), true)
+		props.merge(DesignLibrary.style_props(style, style_key, data, true), true)
+	if node.type == DesignNode.TYPE_TEXT:
+		# Ranges with a text style of their own follow that style.
+		var runs: Array = props.get("styles", data.get("styles", []))
+		var base := node.base_text_style()
+		for k in props:
+			if base.has(k):
+				base[k] = props[k]
+		var synced := library.sync_text_runs(runs, node.text.length(), base)
+		if synced != runs:
+			props["styles"] = synced
 	for key in ["fills", "strokes"]:
 		var stack: Array = props.get(key, data[key])
 		var resolved := []

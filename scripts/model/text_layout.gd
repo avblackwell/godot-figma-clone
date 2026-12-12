@@ -13,7 +13,9 @@ extends RefCounted
 ## style used is resolved once into `styles`; `char_style[i]` is the style of
 ## character i. A line is as tall as its tallest style, and its baseline sits
 ## low enough for the largest ascent. Lists indent their paragraphs and get
-## a marker (bullet or number) on their first line.
+## a marker (bullet or number) on their first line. Nested list items
+## (list levels) indent one step further per level, with their own bullets
+## and their own count (1., a., i.).
 
 ## Each line: {start, end, text, x, top, height, baseline, width, carets,
 ## justify, spans, decorations, marker}.
@@ -39,7 +41,7 @@ var text := ""
 ## `text` with letter case applied (same length).
 var display := ""
 ## Resolved styles: {font, scale, size, ascent, descent, line_height,
-## letter_spacing, color, decoration, list, case}.
+## letter_spacing, color, own_fill, decoration, list, level, case}.
 var styles: Array = []
 var char_style := PackedInt32Array()
 var base_style := 0
@@ -73,26 +75,35 @@ func _build(node: DesignNode) -> void:
 	var box_w_fixed := node.size.x
 	var justify := node.text_align == DesignNode.ALIGN_JUSTIFY
 	var start := 0
-	var number := 0
+	## Item counts of numbered lists, per level.
+	var counts := []
+	counts.resize(TextStyles.MAX_LIST_LEVEL + 1)
+	counts.fill(0)
 	var paragraphs := text.split("\n")
 	var y := 0.0
 	for pi in paragraphs.size():
 		var n := paragraphs[pi].length()
 		var pstyle := _paragraph_style(start)
 		var list: String = styles[pstyle]["list"]
+		var level: int = styles[pstyle]["level"] if list != TextStyles.LIST_NONE else 0
 		var marker := ""
+		# A deeper item starts its own count; a shallower one ends the
+		# counts below it, and text outside a list ends them all.
+		for l in range(level + 1, counts.size()):
+			counts[l] = 0
 		if list == TextStyles.LIST_NUMBER:
-			number += 1
-			marker = "%d." % number
+			counts[level] += 1
+			marker = TextStyles.list_marker(list, level, counts[level])
+		elif list == TextStyles.LIST_BULLET:
+			counts[level] = 0
+			marker = TextStyles.list_marker(list, level, 0)
 		else:
-			number = 0
-			if list == TextStyles.LIST_BULLET:
-				marker = "•"
+			counts.fill(0)
 		var indent := 0.0
 		var first_indent := 0.0
 		if marker != "":
 			var em: float = styles[pstyle]["size"]
-			indent = maxf(em * 1.5, ceilf(_measure_with(pstyle, marker) + em * 0.5))
+			indent = maxf(em * 1.5, ceilf(_measure_with(pstyle, marker) + em * 0.5)) + level_step(pstyle) * level
 		else:
 			first_indent = node.paragraph_indent
 		var first_line := lines.size()
@@ -101,7 +112,7 @@ func _build(node: DesignNode) -> void:
 			var line: Dictionary = lines[li]
 			line["indent"] = indent + (first_indent if li == first_line else 0.0)
 			if li == first_line and marker != "":
-				line["marker"] = {"text": marker, "style": pstyle, "indent": indent}
+				line["marker"] = {"text": marker, "style": pstyle, "indent": indent - level_step(pstyle) * level}
 			_measure_line(line, pstyle)
 			line["top"] = y
 			y += float(line["height"])
@@ -190,16 +201,25 @@ func _add_style(node: DesignNode, ov: Dictionary, keys: Dictionary) -> int:
 		"descent": d,
 		"line_height": lh,
 		"letter_spacing": float(ov.get("letter_spacing", node.letter_spacing)) / 100.0 * fs,
-		"color": DesignNode.parse_color(ov.get("fill", null), node.fill) if ov.has("fill") else node.fill,
+		"color": DesignNode.parse_color(ov.get("fill", null), node.fill) if ov.has("fill") else node.text_display_color(),
+		## True when the characters have a colour of their own (otherwise
+		## they take the layer's fills).
+		"own_fill": ov.has("fill"),
 		"decoration": str(ov.get("text_decoration", node.text_decoration)),
 		"case": str(ov.get("text_case", node.text_case)),
 		"list": str(ov.get("list_type", node.list_type)),
+		"level": clampi(int(ov.get("list_level", node.list_level)), 0, TextStyles.MAX_LIST_LEVEL),
 		"underline_position": f.get_underline_position(FontLibrary.REF_SIZE) * k,
 		"underline_thickness": maxf(f.get_underline_thickness(FontLibrary.REF_SIZE) * k, fs / 16.0),
 	}
 	styles.append(style)
 	keys[key] = styles.size() - 1
 	return styles.size() - 1
+
+
+## How much further each list level is indented.
+func level_step(style: int) -> float:
+	return float(styles[style]["size"]) * 1.5
 
 
 ## Style of a paragraph starting at `start`: its first character, its line
