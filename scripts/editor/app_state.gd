@@ -16,7 +16,7 @@ signal tool_changed(tool: int)
 ## The file path or the unsaved-changes flag changed.
 signal file_state_changed
 
-enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, IMAGE }
+enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, IMAGE }
 
 const CLIPBOARD_FORMAT := "godot-design-clipboard"
 
@@ -71,6 +71,20 @@ static func is_shape_tool(t: int) -> bool:
 ## A rotated layer keeps its angle where it can: its centre is mapped, and its
 ## sides are stretched by how much the mapping stretches their directions.
 static func map_props(data: Dictionary, from: Rect2, to: Rect2) -> Dictionary:
+	var out := _map_box(data, from, to)
+	if str(data.get("type", "")) == DesignNode.TYPE_TEXT:
+		# Text keeps its font size when its box is resized. Changing the height
+		# fixes the box; changing only the width makes auto width text wrap.
+		var mode := str(data.get("text_resize", DesignNode.RESIZE_AUTO_WIDTH))
+		if not is_equal_approx(float(out["height"]), float(data["height"])):
+			mode = DesignNode.RESIZE_FIXED
+		elif not is_equal_approx(float(out["width"]), float(data["width"])) and mode == DesignNode.RESIZE_AUTO_WIDTH:
+			mode = DesignNode.RESIZE_AUTO_HEIGHT
+		out["text_resize"] = mode
+	return out
+
+
+static func _map_box(data: Dictionary, from: Rect2, to: Rect2) -> Dictionary:
 	var factor := Vector2(
 		to.size.x / from.size.x if from.size.x > 0.0 else 1.0,
 		to.size.y / from.size.y if from.size.y > 0.0 else 1.0)
@@ -1175,7 +1189,7 @@ func set_image_fill(ids: Array, key: String, action := "Set image fill") -> void
 	var after := {}
 	for id in before:
 		var d: Dictionary = before[id].duplicate()
-		if d["type"] == DesignNode.TYPE_LINE or d["type"] == DesignNode.TYPE_GROUP:
+		if not DesignNode.from_dict(d).accepts_image_fill():
 			continue
 		var c := DesignNode.parse_color(d["fill"], DesignNode.DEFAULT_FILL)
 		if c.a <= 0.0 and str(d["fill_image"]) == "":

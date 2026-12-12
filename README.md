@@ -21,6 +21,8 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 - **Groups:** Ctrl+G groups the selection, Ctrl+Alt+G wraps it in a frame, Ctrl+Shift+G ungroups (or removes a frame, keeping its contents). A group always fits its children, scales them when resized, and disappears when its last child leaves.
 - **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label. A click picks a whole group or nested frame, while top-level frames let clicks through to their children. Double-click goes one level in, Ctrl-click picks the innermost layer, Enter selects children, Shift+Enter or Esc selects the parent, and a marquee started inside a top-level frame selects within it.
 - **Move and resize:** drag to move (Shift locks the axis, Alt-drag duplicates), corner and edge handles to resize one or many layers (Shift keeps proportions, Alt resizes from the centre), line end points with 45° snapping, arrow-key nudges (Shift for 10 px).
+- **Text:** the Text tool (T) makes auto width text with a click or a fixed-size box with a drag. Double-click a text layer (or press Enter) to edit it on the canvas, with caret, mouse and keyboard selection, word jumps, clipboard and its own undo while typing; Escape or a click outside finishes, and text left empty is removed. Auto width text grows as you type, auto height text wraps at its width, and fixed boxes keep their size. Dragging a text layer's side switches it to auto height and dragging its height fixes the box, as in other design tools. Text layers are named after their content until renamed.
+- **Typography:** font family (Inter is bundled, plus any installed font, with search), style (Thin to Black, with italics), size, line height (Auto, px or %), letter spacing, horizontal alignment including justify, vertical alignment, and auto width / auto height / fixed resizing in the Layout section. Text is drawn sharp at every zoom level.
 - **Rotate and flip:** drag just outside a corner of the selection to rotate it about its centre (Shift snaps to 15°). A rotated layer keeps its own handles, so resizing follows its sides. Flip horizontally or vertically with Shift+H / Shift+V, the Object menu or the design panel, which also has a rotation field and a rotate 90° button. A multi-layer selection rotates and flips around its shared centre, and frames and groups turn their children with them.
 - **Pages:** a Pages section above the layers. Add a page with +, click to switch, double-click to rename, drag to reorder, right-click to duplicate or delete, and Page Up / Page Down to step through pages. Each page has its own layers, background, selection and view position. Collapse the section to just the open page's name, or drag its bottom edge to resize it. Layers copy and paste between pages, and undo returns to the page an edit was made on.
 - **Layers panel:** frontmost first, with children indented under their frame or group and arrows to expand or collapse them (selecting a nested layer on the canvas reveals it). Rename by double-click, drag to reorder, drop onto the middle of a frame or group row to move layers into it, hover to show and toggle visibility and lock.
@@ -39,6 +41,9 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Frame | F or A |
 | Rectangle / Ellipse / Line | R / O / L |
 | Place image | Ctrl + Shift + K |
+| Text tool / edit selected text | T / Enter |
+| Bold / Italic | Ctrl + B / Ctrl + I |
+| Font size up / down | Ctrl + Shift + . / Ctrl + Shift + , |
 | Pan | Space + drag, middle-drag, scroll |
 | Zoom | Ctrl + scroll, pinch, Ctrl + = / Ctrl + - |
 | Zoom to 100% / fit / selection | Shift + 0 / Shift + 1 / Shift + 2 |
@@ -66,8 +71,12 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 ## Project layout
 
 ```
-scripts/model/      DesignNode (a layer), DesignPage (one page's layer tree), DesignDocument (pages, image store, file format), ImagePaint (image fill geometry)
-scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state
+scripts/model/      DesignNode (a layer), DesignPage (one page's layer tree), DesignDocument
+                    (pages, image store, file format), ImagePaint (image fill geometry),
+                    TextLayout (line wrapping, carets), FontLibrary (fonts)
+scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state;
+                    TextEditSession: editing a text layer on the canvas
+assets/fonts/       Inter, bundled under the SIL Open Font License
 scripts/ui/         CanvasView, PagesPanel, LayersPanel, PropertiesPanel, NumberField, theme and icons
 scripts/main.gd     Window layout, menus, shortcuts, dialogs
 tests/run_tests.gd  Headless tests (model, undo, and a scripted UI session)
@@ -87,4 +96,4 @@ The same commands run in GitHub Actions on every pull request.
 
 ## Not built yet
 
-Auto layout and constraints, vector path editing and boolean operations, text, image adjustments (exposure, contrast and so on), components, export, and real-time collaboration.
+Auto layout and constraints, vector path editing and boolean operations, mixed styles inside one text layer, text decoration and case, image adjustments (exposure, contrast and so on), components, export, and real-time collaboration.
