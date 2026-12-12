@@ -41,6 +41,10 @@ var _layers := {}
 var _anims: Array = []
 var _hint_left := 0.0
 var _pressing := false
+## The window's header behaviour; the top bar stands in for the tab strip,
+## so it keeps room for the window buttons and moves the window when dragged.
+var chrome: WindowChrome
+var _bar_drag_from := Vector2.INF
 
 
 ## Opens Present mode for `source`'s active page at `frame_id` ("" for the
@@ -103,6 +107,13 @@ func _build(background: Color) -> void:
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 8)
 	_bar.add_child(row)
+	_bar.gui_input.connect(_on_bar_input)
+	var left_room := chrome.left_inset() if chrome else 0.0
+	if left_room > 0.0:
+		var spacer := Control.new()
+		spacer.custom_minimum_size.x = left_room - 12.0
+		spacer.mouse_filter = MOUSE_FILTER_IGNORE
+		row.add_child(spacer)
 	_flow_menu = OptionButton.new()
 	_flow_menu.focus_mode = FOCUS_NONE
 	_flow_menu.custom_minimum_size = Vector2(160, 30)
@@ -126,7 +137,37 @@ func _build(background: Color) -> void:
 	var close := _bar_button("close", "Close (Esc)")
 	close.pressed.connect(close_view)
 	row.add_child(close)
+	if chrome and chrome.shows_window_buttons():
+		var controls := WindowControls.new()
+		controls.chrome = chrome
+		controls.set_anchors_and_offsets_preset(PRESET_TOP_RIGHT)
+		controls.offset_left = -WindowControls.BUTTON_WIDTH * WindowControls.BUTTONS.size()
+		controls.offset_bottom = BAR_HEIGHT
+		add_child(controls)
+		var room := Control.new()
+		room.custom_minimum_size.x = -controls.offset_left - 12.0
+		room.mouse_filter = MOUSE_FILTER_IGNORE
+		row.add_child(room)
 	_fill_flows()
+
+
+## Presses on the empty top bar move the window; a double-click maximizes.
+func _on_bar_input(event: InputEvent) -> void:
+	if chrome == null:
+		return
+	var mb := event as InputEventMouseButton
+	if mb and mb.button_index == MOUSE_BUTTON_LEFT:
+		if mb.pressed and mb.double_click:
+			_bar_drag_from = Vector2.INF
+			chrome.header_double_clicked()
+		elif mb.pressed:
+			_bar_drag_from = mb.position
+		else:
+			_bar_drag_from = Vector2.INF
+	elif event is InputEventMouseMotion and _bar_drag_from != Vector2.INF:
+		if event.position.distance_to(_bar_drag_from) > 3.0:
+			_bar_drag_from = Vector2.INF
+			chrome.begin_window_drag()
 
 
 func _bar_button(icon: String, tooltip: String) -> Button:

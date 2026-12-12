@@ -603,15 +603,21 @@ func _header_margin() -> MarginContainer:
 	return margin
 
 
-func _main_menu() -> PopupMenu:
-	var menu := PopupMenu.new()
-	for entry in [
-		["File", ["new", "open", "-", "save", "save_as", "-", "save_version", "show_version_history", "-", "tool_image", "import", "export", "-", "close_tab", "quit"]],
+## The main menu's submenus: [title, commands] each. The macOS menu bar
+## shows the same ones (see main.gd).
+static func menu_entries() -> Array:
+	return [
+		["File", ["new", "open", "-", "save", "save_as", "-", "save_version", "show_version_history", "-", "tool_image", "import", "export", "-", "close_tab", "reopen_closed_tab", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "paste_over_selection", "duplicate", "delete", "-", Commands.copy_paste_as(), "-", "select_all", "deselect", "find", "rename", "-", "variables"]],
-		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "toggle_layout_grids", "-", "toggle_lock_guides", "remove_all_guides", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui", "-", "show_design", "show_prototype", "present"]],
+		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "toggle_layout_grids", "-", "toggle_lock_guides", "remove_all_guides", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui", "toggle_fullscreen", "-", "show_design", "show_prototype", "present"]],
 		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_underline", "text_strikethrough", "-", "text_bullet_list", "text_number_list", "-", "text_bigger", "text_smaller"]],
 		["Object", ["frame_selection", "group", "ungroup", "wrap_in_section", "-", "use_as_mask", "release_mask", "-", "boolean_union", "boolean_subtract", "boolean_intersect", "boolean_exclude", "flatten", "-", "create_component", "create_multiple_components", "combine_as_variants", "add_variant", "go_to_main", "reset_overrides", "detach_instance", "-", "add_auto_layout", "remove_auto_layout", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
-	]:
+	]
+
+
+func _main_menu() -> PopupMenu:
+	var menu := PopupMenu.new()
+	for entry in menu_entries():
 		menu.add_submenu_node_item(entry[0], Commands.make_menu(entry[1], _send))
 	menu.add_separator()
 	menu.add_item(Commands.label("quick_actions"), -1, Commands.accel("quick_actions"))
