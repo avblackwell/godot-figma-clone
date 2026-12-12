@@ -23,6 +23,9 @@ func _run() -> void:
 	_test("layer ordering commands", _test_ordering)
 	_test("clipboard and duplicate", _test_clipboard)
 	_test("bounds mapping", _test_map_props)
+	_test("export settings", _test_export_settings)
+	_test("export rendering", _test_export_render)
+	_test("export settings are saved and undoable", _test_export_model)
 	await _test_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
@@ -154,8 +157,8 @@ func _test_document_bad_files() -> void:
 
 func _test_undo_redo() -> void:
 	var s := _state()
-	var r := _rect(0, 0, 10, 10)
-	s.add_new_nodes([r], "Add")
+	s.add_new_nodes([_rect(0, 0, 10, 10)], "Add")
+	var r: DesignNode = s.document.nodes[0]
 	check_eq(s.document.get_node_count(), 1, "node added")
 	check_eq(s.selection, [r.id], "new node selected")
 	check(s.is_dirty(), "document is dirty after an edit")
@@ -228,6 +231,144 @@ func _test_map_props() -> void:
 	var m := AppState.map_props({"x": 50.0, "y": 50.0, "width": 50.0, "height": 50.0}, from, to)
 	check_eq(Vector2(m["x"], m["y"]), Vector2(110, 35), "position mapped")
 	check_eq(Vector2(m["width"], m["height"]), Vector2(100, 25), "size scaled")
+
+
+# --- Export -----------------------------------------------------------------
+
+func _png(data: PackedByteArray) -> Image:
+	var img := Image.new()
+	img.load_png_from_buffer(data)
+	return img
+
+
+func _test_export_settings() -> void:
+	check_eq(DesignExporter.normalize_scale("2"), "2x", "bare number is a multiplier")
+	check_eq(DesignExporter.normalize_scale(" 0.5X "), "0.5x", "scale is trimmed and lowercased")
+	check_eq(DesignExporter.normalize_scale("512W"), "512w", "fixed width")
+	check_eq(DesignExporter.normalize_scale("300h"), "300h", "fixed height")
+	check_eq(DesignExporter.normalize_scale("abc"), "1x", "junk falls back to 1x")
+	check_eq(DesignExporter.normalize_scale("-2x"), "1x", "negative falls back to 1x")
+	check_eq(DesignExporter.normalize_format("jpeg"), "JPG", "jpeg is JPG")
+	check_eq(DesignExporter.normalize_format("gif"), "PNG", "unknown format is PNG")
+	check_eq(DesignExporter.scale_factor("100w", Vector2(50, 10)), 2.0, "width constraint scale")
+	check_eq(DesignExporter.scale_factor("5h", Vector2(50, 10)), 0.5, "height constraint scale")
+	var first := DesignExporter.next_setting([])
+	check_eq(first, {"scale": "1x", "suffix": "", "format": "PNG"}, "first setting is 1x PNG")
+	var second := DesignExporter.next_setting([first])
+	check_eq(second, {"scale": "2x", "suffix": "@2x", "format": "PNG"}, "next setting steps up")
+	check_eq(DesignExporter.next_setting([first, second])["scale"], "3x", "and again")
+	check_eq(DesignExporter.normalize_settings("nope"), [], "bad settings list is empty")
+	check_eq(DesignExporter.sanitize_file_name("a/b:c"), "a_b_c", "file names are cleaned")
+
+
+func _test_export_render() -> void:
+	var r := _rect(10, 20, 40, 30)
+	r.name = "Box"
+	r.fill = Color("#ff0000")
+	var t := DesignExporter.layer_target(r, [DesignExporter.make_setting()])
+	check_eq(t["bounds"], Rect2(10, 20, 40, 30), "layer bounds")
+	var img := _png(DesignExporter.render(t, DesignExporter.make_setting()))
+	check_eq(img.get_size(), Vector2i(40, 30), "1x PNG size")
+	var c := img.get_pixel(20, 15)
+	check(c.r > 0.95 and c.g < 0.05 and c.a > 0.95, "PNG pixel is the fill (%s)" % c)
+	img = _png(DesignExporter.render(t, DesignExporter.make_setting("2x")))
+	check_eq(img.get_size(), Vector2i(80, 60), "2x PNG size")
+	img = _png(DesignExporter.render(t, DesignExporter.make_setting("20w")))
+	check_eq(img.get_size(), Vector2i(20, 15), "width-constrained PNG size")
+
+	# Strokes are centred, so they grow the exported area.
+	r.stroke = Color("#0000ff")
+	r.stroke_width = 4
+	t = DesignExporter.layer_target(r)
+	check_eq(t["bounds"], Rect2(8, 18, 44, 34), "stroke grows the bounds")
+	img = _png(DesignExporter.render(t, DesignExporter.make_setting()))
+	check_eq(img.get_size(), Vector2i(44, 34), "stroked PNG size")
+	c = img.get_pixel(1, 17)
+	check(c.b > 0.9 and c.a > 0.9, "edge pixel is the stroke (%s)" % c)
+
+	# Ellipse corners stay transparent; JPG has no alpha.
+	var e := DesignNode.create(DesignNode.TYPE_ELLIPSE)
+	e.size = Vector2(40, 40)
+	var et := DesignExporter.layer_target(e)
+	img = _png(DesignExporter.render(et, DesignExporter.make_setting()))
+	check(img.get_pixel(1, 1).a < 0.05, "ellipse corner is transparent")
+	check(img.get_pixel(20, 20).a > 0.95, "ellipse centre is filled")
+	var jpg := Image.new()
+	check_eq(jpg.load_jpg_from_buffer(DesignExporter.render(et, DesignExporter.make_setting("1x", "", "JPG"))), OK, "JPG decodes")
+	var corner := jpg.get_pixel(1, 1)
+	check(corner.r > 0.9 and corner.g > 0.9 and corner.b > 0.9, "JPG corner is white (%s)" % corner)
+
+	# Lines reach half the stroke weight on each side.
+	var l := DesignNode.create(DesignNode.TYPE_LINE)
+	l.position = Vector2(0, 10)
+	l.size = Vector2(50, 0)
+	l.stroke_width = 2
+	check_eq(DesignExporter.render_bounds(l), Rect2(0, 9, 50, 2), "line bounds include the stroke")
+
+	# SVG is relative to the exported area and keeps the shape types.
+	var svg := DesignExporter.render(t, DesignExporter.make_setting("1x", "", "SVG")).get_string_from_utf8()
+	check(svg.begins_with("<svg"), "SVG starts with <svg")
+	check(svg.contains('width="44" height="34" viewBox="0 0 44 34"'), "SVG size and view box")
+	check(svg.contains('<rect x="2" y="2" width="40" height="30" fill="#FF0000" stroke="#0000FF" stroke-width="4"/>'), "SVG rect (%s)" % svg)
+	r.corner_radius = 6
+	r.opacity = 0.5
+	r.fill = Color(1, 0, 0, 0.25)
+	svg = DesignExporter.node_to_svg(r)
+	check(svg.contains('rx="6"') and svg.contains('fill-opacity="0.25"') and svg.contains('opacity="0.5"'), "SVG radius and opacity (%s)" % svg)
+	check(DesignExporter.node_to_svg(e).begins_with("<ellipse"), "SVG ellipse")
+	check(DesignExporter.node_to_svg(l).begins_with("<line"), "SVG line")
+	var svg2x := DesignExporter.render(t, DesignExporter.make_setting("2x", "", "SVG")).get_string_from_utf8()
+	check(svg2x.contains('width="88" height="68" viewBox="0 0 44 34"'), "2x SVG scales the size, not the content")
+
+	# The page exports every visible layer on its background.
+	var doc := DesignDocument.new()
+	doc.background = Color("#00ff00")
+	var a := _rect(0, 0, 10, 10)
+	a.fill = Color.BLACK
+	var b := _rect(30, 0, 10, 10)
+	b.fill = Color.BLACK
+	var hidden := _rect(100, 100, 10, 10)
+	hidden.visible = false
+	for n in [a, b, hidden]:
+		doc.add_node(n)
+	var page := DesignExporter.page_target(doc, [DesignExporter.make_setting()])
+	check_eq(page["bounds"], Rect2(0, 0, 40, 10), "page bounds skip hidden layers")
+	img = _png(DesignExporter.render(page, DesignExporter.make_setting()))
+	check_eq(img.get_size(), Vector2i(40, 10), "page PNG size")
+	c = img.get_pixel(20, 5)
+	check(c.g > 0.95 and c.r < 0.05, "gap shows the page background (%s)" % c)
+
+	# File names: name + suffix + extension, made unique.
+	var settings := [DesignExporter.make_setting(), DesignExporter.make_setting("2x", "@2x"), DesignExporter.make_setting("1x", "", "SVG")]
+	var files := DesignExporter.build_files([DesignExporter.layer_target(e, settings), DesignExporter.layer_target(e, [DesignExporter.make_setting()])])
+	var names := files.map(func(f): return f["file_name"])
+	check_eq(names, ["Ellipse.png", "Ellipse@2x.png", "Ellipse.svg", "Ellipse 2.png"], "export file names")
+
+
+func _test_export_model() -> void:
+	var s := _state()
+	s.add_new_nodes([_rect(0, 0, 10, 10)], "Add")
+	var r: DesignNode = s.document.nodes[0]
+	s.set_export_settings([r.id], [DesignExporter.make_setting("2x", "@2x", "svg")])
+	check_eq(r.export_settings, [{"scale": "2x", "suffix": "@2x", "format": "SVG"}], "settings stored on the layer")
+	s.undo_redo.undo()
+	check_eq(r.export_settings, [], "undo removes the settings")
+	s.undo_redo.redo()
+	check_eq(r.export_settings.size(), 1, "redo restores them")
+	s.set_page_export_settings([DesignExporter.make_setting()])
+	check_eq(s.document.export_settings.size(), 1, "page settings")
+	s.undo_redo.undo()
+	check_eq(s.document.export_settings.size(), 0, "page settings undo")
+	s.undo_redo.redo()
+
+	var copy := DesignDocument.new()
+	check_eq(copy.load_dict(JSON.parse_string(JSON.stringify(s.document.to_dict()))), OK, "reload")
+	check_eq(copy.export_settings.size(), 1, "page settings survive a save")
+	check_eq(copy.nodes[0].export_settings, r.export_settings, "layer settings survive a save")
+	check_eq(r.clone_with_new_id().export_settings, r.export_settings, "duplicates keep settings")
+	var targets := s.get_all_export_targets()
+	check_eq(targets.size(), 2, "page and layer are exportable")
+	s.queue_free()
 
 
 # --- UI smoke test ----------------------------------------------------------
@@ -355,6 +496,58 @@ func _test_ui() -> void:
 	check_eq(rect.position.x, 25.0, "fields accept expressions")
 	props._on_paint_toggle("stroke")
 	check(rect.stroke.a > 0.0, "adding a stroke")
+
+	# Export section: add settings, step up the scale, remove, export.
+	var exports: ExportSection = props.export_section
+	check(not exports._export_button.visible, "no export button before settings")
+	exports.add_setting()
+	check_eq(rect.export_settings.size(), 1, "+ adds an export setting")
+	await process_frame
+	check(exports._export_button.visible, "export button appears")
+	check_eq(exports.get_export_button_text(), "Export Rectangle 1", "export button names the layer")
+	exports.add_setting()
+	check_eq(rect.export_settings[1]["scale"], "2x", "second setting is 2x")
+	await process_frame
+	check_eq(exports._rows.get_child_count(), 2, "a row per setting")
+	var format_button: DropdownButton = exports._rows.get_child(1).get_node("Format")
+	format_button.option_chosen.emit("SVG")
+	check_eq(rect.export_settings[1]["format"], "SVG", "format menu changes the format")
+	await process_frame
+	var scale_edit: LineEdit = exports._rows.get_child(0).get_node("Scale")
+	scale_edit.text = "3"
+	scale_edit.text_submitted.emit("3")
+	check_eq(rect.export_settings[0]["scale"], "3x", "typed scale is normalized")
+	_key(main, KEY_Z, true)
+	check_eq(rect.export_settings[0]["scale"], "1x", "scale change undoes")
+	exports.remove_setting(1)
+	check_eq(rect.export_settings.size(), 1, "- removes a setting")
+	var requested := []
+	exports.export_requested.connect(func(t): requested.append_array(t))
+	exports.request_export()
+	check_eq(requested.size(), 1, "export button requests the selection")
+	await process_frame
+	check_eq(main._pending_export.size(), 1, "export waits for a save location")
+	main._export_file_dialog.hide()
+	var out_dir := ProjectSettings.globalize_path("user://export_test")
+	DirAccess.make_dir_recursive_absolute(out_dir)
+	var files := DesignExporter.build_files(requested)
+	check_eq(main.write_export(files, out_dir, true), OK, "export writes files")
+	check(FileAccess.file_exists(out_dir.path_join("Rectangle 1.png")), "PNG written to the folder")
+	var single := out_dir.path_join("single")
+	check_eq(main.write_export(files, single, false), OK, "single export writes a file")
+	check(FileAccess.file_exists(single + ".png"), "extension added to a single file")
+	for f in DirAccess.get_files_at(out_dir):
+		DirAccess.remove_absolute(out_dir.path_join(f))
+	DirAccess.remove_absolute(out_dir)
+	check(_key(main, KEY_E, true, true), "Ctrl+Shift+E handled")
+	var dialog: ExportDialog = main._export_dialog
+	await process_frame
+	check(dialog.visible, "export dialog opens")
+	check_eq(dialog.get_checked_targets().size(), 1, "dialog lists layers with settings")
+	dialog.hide()
+	state.clear_selection()
+	await process_frame
+	check_eq(exports.get_export_button_text(), "Export Page 1", "nothing selected exports the page")
 
 	# Save and reopen through the app state.
 	var path := ProjectSettings.globalize_path("user://ui_test.gdesign")

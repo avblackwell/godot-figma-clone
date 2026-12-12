@@ -12,6 +12,7 @@ signal node_removed(id: String)
 signal node_changed(id: String)
 signal order_changed
 signal background_changed
+signal export_settings_changed
 ## The whole document was replaced (new or open).
 signal reset
 ## Emitted after any of the above.
@@ -24,6 +25,8 @@ const DEFAULT_BACKGROUND := Color("#f5f5f5")
 
 var nodes: Array[DesignNode] = []
 var background := DEFAULT_BACKGROUND
+## Export settings for the whole page (used when nothing is selected).
+var export_settings: Array = []
 var _by_id := {}
 
 
@@ -104,6 +107,12 @@ func set_order(order: Array) -> void:
 	changed.emit()
 
 
+func set_export_settings(settings: Array) -> void:
+	export_settings = DesignExporter.normalize_settings(settings)
+	export_settings_changed.emit()
+	changed.emit()
+
+
 func set_background(color: Color) -> void:
 	background = color
 	background_changed.emit()
@@ -153,6 +162,7 @@ func clear() -> void:
 	nodes.clear()
 	_by_id.clear()
 	background = DEFAULT_BACKGROUND
+	export_settings = []
 	reset.emit()
 	changed.emit()
 
@@ -165,6 +175,7 @@ func to_dict() -> Dictionary:
 		"format": FORMAT,
 		"version": FORMAT_VERSION,
 		"background": background.to_html(true),
+		"exports": export_settings.duplicate(true),
 		"nodes": node_dicts,
 	}
 
@@ -197,6 +208,7 @@ func load_dict(data: Variant) -> Error:
 	nodes = new_nodes
 	_by_id = seen
 	background = DesignNode.parse_color(data.get("background", ""), DEFAULT_BACKGROUND)
+	export_settings = DesignExporter.normalize_settings(data.get("exports", []))
 	reset.emit()
 	changed.emit()
 	return OK

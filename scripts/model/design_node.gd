@@ -31,6 +31,9 @@ var stroke_width := 1.0
 var opacity := 1.0
 var visible := true
 var locked := false
+## Export settings shown in the design panel's Export section. Each entry is a
+## dictionary as made by DesignExporter.make_setting().
+var export_settings: Array = []
 
 
 static func create(node_type: String) -> DesignNode:
@@ -141,6 +144,7 @@ func to_dict() -> Dictionary:
 		"opacity": opacity,
 		"visible": visible,
 		"locked": locked,
+		"exports": export_settings.duplicate(true),
 	}
 
 
@@ -174,6 +178,8 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		visible = bool(data["visible"])
 	if data.has("locked"):
 		locked = bool(data["locked"])
+	if data.has("exports"):
+		export_settings = DesignExporter.normalize_settings(data["exports"])
 	if type != TYPE_LINE:
 		size = size.max(Vector2.ZERO)
 

@@ -370,6 +370,46 @@ func set_background(color: Color, before: Color, already_applied := false) -> vo
 	undo_redo.commit_action(not already_applied)
 
 
+# --- Export settings --------------------------------------------------------
+
+## Replaces the export settings of several layers as one undo step.
+func set_export_settings(ids: Array, settings: Array, action := "Change export settings") -> void:
+	set_props(ids, {"exports": DesignExporter.normalize_settings(settings)}, action)
+
+
+func set_page_export_settings(settings: Array, action := "Change export settings") -> void:
+	var before := document.export_settings.duplicate(true)
+	var after := DesignExporter.normalize_settings(settings)
+	if before == after:
+		return
+	undo_redo.create_action(action)
+	undo_redo.add_do_method(document.set_export_settings.bind(after))
+	undo_redo.add_undo_method(document.set_export_settings.bind(before))
+	undo_redo.commit_action()
+
+
+## What the Export section exports: each selected layer, or the page when
+## nothing is selected. Each target uses its own export settings.
+func get_export_targets() -> Array:
+	var nodes := get_selected_nodes()
+	if nodes.is_empty():
+		return [DesignExporter.page_target(document)]
+	return nodes.map(func(n): return DesignExporter.layer_target(n))
+
+
+## Everything in the document that has export settings (for the Export
+## dialog), page first, then layers front to back like the layers panel.
+func get_all_export_targets() -> Array:
+	var out := []
+	if not document.export_settings.is_empty():
+		out.append(DesignExporter.page_target(document))
+	for i in range(document.nodes.size() - 1, -1, -1):
+		var node := document.nodes[i]
+		if not node.export_settings.is_empty():
+			out.append(DesignExporter.layer_target(node))
+	return out
+
+
 # --- Layer order ------------------------------------------------------------
 
 func set_order(new_order: Array, action := "Reorder layers") -> void:

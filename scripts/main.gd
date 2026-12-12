@@ -26,6 +26,10 @@ var _move_menu: PopupMenu
 var _shape_menu: PopupMenu
 var _context_menu: PopupMenu
 var _file_dialog: FileDialog
+var _export_dialog: ExportDialog
+var _export_file_dialog: FileDialog
+## Files waiting for the user to pick where to save them.
+var _pending_export: Array = []
 var _confirm: ConfirmationDialog
 var _error: AcceptDialog
 var _pending_after_confirm := Callable()
@@ -62,6 +66,7 @@ func _define_commands() -> void:
 		"open": ["Open…", cmd | KEY_O],
 		"save": ["Save", cmd | KEY_S],
 		"save_as": ["Save as…", cmd | KEY_MASK_SHIFT | KEY_S],
+		"export": ["Export…", cmd | KEY_MASK_SHIFT | KEY_E],
 		"quit": ["Quit", cmd | KEY_Q],
 		"undo": ["Undo", cmd | KEY_Z],
 		"redo": ["Redo", cmd | KEY_MASK_SHIFT | KEY_Z],
@@ -109,6 +114,8 @@ func run_command(command: String) -> void:
 				_save_to(state.file_path)
 		"save_as":
 			_show_save_dialog()
+		"export":
+			_export_dialog.open(state)
 		"quit":
 			_confirm_discard(func(): get_tree().quit())
 		"undo":
@@ -199,6 +206,8 @@ func handle_shortcut(event: InputEvent) -> bool:
 				command = "save_as" if shift else "save"
 			KEY_O:
 				command = "open"
+			KEY_E:
+				command = "export" if shift else ""
 			KEY_N:
 				command = "new"
 			KEY_Q:
@@ -337,6 +346,7 @@ func _build_ui() -> void:
 	canvas.context_menu_requested.connect(_show_context_menu)
 	layers.setup(state)
 	properties.setup(state)
+	properties.export_section.export_requested.connect(start_export)
 
 	_context_menu = PopupMenu.new()
 	_context_menu.index_pressed.connect(func(i): run_command(_context_menu.get_item_metadata(i)))
@@ -356,7 +366,7 @@ func _build_file_header() -> Control:
 	row.add_child(menu_button)
 	_main_menu = PopupMenu.new()
 	for entry in [
-		["File", ["new", "open", "-", "save", "save_as", "-", "quit"]],
+		["File", ["new", "open", "-", "save", "save_as", "-", "export", "-", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "toggle_ui"]],
 		["Object", ["bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]],
@@ -501,6 +511,17 @@ func _build_dialogs() -> void:
 	_file_dialog.file_selected.connect(_on_file_selected)
 	add_child(_file_dialog)
 
+	_export_dialog = ExportDialog.new()
+	_export_dialog.export_confirmed.connect(start_export)
+	add_child(_export_dialog)
+
+	_export_file_dialog = FileDialog.new()
+	_export_file_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_export_file_dialog.use_native_dialog = true
+	_export_file_dialog.file_selected.connect(func(path): _finish_export(path, false))
+	_export_file_dialog.dir_selected.connect(func(dir): _finish_export(dir, true))
+	add_child(_export_file_dialog)
+
 	_confirm = ConfirmationDialog.new()
 	_confirm.title = "Unsaved changes"
 	_confirm.dialog_text = "You have unsaved changes. Discard them?"
@@ -559,6 +580,53 @@ func _save_to(path: String) -> void:
 	var err := state.save_file(path)
 	if err != OK:
 		_show_error("Could not save %s (%s)." % [path.get_file(), error_string(err)])
+
+
+# --- Export -----------------------------------------------------------------
+
+## Renders `targets` (see DesignExporter) and asks where to save them: a file
+## name for a single file, a folder for several.
+func start_export(targets: Array) -> void:
+	_pending_export = DesignExporter.build_files(targets)
+	if _pending_export.is_empty():
+		return
+	if _pending_export.size() == 1:
+		var file: Dictionary = _pending_export[0]
+		var ext := DesignExporter.extension(file["format"])
+		_export_file_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
+		_export_file_dialog.title = "Export"
+		_export_file_dialog.filters = PackedStringArray(["*.%s ; %s files" % [ext, file["format"]]])
+		_export_file_dialog.current_file = file["file_name"]
+	else:
+		_export_file_dialog.file_mode = FileDialog.FILE_MODE_OPEN_DIR
+		_export_file_dialog.title = "Export %d files to folder" % _pending_export.size()
+		_export_file_dialog.filters = PackedStringArray()
+	_export_file_dialog.popup_centered_ratio(0.6)
+
+
+func _finish_export(path: String, is_dir: bool) -> void:
+	var files := _pending_export
+	_pending_export = []
+	var err := write_export(files, path, is_dir)
+	if err != OK:
+		_show_error("Could not export to %s (%s)." % [path, error_string(err)])
+
+
+## Writes rendered export files. With is_dir, each file keeps its own name
+## inside `path`; otherwise the single file is written to `path`.
+func write_export(files: Array, path: String, is_dir: bool) -> Error:
+	for file in files:
+		var target := path.path_join(file["file_name"]) if is_dir else path
+		if not is_dir and target.get_extension().to_lower() != DesignExporter.extension(file["format"]):
+			target += "." + DesignExporter.extension(file["format"])
+		var f := FileAccess.open(target, FileAccess.WRITE)
+		if f == null:
+			return FileAccess.get_open_error()
+		f.store_buffer(file["data"])
+		f.close()
+		if not is_dir:
+			break
+	return OK
 
 
 func _show_error(message: String) -> void:

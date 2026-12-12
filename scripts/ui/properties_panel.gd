@@ -7,6 +7,8 @@ extends VBoxContainer
 ## one layer or many. Number fields scrub live and commit one undo step.
 
 var state: AppState
+## The Export section at the bottom of the panel (always shown).
+var export_section: ExportSection
 var _title: Label
 var _page_section: VBoxContainer
 var _selection_section: VBoxContainer
@@ -46,6 +48,9 @@ func setup(p_state: AppState) -> void:
 
 	_build_page_section()
 	_build_selection_section()
+	export_section = ExportSection.new()
+	add_child(export_section)
+	export_section.setup(state)
 
 	state.selection_changed.connect(_queue_refresh)
 	state.document.changed.connect(_queue_refresh)
