@@ -13,7 +13,7 @@ signal tool_changed(tool: int)
 ## The file path or the unsaved-changes flag changed.
 signal file_state_changed
 
-enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE }
+enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, TEXT }
 
 const CLIPBOARD_FORMAT := "godot-design-clipboard"
 
@@ -66,7 +66,17 @@ static func map_props(data: Dictionary, from: Rect2, to: Rect2) -> Dictionary:
 	var extent := Vector2(float(data["width"]), float(data["height"]))
 	var new_pos := to.position + (pos - from.position) * factor
 	var new_extent := extent * factor
-	return {"x": new_pos.x, "y": new_pos.y, "width": new_extent.x, "height": new_extent.y}
+	var out := {"x": new_pos.x, "y": new_pos.y, "width": new_extent.x, "height": new_extent.y}
+	if str(data.get("type", "")) == DesignNode.TYPE_TEXT:
+		# Text keeps its font size when its box is resized. Changing the height
+		# fixes the box; changing only the width makes auto width text wrap.
+		var mode := str(data.get("text_resize", DesignNode.RESIZE_AUTO_WIDTH))
+		if not is_equal_approx(new_extent.y, extent.y):
+			mode = DesignNode.RESIZE_FIXED
+		elif not is_equal_approx(new_extent.x, extent.x) and mode == DesignNode.RESIZE_AUTO_WIDTH:
+			mode = DesignNode.RESIZE_AUTO_HEIGHT
+		out["text_resize"] = mode
+	return out
 
 
 ## Union of the bounds described by a snapshot from snapshot().

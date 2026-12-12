@@ -8,6 +8,8 @@ var active := false:
 		active = v
 		queue_redraw()
 var icon_size := 16.0
+## Drawn as one option of a segmented control (white chip when active).
+var segment := false
 
 
 func _init(p_icon := "", p_tooltip := "", p_size := Vector2(32, 32)) -> void:
@@ -23,7 +25,9 @@ func _init(p_icon := "", p_tooltip := "", p_size := Vector2(32, 32)) -> void:
 func _draw() -> void:
 	var r := Rect2(Vector2.ZERO, size)
 	var color := UiTheme.TEXT
-	if active:
+	if active and segment:
+		draw_style_box(UiTheme.bordered(UiTheme.PANEL, UiTheme.BORDER, 4), r)
+	elif active:
 		draw_style_box(UiTheme.box(UiTheme.ACCENT, 6), r)
 		color = Color.WHITE
 	elif is_hovered() or button_pressed:

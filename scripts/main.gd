@@ -20,6 +20,7 @@ var _status_label: Label
 var _zoom_button: Button
 var _move_button: ToolbarButton
 var _shape_button: ToolbarButton
+var _text_button: ToolbarButton
 var _main_menu: PopupMenu
 var _zoom_menu: PopupMenu
 var _move_menu: PopupMenu
@@ -91,11 +92,19 @@ func _define_commands() -> void:
 		"tool_rect": ["Rectangle", KEY_R],
 		"tool_ellipse": ["Ellipse", KEY_O],
 		"tool_line": ["Line", KEY_L],
+		"tool_text": ["Text", KEY_T],
+		"edit_text": ["Edit text", KEY_ENTER],
+		"text_bold": ["Bold", cmd | KEY_B],
+		"text_italic": ["Italic", cmd | KEY_I],
+		"text_bigger": ["Increase font size", cmd | KEY_MASK_SHIFT | KEY_PERIOD],
+		"text_smaller": ["Decrease font size", cmd | KEY_MASK_SHIFT | KEY_COMMA],
 	}
 
 
 func run_command(command: String) -> void:
 	if canvas.is_dragging() and command != "quit":
+		return
+	if canvas.is_editing_text() and _run_text_edit_command(command):
 		return
 	match command:
 		"new":
@@ -172,6 +181,45 @@ func run_command(command: String) -> void:
 			state.set_tool(AppState.Tool.ELLIPSE)
 		"tool_line":
 			state.set_tool(AppState.Tool.LINE)
+		"tool_text":
+			state.set_tool(AppState.Tool.TEXT)
+		"edit_text":
+			var nodes := state.get_selected_nodes()
+			if nodes.size() == 1 and nodes[0].type == DesignNode.TYPE_TEXT:
+				canvas.begin_text_edit(nodes[0].id, true)
+		"text_bold":
+			properties.toggle_bold()
+		"text_italic":
+			properties.toggle_italic()
+		"text_bigger":
+			properties.step_font_size(1)
+		"text_smaller":
+			properties.step_font_size(-1)
+
+
+## Menu commands that act on the text being edited instead of on layers.
+func _run_text_edit_command(command: String) -> bool:
+	var session := canvas.text_session
+	match command:
+		"undo":
+			session.undo()
+		"redo":
+			session.redo()
+		"copy":
+			session.copy()
+		"cut":
+			session.cut()
+		"paste":
+			session.paste()
+		"select_all":
+			session.select_all()
+		"delete":
+			session.delete_forward()
+		"deselect":
+			canvas.end_text_edit()
+		_:
+			return false
+	return true
 
 
 ## Keyboard shortcuts. Called for keys the canvas receives and for keys no
@@ -229,6 +277,14 @@ func handle_shortcut(event: InputEvent) -> bool:
 				command = "toggle_visible" if shift else ""
 			KEY_L:
 				command = "toggle_lock" if shift else ""
+			KEY_B:
+				command = "text_bold"
+			KEY_I:
+				command = "text_italic"
+			KEY_PERIOD, KEY_GREATER:
+				command = "text_bigger" if shift else ""
+			KEY_COMMA, KEY_LESS:
+				command = "text_smaller" if shift else ""
 	else:
 		match k.keycode:
 			KEY_V:
@@ -241,6 +297,10 @@ func handle_shortcut(event: InputEvent) -> bool:
 				command = "tool_ellipse"
 			KEY_L:
 				command = "tool_line"
+			KEY_T:
+				command = "tool_text"
+			KEY_ENTER, KEY_KP_ENTER:
+				command = "edit_text"
 			KEY_DELETE, KEY_BACKSPACE:
 				command = "delete"
 			KEY_ESCAPE:
@@ -263,7 +323,7 @@ func handle_shortcut(event: InputEvent) -> bool:
 				return true
 	if command == "":
 		return false
-	if k.echo and not command in ["undo", "redo", "zoom_in", "zoom_out"]:
+	if k.echo and not command in ["undo", "redo", "zoom_in", "zoom_out", "text_bigger", "text_smaller"]:
 		return true
 	run_command(command)
 	return true
@@ -359,6 +419,7 @@ func _build_file_header() -> Control:
 		["File", ["new", "open", "-", "save", "save_as", "-", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "toggle_ui"]],
+		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_bigger", "text_smaller"]],
 		["Object", ["bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]],
 	]:
 		var sub := _make_menu(entry[1])
@@ -428,6 +489,10 @@ func _build_toolbar() -> PanelContainer:
 	_shape_menu = _make_menu(["tool_rect", "tool_line", "tool_ellipse"])
 	shape_more.add_child(_shape_menu)
 	shape_more.pressed.connect(func(): _popup_above(_shape_menu, _shape_button))
+
+	_text_button = ToolbarButton.new("text", "Text (T)")
+	_text_button.pressed.connect(func(): state.set_tool(AppState.Tool.TEXT))
+	row.add_child(_text_button)
 	return panel
 
 
@@ -479,6 +544,7 @@ func _update_tool_buttons() -> void:
 	_shape_button.icon_name = AppState.node_type_for_tool(shape)
 	_shape_button.tooltip_text = {AppState.Tool.RECT: "Rectangle (R)", AppState.Tool.ELLIPSE: "Ellipse (O)", AppState.Tool.LINE: "Line (L)"}[shape]
 	_shape_button.active = AppState.is_shape_tool(t)
+	_text_button.active = t == AppState.Tool.TEXT
 
 
 func _update_zoom_label() -> void:

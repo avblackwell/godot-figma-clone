@@ -1,6 +1,6 @@
 class_name DesignNode
 extends RefCounted
-## One layer in a design document: a rectangle, ellipse or line.
+## One layer in a design document: a rectangle, ellipse, line or text.
 ##
 ## Holds plain data plus geometry helpers (bounds, outline, hit testing).
 ## Rendering lives in CanvasView and persistence goes through to_dict() and
@@ -9,11 +9,36 @@ extends RefCounted
 ## For rectangles and ellipses `position` is the top-left corner and `size` is
 ## never negative. For lines `position` is the start point and `size` is the
 ## vector from start to end, so it can be negative.
+##
+## Text layers keep their box in `position` and `size`. Auto width text sizes
+## the box to its content, auto height text keeps its width and grows down,
+## and fixed text keeps both. The box is refitted whenever a property that
+## changes the text's layout is applied.
 
 const TYPE_RECT := "rect"
 const TYPE_ELLIPSE := "ellipse"
 const TYPE_LINE := "line"
-const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE]
+const TYPE_TEXT := "text"
+const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_TEXT]
+
+const RESIZE_AUTO_WIDTH := "auto_width"
+const RESIZE_AUTO_HEIGHT := "auto_height"
+const RESIZE_FIXED := "fixed"
+const ALIGN_LEFT := "left"
+const ALIGN_CENTER := "center"
+const ALIGN_RIGHT := "right"
+const ALIGN_JUSTIFY := "justify"
+const ALIGN_TOP := "top"
+const ALIGN_BOTTOM := "bottom"
+const LINE_HEIGHT_AUTO := "auto"
+const LINE_HEIGHT_PX := "px"
+const LINE_HEIGHT_PERCENT := "percent"
+const DEFAULT_FONT_SIZE := 12.0
+const DEFAULT_TEXT_COLOR := Color.BLACK
+## Properties that change how text is laid out (and so the box of auto
+## width and auto height text).
+const TEXT_LAYOUT_KEYS := ["text", "font_family", "font_weight", "font_italic", "font_size",
+	"line_height", "line_height_unit", "letter_spacing", "text_align", "text_resize", "width", "height", "type"]
 
 const DEFAULT_FILL := Color("#d9d9d9")
 const ELLIPSE_SEGMENTS := 96
@@ -32,6 +57,25 @@ var opacity := 1.0
 var visible := true
 var locked := false
 
+# Text layers only.
+var text := ""
+var font_family := FontLibrary.DEFAULT_FAMILY
+var font_weight := 400
+var font_italic := false
+var font_size := DEFAULT_FONT_SIZE
+## Meaning depends on line_height_unit; ignored when it is "auto".
+var line_height := 0.0
+var line_height_unit := LINE_HEIGHT_AUTO
+## Percent of the font size, as in "2%".
+var letter_spacing := 0.0
+var text_align := ALIGN_LEFT
+var text_align_vertical := ALIGN_TOP
+var text_resize := RESIZE_AUTO_WIDTH
+## While true the layer's name follows its text (until it is renamed).
+var auto_name := true
+var _layout: TextLayout
+var _layout_key := ""
+
 
 static func create(node_type: String) -> DesignNode:
 	var node := DesignNode.new()
@@ -42,6 +86,10 @@ static func create(node_type: String) -> DesignNode:
 		node.stroke = Color.BLACK
 		node.stroke_width = 1.0
 		node.size = Vector2(100, 0)
+	elif node_type == TYPE_TEXT:
+		node.fill = DEFAULT_TEXT_COLOR
+		node.size = Vector2.ZERO
+		node.name = "Text"
 	return node
 
 
@@ -57,6 +105,8 @@ static func type_label(node_type: String) -> String:
 			return "Ellipse"
 		TYPE_LINE:
 			return "Line"
+		TYPE_TEXT:
+			return "Text"
 	return "Layer"
 
 
@@ -126,7 +176,7 @@ func hit_test(point: Vector2, tolerance: float) -> bool:
 
 
 func to_dict() -> Dictionary:
-	return {
+	var d := {
 		"id": id,
 		"type": type,
 		"name": name,
@@ -142,6 +192,22 @@ func to_dict() -> Dictionary:
 		"visible": visible,
 		"locked": locked,
 	}
+	if type == TYPE_TEXT:
+		d.merge({
+			"text": text,
+			"font_family": font_family,
+			"font_weight": font_weight,
+			"font_italic": font_italic,
+			"font_size": font_size,
+			"line_height": line_height,
+			"line_height_unit": line_height_unit,
+			"letter_spacing": letter_spacing,
+			"text_align": text_align,
+			"text_align_vertical": text_align_vertical,
+			"text_resize": text_resize,
+			"auto_name": auto_name,
+		})
+	return d
 
 
 ## Applies any subset of the keys produced by to_dict().
@@ -174,8 +240,90 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		visible = bool(data["visible"])
 	if data.has("locked"):
 		locked = bool(data["locked"])
+	if data.has("text"):
+		text = str(data["text"])
+	if data.has("font_family"):
+		font_family = str(data["font_family"])
+	if data.has("font_weight"):
+		font_weight = clampi(int(data["font_weight"]), 100, 900)
+	if data.has("font_italic"):
+		font_italic = bool(data["font_italic"])
+	if data.has("font_size"):
+		font_size = clampf(float(data["font_size"]), 1.0, 10000.0)
+	if data.has("line_height"):
+		line_height = maxf(0.0, float(data["line_height"]))
+	if data.has("line_height_unit"):
+		line_height_unit = _pick(data["line_height_unit"], [LINE_HEIGHT_AUTO, LINE_HEIGHT_PX, LINE_HEIGHT_PERCENT], line_height_unit)
+	if data.has("letter_spacing"):
+		letter_spacing = float(data["letter_spacing"])
+	if data.has("text_align"):
+		text_align = _pick(data["text_align"], [ALIGN_LEFT, ALIGN_CENTER, ALIGN_RIGHT, ALIGN_JUSTIFY], text_align)
+	if data.has("text_align_vertical"):
+		text_align_vertical = _pick(data["text_align_vertical"], [ALIGN_TOP, ALIGN_CENTER, ALIGN_BOTTOM], text_align_vertical)
+	if data.has("text_resize"):
+		text_resize = _pick(data["text_resize"], [RESIZE_AUTO_WIDTH, RESIZE_AUTO_HEIGHT, RESIZE_FIXED], text_resize)
+	if data.has("auto_name"):
+		auto_name = bool(data["auto_name"])
 	if type != TYPE_LINE:
 		size = size.max(Vector2.ZERO)
+	if type == TYPE_TEXT:
+		if auto_name and data.has("text"):
+			name = name_for_text(text)
+		if TEXT_LAYOUT_KEYS.any(func(k): return data.has(k)):
+			fit_text()
+
+
+static func _pick(value: Variant, allowed: Array, fallback: String) -> String:
+	var s := str(value)
+	return s if allowed.has(s) else fallback
+
+
+## Layer name for a text layer that follows its content.
+static func name_for_text(content: String) -> String:
+	var first := content.strip_edges().split("\n")[0].strip_edges()
+	if first == "":
+		return "Text"
+	return first.left(40)
+
+
+## Line layout for a text layer, cached until a property it depends on
+## changes.
+func get_text_layout() -> TextLayout:
+	var key := "%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s" % [text, font_family, font_weight, font_italic, font_size,
+		line_height, line_height_unit, letter_spacing, text_align, text_align_vertical, text_resize,
+		_layout_box_key()]
+	if _layout == null or key != _layout_key:
+		_layout = TextLayout.build(self)
+		_layout_key = key
+	return _layout
+
+
+func _layout_box_key() -> String:
+	match text_resize:
+		RESIZE_AUTO_WIDTH:
+			return ""
+		RESIZE_AUTO_HEIGHT:
+			return str(size.x)
+	return str(size)
+
+
+## Resizes the box of auto width and auto height text to fit its content.
+## Auto width text grows away from its alignment edge: left-aligned text
+## grows to the right, centred text both ways, right-aligned text leftwards.
+func fit_text() -> void:
+	if type != TYPE_TEXT or text_resize == RESIZE_FIXED:
+		return
+	var layout := get_text_layout()
+	if text_resize == RESIZE_AUTO_WIDTH:
+		var new_w := maxf(ceilf(layout.content_size.x * 100.0) / 100.0, 1.0)
+		if size.x > 0.0 and not is_equal_approx(size.x, new_w):
+			match text_align:
+				ALIGN_CENTER:
+					position.x += (size.x - new_w) * 0.5
+				ALIGN_RIGHT:
+					position.x += size.x - new_w
+		size.x = new_w
+	size.y = layout.content_size.y
 
 
 static func from_dict(data: Dictionary) -> DesignNode:

@@ -2,7 +2,8 @@ class_name CanvasView
 extends Control
 ## The infinite canvas. Draws the document and handles navigation (scroll to
 ## pan, Ctrl/Cmd+scroll or pinch to zoom, Space/middle-drag or Hand tool to
-## pan) and the editing tools (select, move, resize, marquee, draw shapes).
+## pan) and the editing tools (select, move, resize, marquee, draw shapes,
+## create and edit text).
 
 signal view_changed
 signal context_menu_requested(screen_position: Vector2)
@@ -20,7 +21,10 @@ const GRID_COLOR := Color(0, 0, 0, 0.07)
 const HANDLE_LINE_START := 100
 const HANDLE_LINE_END := 101
 
-enum Drag { NONE, PAN, MOVE, RESIZE, MARQUEE, CREATE }
+enum Drag { NONE, PAN, MOVE, RESIZE, MARQUEE, CREATE, CREATE_TEXT, TEXT_SELECT }
+
+const CARET_BLINK := 0.53
+const TEXT_SELECTION := Color(0.17, 0.55, 0.95, 0.28)
 
 var state: AppState
 var zoom := 1.0
@@ -44,18 +48,33 @@ var _marquee_rect := Rect2()
 var _hover_id := ""
 var _space_held := false
 var _centered := false
+## The text layer being edited on the canvas, if any.
+var text_session: TextEditSession
+var _caret_on := true
+var _blink: Timer
+var _text_rect := Rect2()
+var _last_double_click := -10000
 
 
 func setup(p_state: AppState) -> void:
 	state = p_state
 	state.document.changed.connect(queue_redraw)
 	state.selection_changed.connect(queue_redraw)
-	state.tool_changed.connect(func(_t): _update_cursor(); queue_redraw())
+	state.tool_changed.connect(func(_t): end_text_edit(); _update_cursor(); queue_redraw())
+	state.selection_changed.connect(_on_selection_changed)
+	state.document.node_removed.connect(func(id):
+		if text_session and text_session.node_id == id:
+			_drop_session())
+	state.document.reset.connect(_drop_session)
 
 
 func _ready() -> void:
 	focus_mode = FOCUS_ALL
 	clip_contents = true
+	_blink = Timer.new()
+	_blink.wait_time = CARET_BLINK
+	_blink.timeout.connect(func(): _caret_on = not _caret_on; queue_redraw())
+	add_child(_blink)
 
 
 func _notification(what: int) -> void:
@@ -168,7 +187,9 @@ func _gui_input(event: InputEvent) -> void:
 		zoom_at(m.position, zoom * m.factor)
 		accept_event()
 	elif event is InputEventKey:
-		if shortcut_handler.is_valid() and shortcut_handler.call(event):
+		if text_session and _text_key(event):
+			accept_event()
+		elif shortcut_handler.is_valid() and shortcut_handler.call(event):
 			accept_event()
 
 
@@ -189,6 +210,8 @@ func _on_mouse_button(mb: InputEventMouseButton) -> void:
 					return
 				if _space_held or state.tool == AppState.Tool.HAND:
 					_begin(Drag.PAN, mb.position)
+				elif text_session and _text_press(mb):
+					return
 				else:
 					_on_left_press(mb)
 			elif _drag != Drag.NONE:
@@ -196,6 +219,7 @@ func _on_mouse_button(mb: InputEventMouseButton) -> void:
 		MOUSE_BUTTON_RIGHT:
 			if mb.pressed and _drag == Drag.NONE:
 				grab_focus()
+				end_text_edit()
 				var hit := state.document.node_at(screen_to_world(mb.position), HIT_TOLERANCE / zoom)
 				if hit and not state.is_selected(hit.id):
 					state.set_selection([hit.id])
@@ -241,6 +265,25 @@ func _on_left_press(mb: InputEventMouseButton) -> void:
 	if AppState.is_shape_tool(state.tool):
 		_begin_create(mb.position)
 		return
+	if state.tool == AppState.Tool.TEXT:
+		var target := state.document.node_at(screen_to_world(mb.position), HIT_TOLERANCE / zoom)
+		if target and target.type == DesignNode.TYPE_TEXT:
+			# The text tool edits existing text where it is clicked.
+			state.set_tool(AppState.Tool.MOVE)
+			begin_text_edit(target.id)
+			text_session.set_caret(_text_index_at(target, mb.position))
+			_begin(Drag.TEXT_SELECT, mb.position)
+		else:
+			_begin(Drag.CREATE_TEXT, mb.position)
+			_text_rect = Rect2(screen_to_world(mb.position).round(), Vector2.ZERO)
+		return
+	if mb.double_click:
+		var dbl := state.document.node_at(screen_to_world(mb.position), HIT_TOLERANCE / zoom)
+		if dbl and dbl.type == DesignNode.TYPE_TEXT and not mb.shift_pressed:
+			begin_text_edit(dbl.id)
+			text_session.set_caret(_text_index_at(dbl, mb.position))
+			_begin(Drag.TEXT_SELECT, mb.position)
+			return
 	var handle := _handle_at(mb.position)
 	if handle != -1:
 		_begin(Drag.RESIZE, mb.position)
@@ -292,6 +335,12 @@ func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 			_drag_marquee(pos)
 		Drag.CREATE:
 			_drag_create(world, mm.shift_pressed, mm.alt_pressed)
+		Drag.CREATE_TEXT:
+			var p := world.round()
+			_text_rect = Rect2(_press_world.round(), p - _press_world.round()).abs()
+		Drag.TEXT_SELECT:
+			if text_session and text_session.get_node():
+				text_session.set_caret(_text_index_at(text_session.get_node(), pos), true)
 	_last_screen = pos
 	queue_redraw()
 
@@ -312,6 +361,8 @@ func _finish_drag() -> void:
 				state.commit_props("Resize", _before, state.snapshot(_before.keys()), true)
 		Drag.CREATE:
 			_finish_create(was_active)
+		Drag.CREATE_TEXT:
+			_finish_create_text(was_active)
 	_before = {}
 	_handle = -1
 	_duplicating = false
@@ -461,7 +512,7 @@ func _single_line_selected() -> DesignNode:
 
 
 func _handle_at(screen: Vector2) -> int:
-	if state == null or state.tool != AppState.Tool.MOVE:
+	if state == null or state.tool != AppState.Tool.MOVE or text_session:
 		return -1
 	var ids := state.get_editable_ids()
 	if ids.is_empty():
@@ -558,11 +609,126 @@ func _finish_create(was_dragged: bool) -> void:
 	state.set_tool(AppState.Tool.MOVE)
 
 
+# --- Text -------------------------------------------------------------------
+
+func is_editing_text() -> bool:
+	return text_session != null
+
+
+## Starts editing a text layer on the canvas.
+func begin_text_edit(id: String, select_all := false, new_layer := false) -> void:
+	var node := state.document.get_node_by_id(id)
+	if node == null or node.type != DesignNode.TYPE_TEXT or node.locked:
+		return
+	end_text_edit()
+	state.set_selection([id])
+	text_session = TextEditSession.new(state, id, new_layer)
+	text_session.changed.connect(_on_text_session_changed)
+	if select_all:
+		text_session.select_all()
+	else:
+		text_session.set_caret(node.text.length())
+	grab_focus()
+	_on_text_session_changed()
+
+
+## Leaves text editing and records the edit. Safe to call at any time.
+func end_text_edit() -> void:
+	if text_session == null:
+		return
+	var session := text_session
+	text_session = null
+	_blink.stop()
+	session.finish()
+	if state.document.has_node_id(session.node_id):
+		state.set_selection([session.node_id])
+	_update_cursor()
+	queue_redraw()
+
+
+## The edited layer went away (undo, new document): drop the session.
+func _drop_session() -> void:
+	if text_session:
+		text_session = null
+		_blink.stop()
+		queue_redraw()
+
+
+func _on_selection_changed() -> void:
+	if text_session and state.selection != [text_session.node_id]:
+		end_text_edit()
+	queue_redraw()
+
+
+func _on_text_session_changed() -> void:
+	_caret_on = true
+	if is_inside_tree():
+		_blink.start()
+	queue_redraw()
+
+
+func _text_key(k: InputEventKey) -> bool:
+	if text_session.handle_key(k):
+		return true
+	if k.pressed and (k.keycode == KEY_ESCAPE or k.keycode == KEY_ENTER or k.keycode == KEY_KP_ENTER):
+		end_text_edit()
+		return true
+	return false
+
+
+func _text_index_at(node: DesignNode, screen: Vector2) -> int:
+	return node.get_text_layout().index_at(screen_to_world(screen) - node.position)
+
+
+func _over_edited_text(screen: Vector2) -> bool:
+	var node := text_session.get_node()
+	return node != null and node.get_bounds().grow(HIT_TOLERANCE / zoom).has_point(screen_to_world(screen))
+
+
+## A press while editing: inside the text it moves the caret or selects
+## (double-click selects a word, triple-click everything); outside it ends
+## editing and is handled like any other press.
+func _text_press(mb: InputEventMouseButton) -> bool:
+	var node := text_session.get_node()
+	if node and _over_edited_text(mb.position):
+		var index := _text_index_at(node, mb.position)
+		var now := Time.get_ticks_msec()
+		if mb.double_click:
+			text_session.select_word_at(index)
+			_last_double_click = now
+		elif now - _last_double_click < 450:
+			text_session.select_all()
+			_last_double_click = -10000
+		else:
+			text_session.set_caret(index, mb.shift_pressed)
+			_begin(Drag.TEXT_SELECT, mb.position)
+		return true
+	end_text_edit()
+	return false
+
+
+func _finish_create_text(was_dragged: bool) -> void:
+	var node := DesignNode.create(DesignNode.TYPE_TEXT)
+	if was_dragged and _text_rect.size.x >= 1.0 and _text_rect.size.y >= 1.0:
+		# Dragging draws a fixed-size text box.
+		node.apply_dict({"x": _text_rect.position.x, "y": _text_rect.position.y,
+			"text_resize": DesignNode.RESIZE_FIXED, "width": _text_rect.size.x, "height": _text_rect.size.y})
+	else:
+		# A click starts auto width text with the first line centred on the pointer.
+		node.apply_dict({"text": ""})
+		var p := _text_rect.position - Vector2(0, roundf(node.size.y * 0.5))
+		node.apply_dict({"x": p.x, "y": p.y})
+	_text_rect = Rect2()
+	state.document.add_node(node)
+	state.set_tool(AppState.Tool.MOVE)
+	begin_text_edit(node.id, false, true)
+
+
 # --- Hover and cursor -------------------------------------------------------
 
 func _update_hover(pos: Vector2) -> void:
 	var id := ""
-	if state.tool == AppState.Tool.MOVE and not _space_held:
+	if state.tool == AppState.Tool.MOVE and not _space_held and text_session == null:
 		var node := state.document.node_at(screen_to_world(pos), HIT_TOLERANCE / zoom)
 		if node:
 			id = node.id
@@ -580,6 +746,10 @@ func _update_cursor(pos := Vector2(-1, -1)) -> void:
 		shape = CURSOR_DRAG
 	elif state and AppState.is_shape_tool(state.tool):
 		shape = CURSOR_CROSS
+	elif state and state.tool == AppState.Tool.TEXT:
+		shape = CURSOR_IBEAM
+	elif text_session and (_drag == Drag.TEXT_SELECT or _over_edited_text(pos)):
+		shape = CURSOR_IBEAM
 	else:
 		var h := _handle if _drag == Drag.RESIZE else (_handle_at(pos) if _drag == Drag.NONE else -1)
 		match h:
@@ -625,6 +795,9 @@ func _draw_pixel_grid() -> void:
 
 func _draw_node(node: DesignNode) -> void:
 	var alpha := clampf(node.opacity, 0.0, 1.0)
+	if node.type == DesignNode.TYPE_TEXT:
+		_draw_text(node, alpha)
+		return
 	var has_stroke := node.stroke.a > 0.0 and node.stroke_width > 0.0
 	if node.type == DesignNode.TYPE_LINE:
 		if has_stroke:
@@ -647,6 +820,40 @@ func _draw_node(node: DesignNode) -> void:
 		draw_polyline(_closed(pts), _fade(node.stroke, alpha), node.stroke_width, true)
 
 
+## Text is drawn in screen space at a font size close to its size on screen
+## (FontLibrary.render_size), with a small scale making up the rest, so it is
+## sharp at any zoom while glyphs land exactly where the layout puts them.
+func _draw_text(node: DesignNode, alpha: float) -> void:
+	var color := _fade(node.fill, alpha)
+	if color.a <= 0.0 or node.text == "":
+		return
+	var layout := node.get_text_layout()
+	var screen_size := node.font_size * zoom
+	if screen_size < 0.5:
+		return
+	var raster := FontLibrary.render_size(screen_size)
+	# Document units -> drawing units: one doc unit is `zoom` screen pixels,
+	# and drawing units are screen pixels divided by `correction`.
+	var correction := screen_size / raster
+	var k := zoom / correction
+	draw_set_transform(world_to_screen(node.position), 0.0, Vector2(correction, correction))
+	for line in layout.lines:
+		var t: String = line["text"]
+		if t.strip_edges() == "":
+			continue
+		var origin := Vector2(float(line["x"]), float(line["baseline"])) * k
+		var carets: PackedFloat32Array = line["carets"]
+		var per_char: bool = layout.letter_spacing != 0.0 or line["justify"] or t.contains("\t")
+		if not per_char:
+			draw_string(layout.font, origin, t, HORIZONTAL_ALIGNMENT_LEFT, -1, raster, color)
+			continue
+		for i in t.length():
+			var c := t[i]
+			if c != " " and c != "\t":
+				draw_char(layout.font, origin + Vector2(carets[i] * k, 0.0), c, raster, color)
+	draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
+
+
 static func _fade(c: Color, alpha: float) -> Color:
 	return Color(c.r, c.g, c.b, c.a * alpha)
 
@@ -658,6 +865,11 @@ static func _closed(pts: PackedVector2Array) -> PackedVector2Array:
 
 
 func _draw_overlay() -> void:
+	if _drag == Drag.CREATE_TEXT and _drag_active:
+		draw_rect(_bounds_to_screen(_text_rect), ACCENT, false, 1.0)
+	if text_session:
+		_draw_text_session()
+		return
 	if _hover_id != "" and _drag == Drag.NONE and not state.is_selected(_hover_id):
 		var hovered := state.document.get_node_by_id(_hover_id)
 		if hovered and hovered.visible:
@@ -688,6 +900,25 @@ func _draw_overlay() -> void:
 	if _drag == Drag.MARQUEE and _drag_active:
 		draw_rect(_marquee_rect, Color(ACCENT, 0.08))
 		draw_rect(_marquee_rect, ACCENT, false, 1.0)
+
+
+func _draw_text_session() -> void:
+	var node := text_session.get_node()
+	if node == null:
+		return
+	var layout := node.get_text_layout()
+	var r := _bounds_to_screen(node.get_bounds())
+	if r.size.x < 2.0:
+		r = r.grow_individual(0, 0, 2.0 - r.size.x, 0)
+	draw_rect(r, ACCENT, false, 1.0)
+	for rect in layout.selection_rects(text_session.caret, text_session.anchor):
+		var sr := Rect2(world_to_screen(node.position + rect.position), rect.size * zoom)
+		draw_rect(sr, TEXT_SELECTION)
+	if _caret_on and not text_session.has_selection():
+		var c := layout.caret_rect(text_session.caret)
+		var top := world_to_screen(node.position + c.position)
+		var caret_color := Color(node.fill, 1.0) if node.fill.a > 0.0 else UiTheme.TEXT
+		draw_rect(Rect2(Vector2(roundf(top.x), top.y), Vector2(1.0, maxf(c.size.y * zoom, 4.0))), caret_color)
 
 
 func _draw_outline(node: DesignNode, color: Color, width: float) -> void:

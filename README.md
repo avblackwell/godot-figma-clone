@@ -15,6 +15,8 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 - **Shapes:** rectangles (with corner radius), ellipses and lines. Drag to draw, click to place a default size, Shift to constrain, Alt to draw from the centre. The tool returns to Move after drawing.
 - **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label.
 - **Move and resize:** drag to move (Shift locks the axis, Alt-drag duplicates), corner and edge handles to resize one or many layers (Shift keeps proportions, Alt resizes from the centre), line end points with 45° snapping, arrow-key nudges (Shift for 10 px).
+- **Text:** the Text tool (T) makes auto width text with a click or a fixed-size box with a drag. Double-click a text layer (or press Enter) to edit it on the canvas, with caret, mouse and keyboard selection, word jumps, clipboard and its own undo while typing; Escape or a click outside finishes, and text left empty is removed. Auto width text grows as you type, auto height text wraps at its width, and fixed boxes keep their size. Dragging a text layer's side switches it to auto height and dragging its height fixes the box, as in other design tools. Text layers are named after their content until renamed.
+- **Typography:** font family (Inter is bundled, plus any installed font, with search), style (Thin to Black, with italics), size, line height (Auto, px or %), letter spacing, horizontal alignment including justify, vertical alignment, and auto width / auto height / fixed resizing in the Layout section. Text is drawn sharp at every zoom level.
 - **Layers panel:** frontmost first, rename by double-click, drag to reorder, hover to show and toggle visibility and lock.
 - **Design panel:** X, Y, W and H for one layer or a whole selection, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
@@ -28,6 +30,9 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | --- | --- |
 | Move / Hand tool | V / H |
 | Rectangle / Ellipse / Line | R / O / L |
+| Text tool / edit selected text | T / Enter |
+| Bold / Italic | Ctrl + B / Ctrl + I |
+| Font size up / down | Ctrl + Shift + . / Ctrl + Shift + , |
 | Pan | Space + drag, middle-drag, scroll |
 | Zoom | Ctrl + scroll, pinch, Ctrl + = / Ctrl + - |
 | Zoom to 100% / fit / selection | Shift + 0 / Shift + 1 / Shift + 2 |
@@ -44,8 +49,11 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 ## Project layout
 
 ```
-scripts/model/      DesignNode (a layer) and DesignDocument (ordered layers, file format)
-scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state
+scripts/model/      DesignNode (a layer), DesignDocument (ordered layers, file format),
+                    TextLayout (line wrapping, carets) and FontLibrary (fonts)
+scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state;
+                    TextEditSession: editing a text layer on the canvas
+assets/fonts/       Inter, bundled under the SIL Open Font License
 scripts/ui/         CanvasView, LayersPanel, PropertiesPanel, NumberField, theme and icons
 scripts/main.gd     Window layout, menus, shortcuts, dialogs
 tests/run_tests.gd  Headless tests (model, undo, and a scripted UI session)
@@ -65,4 +73,4 @@ The same commands run in GitHub Actions on every pull request.
 
 ## Not built yet
 
-Frames and groups, rotation, vector path editing and boolean operations, text, images, components, export, and real-time collaboration.
+Frames and groups, rotation, vector path editing and boolean operations, mixed styles inside one text layer, text decoration and case, images, components, export, and real-time collaboration.

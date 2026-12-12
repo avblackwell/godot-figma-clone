@@ -23,7 +23,11 @@ func _run() -> void:
 	_test("layer ordering commands", _test_ordering)
 	_test("clipboard and duplicate", _test_clipboard)
 	_test("bounds mapping", _test_map_props)
+	_test("text layout and sizing", _test_text_layout)
+	_test("text serialization and undo", _test_text_model)
+	_test("text editing session", _test_text_session)
 	await _test_ui()
+	await _test_text_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
 
@@ -230,6 +234,158 @@ func _test_map_props() -> void:
 	check_eq(Vector2(m["width"], m["height"]), Vector2(100, 25), "size scaled")
 
 
+func _text(content: String, props := {}) -> DesignNode:
+	var n := DesignNode.create(DesignNode.TYPE_TEXT)
+	var d := {"text": content}
+	d.merge(props, true)
+	n.apply_dict(d)
+	return n
+
+
+func _test_text_layout() -> void:
+	var t := _text("Hello")
+	check_eq(t.text_resize, DesignNode.RESIZE_AUTO_WIDTH, "new text is auto width")
+	check_eq(t.name, "Hello", "name follows the text")
+	check_eq(t.font_family, "Inter", "default font is Inter")
+	var w := t.size.x
+	check(w > 10.0 and w < 60.0, "auto width fits the text (%s)" % w)
+	check(t.size.y > 12.0 and t.size.y < 18.0, "auto line height is about 1.2x the size (%s)" % t.size.y)
+	t.apply_dict({"text": "Hello world"})
+	check(t.size.x > w, "auto width grows with the text")
+	t.apply_dict({"font_size": 24.0})
+	var big := t.size
+	t.apply_dict({"font_weight": 700})
+	check(t.size.x > big.x, "bold text is wider")
+	t.apply_dict({"text": "Hello\nworld"})
+	check_eq(t.get_text_layout().lines.size(), 2, "line breaks start new lines")
+	check(is_equal_approx(t.size.y, big.y * 2.0), "two lines are twice as tall")
+	t.apply_dict({"line_height": 40.0, "line_height_unit": "px"})
+	check_eq(t.size.y, 80.0, "pixel line height")
+	t.apply_dict({"line_height": 200.0, "line_height_unit": "percent"})
+	check_eq(t.size.y, 96.0, "percent line height")
+
+	# Auto height wraps at the box width and grows down.
+	var p := _text("one two three four five six", {"text_resize": "auto_height", "width": 60.0})
+	check_eq(p.size.x, 60.0, "auto height keeps its width")
+	var layout := p.get_text_layout()
+	check(layout.lines.size() >= 3, "text wraps into several lines (%d)" % layout.lines.size())
+	for line in layout.lines:
+		check(float(line["width"]) <= 60.0, "wrapped line fits: '%s'" % line["text"])
+	check(is_equal_approx(p.size.y, layout.line_height * layout.lines.size()), "auto height fits the lines")
+	var joined := ""
+	for line in layout.lines:
+		joined += line["text"]
+	check_eq(joined, p.text, "wrapping keeps every character")
+	var long_word := _text("abcdefghijklmnopqrstuvwxyz", {"text_resize": "auto_height", "width": 40.0})
+	check(long_word.get_text_layout().lines.size() > 1, "a word wider than the box breaks")
+
+	# Fixed boxes keep their size; vertical alignment moves the text.
+	var f := _text("Hi", {"text_resize": "fixed", "width": 200.0, "height": 100.0, "text_align_vertical": "bottom"})
+	check_eq(f.size, Vector2(200, 100), "fixed text keeps its box")
+	var fl := f.get_text_layout()
+	check(is_equal_approx(fl.offset_y + fl.content_size.y, 100.0), "bottom alignment")
+	f.apply_dict({"text_align": "right"})
+	check(is_equal_approx(float(f.get_text_layout().lines[0]["x"]) + float(f.get_text_layout().lines[0]["width"]), 200.0), "right alignment")
+	var j := _text("aa bb cc dd ee ff gg hh", {"text_resize": "fixed", "width": 80.0, "height": 100.0, "text_align": "justify"})
+	var first_line: Dictionary = j.get_text_layout().lines[0]
+	check(is_equal_approx(float(first_line["width"]), 80.0), "justified lines fill the box")
+
+	# Centred auto width text grows both ways.
+	var c := _text("Mid", {"text_align": "center", "x": 100.0})
+	var center := c.get_bounds().get_center().x
+	c.apply_dict({"text": "Middle text"})
+	check(absf(c.get_bounds().get_center().x - center) < 0.01, "centred text keeps its centre")
+
+	# Caret mapping.
+	var h := _text("ab\ncd")
+	var hl := h.get_text_layout()
+	check_eq(hl.index_at(Vector2(-5, 1)), 0, "click left of the first line")
+	check_eq(hl.index_at(Vector2(500, hl.line_height * 1.5)), 5, "click right of the second line")
+	check(hl.caret_rect(3).position.y > hl.caret_rect(0).position.y, "caret moves down a line")
+	check_eq(hl.selection_rects(1, 4).size(), 2, "selection spans two lines")
+
+
+func _test_text_model() -> void:
+	var t := _text("Title", {"font_family": "Inter", "font_weight": 600, "font_italic": true, "font_size": 32.0,
+		"letter_spacing": -2.0, "text_align": "center", "line_height": 120.0, "line_height_unit": "percent"})
+	var copy := DesignNode.from_dict(t.to_dict())
+	check_eq(copy.to_dict(), t.to_dict(), "text round trip keeps every property")
+	check(DesignNode.from_dict({"type": "text", "text_align": "diagonal"}).text_align == "left", "bad values fall back")
+	var r := _rect(0, 0, 1, 1)
+	check(not r.to_dict().has("text"), "shapes do not store text properties")
+
+	var doc := DesignDocument.new()
+	doc.add_node(t)
+	var path := "user://text_test.gdesign"
+	doc.save_to_file(path)
+	var loaded := DesignDocument.new()
+	check_eq(loaded.load_from_file(path), OK, "text document loads")
+	check_eq(loaded.to_dict(), doc.to_dict(), "text survives save and load")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+	var s := _state()
+	var n := _text("Undo me")
+	s.add_new_nodes([n], "Add")
+	n = s.document.get_node_by_id(n.id)
+	var w := n.size.x
+	s.set_props([n.id], {"font_size": 48.0}, "Size")
+	check(n.size.x > w, "bigger font widens auto width text")
+	s.undo_redo.undo()
+	check(is_equal_approx(n.size.x, w), "undo restores the width")
+	s.set_props([n.id], {"auto_name": false, "name": "Heading"}, "Rename")
+	s.set_props([n.id], {"text": "Changed"}, "Edit")
+	check_eq(n.name, "Heading", "renamed text keeps its name")
+
+	# Resizing: width only wraps, height fixes the box.
+	var m := AppState.map_props(n.to_dict(), n.get_bounds(), Rect2(n.position, Vector2(30, n.size.y)))
+	check_eq(m["text_resize"], "auto_height", "dragging the width makes auto height")
+	m = AppState.map_props(n.to_dict(), n.get_bounds(), Rect2(n.position, n.size * 2.0))
+	check_eq(m["text_resize"], "fixed", "dragging the height makes a fixed box")
+	s.free()
+
+
+func _test_text_session() -> void:
+	var s := _state()
+	var n := _text("hello world")
+	s.add_new_nodes([n], "Add")
+	n = s.document.get_node_by_id(n.id)
+	var session := TextEditSession.new(s, n.id, false)
+	session.set_caret(5)
+	session.insert(",")
+	check_eq(n.text, "hello, world", "insert at caret")
+	session.move_horizontal(1, true, false)
+	check_eq(session.caret, 12, "word jump goes to the word end")
+	session.backspace(true)
+	check_eq(n.text, "hello, ", "word backspace")
+	session.undo()
+	check_eq(n.text, "hello, world", "session undo")
+	session.redo()
+	check_eq(n.text, "hello, ", "session redo")
+	session.undo()
+	session.select_word_at(8)
+	check_eq(session.get_selected_text(), "world", "select word")
+	session.insert("there")
+	check_eq(n.text, "hello, there", "typing replaces the selection")
+	session.select_all()
+	session.insert("A\nB")
+	session.move_vertical(-1, false)
+	check_eq(session.caret, 1, "up arrow moves to the line above")
+	session.finish()
+	check_eq(n.text, "A\nB", "finished text kept")
+	s.undo_redo.undo()
+	check_eq(s.document.get_node_by_id(n.id).text, "hello world", "one undo step for the whole edit")
+	s.undo_redo.redo()
+	check_eq(s.document.get_node_by_id(n.id).text, "A\nB", "redo the edit")
+	var empty := TextEditSession.new(s, n.id, false)
+	empty.select_all()
+	empty.backspace()
+	empty.finish()
+	check(not s.document.has_node_id(n.id), "emptied text is deleted")
+	s.undo_redo.undo()
+	check_eq(s.document.get_node_by_id(n.id).text, "A\nB", "undo brings the text back")
+	s.free()
+
+
 # --- UI smoke test ----------------------------------------------------------
 
 func _mouse(canvas: Control, pos: Vector2, pressed: bool, shift := false) -> void:
@@ -256,6 +412,28 @@ func _drag(canvas: Control, from: Vector2, to: Vector2, shift := false) -> void:
 	_move(canvas, from.lerp(to, 0.5), shift)
 	_move(canvas, to, shift)
 	_mouse(canvas, to, false, shift)
+
+
+func _type(canvas: Control, s: String) -> void:
+	for c in s:
+		var ev := InputEventKey.new()
+		ev.pressed = true
+		if c == "\n":
+			ev.keycode = KEY_ENTER
+		else:
+			ev.keycode = OS.find_keycode_from_string(c.to_upper()) if c != " " else KEY_SPACE
+			ev.unicode = c.unicode_at(0)
+		canvas._gui_input(ev)
+
+
+func _canvas_key(canvas: Control, keycode: Key, ctrl := false, shift := false) -> void:
+	var ev := InputEventKey.new()
+	ev.keycode = keycode
+	ev.pressed = true
+	ev.ctrl_pressed = ctrl
+	ev.command_or_control_autoremap = ctrl
+	ev.shift_pressed = shift
+	canvas._gui_input(ev)
 
 
 func _key(main: Node, keycode: Key, ctrl := false, shift := false) -> bool:
@@ -375,6 +553,126 @@ func _test_ui() -> void:
 	check(world_before.distance_to(canvas.screen_to_world(Vector2(10, 10))) < 0.001, "zoom keeps the point under the cursor")
 	_key(main, KEY_1, false, true)
 	check(canvas.zoom > 0.0, "shift+1 zooms to fit")
+	await process_frame
+	main.queue_free()
+	await process_frame
+
+
+func _test_text_ui() -> void:
+	_current = "text UI"
+	print("• text UI")
+	var main: Control = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	await process_frame
+	var canvas: CanvasView = main.canvas
+	var state: AppState = main.state
+	var origin := canvas.world_to_screen(Vector2.ZERO)
+
+	# T, click, type: an auto width layer named after its text.
+	check(_key(main, KEY_T), "T selects the text tool")
+	check_eq(state.tool, AppState.Tool.TEXT, "text tool active")
+	_mouse(canvas, origin + Vector2(10, 10), true)
+	_mouse(canvas, origin + Vector2(10, 10), false)
+	check(canvas.is_editing_text(), "click starts editing")
+	check_eq(state.document.get_node_count(), 1, "a text layer exists while editing")
+	_type(canvas, "Hello")
+	var t: DesignNode = state.document.nodes[0]
+	check_eq(t.text, "Hello", "typing goes into the layer")
+	check_eq(state.tool, AppState.Tool.MOVE, "typing never triggers tool shortcuts")
+	_canvas_key(canvas, KEY_ESCAPE)
+	check(not canvas.is_editing_text(), "Escape ends editing")
+	check_eq(state.selection, [t.id], "the text stays selected")
+	check_eq(t.name, "Hello", "layer named after its text")
+	check_eq(t.text_resize, "auto_width", "click makes auto width text")
+	_key(main, KEY_Z, true)
+	check_eq(state.document.get_node_count(), 0, "one undo removes the new text")
+	_key(main, KEY_Z, true, true)
+	check_eq(state.document.get_node_count(), 1, "redo brings it back")
+	t = state.document.nodes[0]
+
+	# Clicking with the text tool and leaving it empty leaves nothing behind.
+	_key(main, KEY_T)
+	_mouse(canvas, origin + Vector2(300, 300), true)
+	_mouse(canvas, origin + Vector2(300, 300), false)
+	_canvas_key(canvas, KEY_ESCAPE)
+	check_eq(state.document.get_node_count(), 1, "empty text is discarded")
+
+	# Dragging makes a fixed box that wraps.
+	_key(main, KEY_T)
+	_drag(canvas, origin + Vector2(0, 100), origin + Vector2(60, 200))
+	check(canvas.is_editing_text(), "drag starts editing")
+	_type(canvas, "wrap these words please")
+	var box: DesignNode = state.document.nodes[1]
+	check_eq(box.text_resize, "fixed", "drag makes a fixed box")
+	check_eq(box.get_bounds(), Rect2(0, 100, 60, 100), "box keeps the dragged size")
+	check(box.get_text_layout().lines.size() > 1, "text wraps inside the box")
+	# Clicking outside ends editing.
+	_mouse(canvas, origin + Vector2(500, -200), true)
+	_mouse(canvas, origin + Vector2(500, -200), false)
+	check(not canvas.is_editing_text(), "clicking outside ends editing")
+
+	# Double-click edits, typing over a selection, Enter re-enters with all selected.
+	var at := canvas.world_to_screen(t.get_bounds().get_center())
+	_mouse(canvas, at, true)
+	_mouse(canvas, at, false)
+	var dbl := InputEventMouseButton.new()
+	dbl.button_index = MOUSE_BUTTON_LEFT
+	dbl.pressed = true
+	dbl.double_click = true
+	dbl.position = at
+	canvas._gui_input(dbl)
+	_mouse(canvas, at, false)
+	check(canvas.is_editing_text(), "double-click edits text")
+	_canvas_key(canvas, KEY_A, true)
+	_type(canvas, "Hi there")
+	check_eq(t.text, "Hi there", "select all and type replaces")
+	_canvas_key(canvas, KEY_Z, true)
+	check_eq(t.text, "Hello", "Ctrl+Z undoes typing while editing")
+	_canvas_key(canvas, KEY_Z, true, true)
+	_canvas_key(canvas, KEY_ESCAPE)
+	check_eq(t.text, "Hi there", "edit kept")
+	_key(main, KEY_ENTER)
+	check(canvas.is_editing_text(), "Enter edits the selected text")
+	check_eq(canvas.text_session.get_selected_text(), "Hi there", "Enter selects all the text")
+	_canvas_key(canvas, KEY_ESCAPE)
+
+	# Design panel typography.
+	state.set_selection([t.id])
+	await process_frame
+	var props: PropertiesPanel = main.properties
+	check(props._typography_box.get_parent().visible, "typography section shows for text")
+	check_eq(props._family_button.text, "Inter", "font family shown")
+	check_eq(props._style_button.text, "Regular", "font style shown")
+	check_eq(props._line_height_field.text, "Auto", "line height shows Auto")
+	var w := t.size.x
+	var fs: NumberField = props._fields["font_size"]
+	fs.text = "24"
+	fs._commit_text()
+	check_eq(t.font_size, 24.0, "font size field")
+	check(t.size.x > w, "auto width follows the font size")
+	props._line_height_field.text = "150%"
+	props._line_height_field._commit_text()
+	check_eq([t.line_height, t.line_height_unit], [150.0, "percent"], "line height in percent")
+	props._line_height_field.text = "auto"
+	props._line_height_field._commit_text()
+	check_eq(t.line_height_unit, "auto", "line height back to auto")
+	props._segments["text_align"]["center"].pressed.emit()
+	check_eq(t.text_align, "center", "alignment buttons")
+	props._segments["text_resize"]["fixed"].pressed.emit()
+	check_eq(t.text_resize, "fixed", "resizing buttons")
+	_key(main, KEY_B, true)
+	check_eq(t.font_weight, 700, "Ctrl+B makes text bold")
+	await process_frame
+	check_eq(props._style_button.text, "Bold", "font style follows")
+	props._font_picker.family_chosen.emit("DejaVu Sans")
+	check_eq(t.font_family, "DejaVu Sans", "font picker sets the family")
+
+	# Side handles change the width and switch auto width to auto height.
+	props._segments["text_resize"]["auto_width"].pressed.emit()
+	var right := canvas.world_to_screen(Vector2(t.get_bounds().end.x, t.get_bounds().get_center().y))
+	_drag(canvas, right, right + Vector2(-20, 0))
+	check_eq(t.text_resize, "auto_height", "dragging the side makes auto height")
 	await process_frame
 	main.queue_free()
 	await process_frame
