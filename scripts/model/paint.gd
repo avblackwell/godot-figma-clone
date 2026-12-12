@@ -13,7 +13,11 @@ extends RefCounted
 ##    "visible": true, "blend": "normal"}
 ##   {"type": "image", "image": "<hash in the document's image store>",
 ##    "mode": "fill" | "fit" | "crop" | "tile", "rotation": 0, "scale": 1.0,
-##    "crop": [x, y, w, h], "opacity": 1.0, "visible": true, "blend": "normal"}
+##    "crop": [x, y, w, h], "filters": {"exposure": 0.2, ...}, "opacity": 1.0,
+##    "visible": true, "blend": "normal"}
+##
+## An image's "filters" are its adjustments (see ImagePaint.ADJUSTMENTS), each
+## -1..1; the key is left out when none is set.
 ##
 ## Gradient handles are in the layer's unit square (0..1 across its box):
 ## handle 0 is the start (or centre), handle 1 the end of the main axis and
@@ -133,6 +137,11 @@ static func is_image(paint: Dictionary) -> bool:
 	return paint.get("type", "") == IMAGE
 
 
+## The adjustments of an image paint, cleaned ({} when there are none).
+static func get_filters(paint: Dictionary) -> Dictionary:
+	return ImagePaint.normalize_filters(paint.get("filters", {}))
+
+
 static func get_crop(paint: Dictionary) -> Rect2:
 	var c: Variant = paint.get("crop", [0, 0, 1, 1])
 	if c is Array and c.size() == 4:
@@ -233,6 +242,9 @@ static func normalize(raw: Variant) -> Dictionary:
 		out["rotation"] = posmod(snappedi(int(raw.get("rotation", 0)), 90), 360)
 		out["scale"] = maxf(ImagePaint.MIN_TILE_SCALE, float(raw.get("scale", 1.0)))
 		out["crop"] = [crop.position.x, crop.position.y, crop.size.x, crop.size.y]
+		var filters := ImagePaint.normalize_filters(raw.get("filters", {}))
+		if not filters.is_empty():
+			out["filters"] = filters
 		return out
 	var stops := []
 	var raw_stops: Variant = raw.get("stops", [])
