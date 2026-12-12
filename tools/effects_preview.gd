@@ -46,9 +46,16 @@ func _run() -> void:
 		_fx(DesignEffect.DROP_SHADOW, {"y": 20, "blur": 40, "spread": -10, "color": "#00000066"}),
 		_fx(DesignEffect.DROP_SHADOW, {"y": 1, "blur": 2, "color": "#00000040"}),
 	], 20))
+	var frame := _shape(DesignNode.TYPE_FRAME, 300, -200, 150, 150, Color("#ffffff"), [_fx(DesignEffect.DROP_SHADOW, {"y": 6, "blur": 16, "color": "#0000004d"})], 8)
+	nodes.append(frame)
+	var child := _shape(DesignNode.TYPE_ELLIPSE, 330, -170, 140, 60, Color("#ff6b6b"), [])
+	child.parent_id = frame.id
+	nodes.append(child)
+	nodes.append(_shape(DesignNode.TYPE_RECT, 300, 30, 150, 110, Color(0.36, 0.42, 1.0, 0.25), [_fx(DesignEffect.DROP_SHADOW, {"y": 10, "blur": 10, "color": "#000000aa"})], 8))
 	for i in nodes.size():
 		nodes[i].name = "Layer %d" % (i + 1)
 	nodes[nodes.size() - 1].name = "Card"
+	nodes[0].rotation = 15.0
 	state.add_new_nodes(nodes, "Sample")
 	state.set_selection([])
 	var canvas: CanvasView = main.active().canvas

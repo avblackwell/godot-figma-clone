@@ -126,7 +126,8 @@ static func active(effects: Array) -> Array:
 
 ## How far the effects reach past the layer's own bounds, as a Rect2 in the
 ## layer's coordinates relative to `bounds`: the area the effects can touch.
-static func visual_bounds(effects: Array, bounds: Rect2) -> Rect2:
+## `turn` maps shadow offsets to the page (the layer's rotation and flips).
+static func visual_bounds(effects: Array, bounds: Rect2, turn := Transform2D.IDENTITY) -> Rect2:
 	var out := bounds
 	for e in active(effects):
 		var reach := float(e["blur"]) * 1.5 # three standard deviations
@@ -134,7 +135,7 @@ static func visual_bounds(effects: Array, bounds: Rect2) -> Rect2:
 			DROP_SHADOW:
 				var spread := float(e["spread"])
 				var r := bounds.grow(spread + reach)
-				r.position += offset_of(e)
+				r.position += turn.basis_xform(offset_of(e))
 				if r.size.x > 0.0 and r.size.y > 0.0:
 					out = out.merge(r)
 			LAYER_BLUR:

@@ -126,7 +126,8 @@ static func content_bounds(node: DesignNode, child_map: Dictionary) -> Rect2:
 ## on changed, or {} if nothing of it is on screen.
 func _prepare(node: DesignNode, child_map: Dictionary, effects: Array) -> Dictionary:
 	var content := content_bounds(node, child_map)
-	var full := DesignEffect.visual_bounds(effects, content)
+	var turn := node.get_transform() if node.has_own_rotation() else Transform2D.IDENTITY
+	var full := DesignEffect.visual_bounds(effects, content, turn)
 	var max_reach := 0.0
 	for e in effects:
 		max_reach = maxf(max_reach, float(e["blur"]) * 1.5 + absf(float(e.get("spread", 0.0))))
@@ -282,7 +283,9 @@ func _configure(entry: Dictionary, node: DesignNode, effects: Array, area: Rect2
 				spread = -spread # grow the shadow inwards: shrink the shape
 			mat.set_shader_parameter("spread", spread * s)
 			mat.set_shader_parameter("range_px", maxf(1.0, absf(spread * s) + 1.0))
-			mat.set_shader_parameter("shadow_offset", DesignEffect.offset_of(e) / area.size)
+			# Shadows turn and flip with their layer.
+			var offset := node.get_transform().basis_xform(DesignEffect.offset_of(e)) if node.has_own_rotation() else DesignEffect.offset_of(e)
+			mat.set_shader_parameter("shadow_offset", offset / area.size)
 			mat.set_shader_parameter("shadow_color", DesignEffect.color_of(e))
 			mat.set_shader_parameter("show_behind", bool(e.get("show_behind", false)))
 			vp.render_target_update_mode = SubViewport.UPDATE_ONCE

@@ -25,6 +25,7 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 - **Pages:** a Pages section above the layers. Add a page with +, click to switch, double-click to rename, drag to reorder, right-click to duplicate or delete, and Page Up / Page Down to step through pages. Each page has its own layers, background, selection and view position. Collapse the section to just the open page's name, or drag its bottom edge to resize it. Layers copy and paste between pages, and undo returns to the page an edit was made on.
 - **Layers panel:** frontmost first, with children indented under their frame or group and arrows to expand or collapse them (selecting a nested layer on the canvas reveals it). Rename by double-click, drag to reorder, drop onto the middle of a frame or group row to move layers into it, hover to show and toggle visibility and lock.
 - **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection (X and Y measured from the parent frame; for one rotated layer, X/Y is its turned top-left corner and W/H its own size), rotation, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
+- **Effects:** drop shadow, inner shadow, layer blur and background blur, several per layer, in an Effects section with + to add, a type menu, a show/hide eye and − to remove on each row. The row's settings button opens a popover with X/Y offset, blur, spread, colour and opacity, and (for drop shadows) "Show behind transparent areas". Effects work on every layer type, including frames and groups (cast by everything inside), turn with rotated layers, edit a whole multi-selection at once, are saved in the file and undo like any other edit.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
 - **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt. Files saved before pages existed open as a single page.
 
@@ -66,10 +67,13 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 ```
 scripts/model/      DesignNode (a layer), DesignPage (one page's layer tree) and DesignDocument (pages, file format)
 scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state
-scripts/ui/         CanvasView, PagesPanel, LayersPanel, PropertiesPanel, NumberField, theme and icons
+scripts/ui/         CanvasView, PagesPanel, LayersPanel, PropertiesPanel, EffectsSection, NumberField, theme and icons
+scripts/ui/effects_renderer.gd  Draws shadows and blurs through SubViewport shader passes
+shaders/            The effect passes (spread, Gaussian blur, composite)
 scripts/main.gd     Window layout, menus, shortcuts, dialogs
 tests/run_tests.gd  Headless tests (model, undo, and a scripted UI session)
 tools/screenshot.gd Renders the screenshot above
+tools/effects_preview.gd Renders a sample of every effect
 ```
 
 The model knows nothing about the UI. Every edit goes through `AppState` as one of four operations (insert layers, remove layers, set properties, reorder), each recorded in Godot's `UndoRedo`. The document's `nodes` and `background` always refer to the open page; layer edits are recorded through `AppState.on_page()` so undo and redo switch back to the page they belong to. Frames and groups fit the same scheme: a layer's container is just its `parent_id` property, layers keep absolute coordinates, and structural edits such as grouping are recorded as a diff of those four operations (`AppState.commit_structure`). Frames clip by intersecting outlines with `Geometry2D`. Shapes expose polygon outlines, so boolean operations can later build on `Geometry2D`, and the small set of operations is the natural unit to sync for multiplayer.
