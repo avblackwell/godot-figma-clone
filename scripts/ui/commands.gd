@@ -62,6 +62,8 @@ static func table() -> Dictionary:
 			"remove_auto_layout": ["Remove auto layout", a | s | KEY_A],
 			"create_component": ["Create component", c | a | KEY_K],
 			"create_multiple_components": ["Create multiple components", 0],
+			"combine_as_variants": ["Combine as variants", 0],
+			"add_variant": ["Add variant", 0],
 			"detach_instance": ["Detach instance", c | a | KEY_B],
 			"reset_overrides": ["Reset all changes", 0],
 			"go_to_main": ["Go to main component", 0],

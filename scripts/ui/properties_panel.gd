@@ -26,6 +26,7 @@ signal go_to_main_requested
 
 var state: AppState
 var component_section: ComponentSection
+var component_props_section: ComponentPropsSection
 ## Opens a file picker and calls its argument with the chosen image entries
 ## (see AppState.import_image_file). Set by the window.
 var image_chooser: Callable
@@ -95,6 +96,9 @@ func setup(p_state: AppState) -> void:
 	add_child(component_section)
 	component_section.setup(state)
 	component_section.go_to_main_requested.connect(func(): go_to_main_requested.emit())
+	component_props_section = ComponentPropsSection.new()
+	add_child(component_props_section)
+	component_props_section.setup(state)
 	_build_page_section()
 	_build_selection_section()
 	export_section = ExportSection.new()
@@ -643,6 +647,7 @@ func _refresh() -> void:
 	_page_section.visible = nodes.is_empty()
 	_selection_section.visible = not nodes.is_empty()
 	component_section.refresh(nodes)
+	component_props_section.refresh(nodes)
 	if nodes.is_empty():
 		_title.text = "Page"
 		_background_swatch.color = state.document.background
@@ -655,6 +660,8 @@ func _refresh() -> void:
 	_title.text = ("Arrow" if first.is_arrow() else DesignNode.type_label(first.type)) if nodes.size() == 1 else "%d layers" % nodes.size()
 	if nodes.size() == 1 and first.is_component():
 		_title.text = "Component"
+	elif nodes.size() == 1 and first.is_component_set():
+		_title.text = "Component set"
 	elif nodes.size() == 1 and first.is_instance():
 		_title.text = "Instance"
 	var editable := nodes.any(func(n): return not n.locked)

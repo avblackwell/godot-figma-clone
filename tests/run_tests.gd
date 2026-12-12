@@ -63,6 +63,7 @@ func _run() -> void:
 	_test("export settings are saved and undoable", _test_export_model)
 	_test("auto layout and constraints", load("res://tests/auto_layout_tests.gd").new(self).run_unit)
 	_test("components and instances", func(): load("res://tests/component_tests.gd").new(self).run())
+	_test("variants and component properties", func(): load("res://tests/variant_tests.gd").new(self).run())
 	await _test_ui()
 	await _test_containers_ui()
 	await _test_text_ui()
@@ -77,6 +78,9 @@ func _run() -> void:
 	_current = "components UI"
 	print("• components UI")
 	await load("res://tests/component_tests.gd").new(self).run_ui()
+	_current = "variants UI"
+	print("• variants UI")
+	await load("res://tests/variant_tests.gd").new(self).run_ui()
 	await load("res://tests/paint_tests.gd").new(self).run()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
