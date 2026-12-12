@@ -40,7 +40,7 @@ const SECTION_LABEL_INSET := 8.0
 const SNAP_DISTANCE := 5.0
 const GUIDE_COLOR := Color("#f2493a")
 
-enum Drag { NONE, PAN, MOVE, RESIZE, ROTATE, MARQUEE, CREATE, CREATE_TEXT, TEXT_SELECT, PATH, PLACE, CROP_MOVE, CROP_SCALE }
+enum Drag { NONE, PAN, MOVE, RESIZE, ROTATE, MARQUEE, CREATE, CREATE_TEXT, TEXT_SELECT, PATH, PLACE, CROP_MOVE, CROP_SCALE, GUIDE }
 
 const CARET_BLINK := 0.53
 const TEXT_SELECTION := Color(0.17, 0.55, 0.95, 0.28)
@@ -63,6 +63,13 @@ var outline_mode := false:
 	set(v):
 		outline_mode = v
 		_view_updated()
+## Layout grids on frames (Shift+G).
+var show_layout_grids := true:
+	set(v):
+		show_layout_grids = v
+		queue_redraw()
+## Layout grids and ruler guides.
+var guide_overlay: GuideOverlay
 var show_pixel_grid := true:
 	set(v):
 		show_pixel_grid = v
@@ -146,6 +153,20 @@ var prototype_mode := false:
 	set(v):
 		prototype_mode = v
 		queue_redraw()
+## Dev Mode: clicks select the layer under the pointer without moving it,
+## no handles are shown, and hovering another layer measures the distance
+## to it from the selection (no Alt needed).
+var dev_mode := false:
+	set(v):
+		dev_mode = v
+		_hover_id = ""
+		queue_redraw()
+## Dev Mode: the auto layout frame whose padding and gaps are shaded (while
+## the pointer is over its box model in the inspect panel).
+var spacing_overlay_id := "":
+	set(v):
+		spacing_overlay_id = v
+		queue_redraw()
 ## Present mode: draw only this top-level frame (and what is in it), with
 ## no page background, overlays or editing.
 var present_root_id := ""
@@ -157,6 +178,7 @@ func setup(p_state: AppState) -> void:
 	_content = CanvasContent.new(self)
 	_gradient = GradientHandles.new(self)
 	prototype_overlay = PrototypeOverlay.new(self)
+	guide_overlay = GuideOverlay.new(self)
 	state.paint_focus_changed.connect(queue_redraw)
 	effects = EffectsRenderer.new()
 	effects.name = "Effects"
@@ -322,11 +344,15 @@ func _view_updated() -> void:
 # --- Input ------------------------------------------------------------------
 
 func _gui_input(event: InputEvent) -> void:
+	if dev_mode and event is InputEventMouseButton and (event as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT and _drag == Drag.NONE and event.pressed and not (_space_held or state.tool == AppState.Tool.HAND):
+		_dev_press(event)
+		accept_event()
+		return
 	if prototype_mode and _drag == Drag.NONE and prototype_overlay.handle_input(event):
 		queue_redraw()
 		accept_event()
 		return
-	if _drag == Drag.NONE and _gradient.handle_input(event):
+	if _drag == Drag.NONE and not dev_mode and _gradient.handle_input(event):
 		queue_redraw()
 		accept_event()
 		return
@@ -376,6 +402,10 @@ func _on_mouse_button(mb: InputEventMouseButton) -> void:
 				grab_focus()
 				if _drag != Drag.NONE:
 					return
+				if guide_overlay.ruler_axis_at(mb.position) != -1 and guide_overlay.press(mb.position, mb.alt_pressed):
+					end_text_edit()
+					_begin(Drag.GUIDE, mb.position)
+					return
 				if _space_held or state.tool == AppState.Tool.HAND:
 					_begin(Drag.PAN, mb.position)
 				elif text_session and _text_press(mb):
@@ -394,7 +424,7 @@ func _on_mouse_button(mb: InputEventMouseButton) -> void:
 			if mb.pressed and _drag == Drag.NONE:
 				grab_focus()
 				end_text_edit()
-				var hit := _pick(mb.position, mb.is_command_or_control_pressed())
+				var hit := _pick(mb.position, mb.is_command_or_control_pressed() or dev_mode)
 				if hit and not state.is_selected(hit.id):
 					state.set_selection([hit.id])
 				elif hit == null:
@@ -488,6 +518,9 @@ func _on_left_press(mb: InputEventMouseButton) -> void:
 	if _rotate_corner_at(mb.position) != -1:
 		_begin_rotate(mb.position)
 		return
+	if not mb.double_click and _crop_id == "" and not state.is_editing_path() and guide_overlay.press(mb.position, mb.alt_pressed):
+		_begin(Drag.GUIDE, mb.position)
+		return
 	if mb.double_click and not mb.shift_pressed:
 		# Double-click goes one level into the selected frame or group.
 		var child := state.pick_child_at(screen_to_world(mb.position), HIT_TOLERANCE / zoom)
@@ -527,6 +560,22 @@ func _on_left_press(mb: InputEventMouseButton) -> void:
 			state.clear_selection()
 
 
+## Dev Mode click: select the innermost layer under the pointer (Shift adds
+## or removes it); nothing moves.
+func _dev_press(mb: InputEventMouseButton) -> void:
+	grab_focus()
+	var hit := _pick(mb.position, true)
+	if hit == null:
+		if not mb.shift_pressed:
+			state.clear_selection()
+		return
+	if mb.shift_pressed:
+		state.toggle_selected(hit.id)
+	else:
+		state.set_selection([hit.id])
+	queue_redraw()
+
+
 func _begin_move(mb: InputEventMouseButton) -> void:
 	_begin(Drag.MOVE, mb.position)
 	_duplicating = mb.alt_pressed
@@ -560,6 +609,7 @@ func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 		queue_redraw()
 	if _drag == Drag.NONE:
 		path_tools.hover(pos)
+		guide_overlay.update_hover(pos)
 		_update_hover(pos)
 		return
 	if _drag == Drag.PATH:
@@ -607,6 +657,8 @@ func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 			_drag_place(world, mm.alt_pressed)
 		Drag.CROP_MOVE, Drag.CROP_SCALE:
 			_drag_crop(world, mm.alt_pressed)
+		Drag.GUIDE:
+			guide_overlay.motion(pos, snap)
 	_last_screen = pos
 	queue_redraw()
 
@@ -627,7 +679,7 @@ func _finish_drag() -> void:
 					state.set_selection(_roots)
 		Drag.RESIZE:
 			if was_active:
-				state.commit_props("Resize", _before, state.snapshot(_before.keys()), true)
+				state.commit_props("Scale" if state.tool == AppState.Tool.SCALE else "Resize", _before, state.snapshot(_before.keys()), true)
 		Drag.ROTATE:
 			if was_active:
 				state.commit_props("Rotate", _before, state.snapshot(_before.keys()), true)
@@ -643,6 +695,8 @@ func _finish_drag() -> void:
 		Drag.CROP_MOVE, Drag.CROP_SCALE:
 			if was_active:
 				state.commit_props("Crop image", _before, state.snapshot(_before.keys()), true)
+		Drag.GUIDE:
+			guide_overlay.release(_last_screen)
 	_before = {}
 	_roots = []
 	_structure_before = {}
@@ -687,7 +741,42 @@ func _make_snapper(exclude: Array) -> Snapping:
 		var b := node.get_bounds()
 		if view.intersects(b, true):
 			targets.append(b)
-	return Snapping.new(targets, margin, 0.5 if snap_to_pixel_grid else 0.01)
+	var snapper := Snapping.new(targets, margin, 0.5 if snap_to_pixel_grid else 0.01)
+	_add_guide_snaps(snapper, exclude)
+	return snapper
+
+
+## Adds ruler guides and layout grid lines to `snapper`: the page's guides,
+## and the guides and grids of the frames the edited layers sit in (or the
+## frames under the point where the drag started).
+func _add_guide_snaps(snapper: Snapping, exclude: Array) -> void:
+	var frames := {}
+	for id in exclude:
+		for a in state.document.get_ancestors(id):
+			if not exclude.has(a.id):
+				frames[a.id] = a
+	var skip := {}
+	for id in exclude:
+		skip[id] = true
+	var under := state.frame_at(_press_world, skip)
+	if under:
+		frames[under.id] = under
+		for a in state.document.get_ancestors(under.id):
+			frames[a.id] = a
+	if guides_visible():
+		for g in state.document.current_page.guides:
+			snapper.add_lines(int(g["axis"]), [float(g["offset"])])
+	for id in frames:
+		var f: DesignNode = frames[id]
+		if not f.is_frame() or f.is_transformed():
+			continue
+		if guides_visible():
+			for g in f.guides:
+				snapper.add_lines(int(g["axis"]), [f.position[int(g["axis"])] + float(g["offset"])])
+		if show_layout_grids and not f.layout_grids.is_empty():
+			var lines := LayoutGrid.snap_lines(f.layout_grids, f.size)
+			for axis in 2:
+				snapper.add_lines(axis, lines[axis].map(func(v): return f.position[axis] + v))
 
 
 ## A snapper for single points (the pen and point editing): the usual layer
@@ -700,7 +789,10 @@ func make_point_snapper(exclude: Array, points: PackedVector2Array) -> Snapping:
 	var targets := base.targets.duplicate()
 	for p in points:
 		targets.append(Rect2(p, Vector2.ZERO))
-	return Snapping.new(targets, base.threshold, base.epsilon)
+	var snapper := Snapping.new(targets, base.threshold, base.epsilon)
+	for axis in 2:
+		snapper.add_lines(axis, base.lines[axis])
+	return snapper
 
 
 func _px(p: Vector2) -> Vector2:
@@ -716,6 +808,11 @@ func _snap_point(world: Vector2, snap: bool, snap_x := true, snap_y := true) -> 
 func _show_point_guides(p: Vector2, snap: bool) -> void:
 	_guides = _snapper.guides_for_point(p) if snap and _snapper else []
 	_spacing = []
+
+
+## Ruler guides show while the rulers do.
+func guides_visible() -> bool:
+	return show_rulers and present_root_id == ""
 
 
 func get_guides() -> Array:
@@ -842,6 +939,9 @@ func _reparent_dragged() -> void:
 ## Ctrl/Cmd (snap and use_constraints false) resizes without snapping and,
 ## for frames, without applying their children's constraints.
 func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool, snap := true, use_constraints := true) -> void:
+	var scaling := state.tool == AppState.Tool.SCALE
+	if scaling:
+		keep_aspect = true
 	var is_line := _handle == HANDLE_LINE_START or _handle == HANDLE_LINE_END
 	var p: Vector2
 	var framed := _start_xf != Transform2D.IDENTITY
@@ -925,7 +1025,9 @@ func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool, snap := 
 		else:
 			b = t + h
 	var new_bounds := Rect2(l, t, r - l, b - t).abs()
-	if framed:
+	if scaling:
+		_drag_scale(ob, new_bounds, from_center)
+	elif framed:
 		# One rotated layer: its new box, placed back through its own turn.
 		var id: String = _roots[0]
 		var center := _start_xf * new_bounds.get_center()
@@ -945,6 +1047,30 @@ func _drag_resize(world: Vector2, keep_aspect: bool, from_center: bool, snap := 
 			if absf(now.end[axis] - _start_page_bounds.end[axis]) > 0.001:
 				parts[axis].append(Snapping.END)
 		_guides = _snapper.guides_for_rect(now, parts[0], parts[1])
+
+
+## The Scale tool: the selection grows or shrinks about the handle opposite
+## the one dragged (or its centre with Alt), and everything in it, strokes,
+## radii, effects and text included, scales with it.
+func _drag_scale(ob: Rect2, new_bounds: Rect2, from_center: bool) -> void:
+	var sx := new_bounds.size.x / ob.size.x if ob.size.x > 0.0 else -1.0
+	var sy := new_bounds.size.y / ob.size.y if ob.size.y > 0.0 else -1.0
+	var k := maxf(sx, sy)
+	if _handle == 1 or _handle == 5:
+		k = sy if sy >= 0.0 else sx
+	elif _handle == 3 or _handle == 7:
+		k = sx if sx >= 0.0 else sy
+	if k <= 0.0:
+		return
+	k = maxf(k, LayerScaling.MIN_FACTOR)
+	var anchor := ob.get_center() if from_center else _handle_points(ob)[(_handle + 4) % 8]
+	state.apply_live(LayerScaling.scale_snapshot(_before, k, _start_xf * anchor))
+
+
+## Tools that select and move layers: Move, and Scale, which drags the
+## selection handles to scale instead of resize.
+func _is_select_tool() -> bool:
+	return state.tool == AppState.Tool.MOVE or state.tool == AppState.Tool.SCALE
 
 
 static func _is_axis_aligned(xf: Transform2D) -> bool:
@@ -1025,6 +1151,9 @@ func _bounds_to_screen(r: Rect2) -> Rect2:
 
 
 func _single_line_selected() -> DesignNode:
+	# The Scale tool scales a line by its box, like any other layer.
+	if state.tool == AppState.Tool.SCALE:
+		return null
 	var ids := state.get_editable_ids()
 	if ids.size() != 1:
 		return null
@@ -1033,7 +1162,7 @@ func _single_line_selected() -> DesignNode:
 
 
 func _handle_at(screen: Vector2) -> int:
-	if state == null or state.tool != AppState.Tool.MOVE or text_session or state.is_editing_path():
+	if state == null or not _is_select_tool() or text_session or state.is_editing_path():
 		return -1
 	var ids := state.get_editable_ids()
 	if ids.is_empty():
@@ -1374,7 +1503,7 @@ func _frame_label_rect(frame: DesignNode) -> Rect2:
 
 
 func _frame_label_at(screen: Vector2) -> DesignNode:
-	if state == null or state.tool != AppState.Tool.MOVE:
+	if state == null or not _is_select_tool():
 		return null
 	var labelled := _labelled_nodes()
 	for i in range(labelled.size() - 1, -1, -1):
@@ -1389,7 +1518,11 @@ func _frame_label_at(screen: Vector2) -> DesignNode:
 func _update_hover(pos: Vector2) -> void:
 	_hover_pos = pos
 	var id := ""
-	if state.tool == AppState.Tool.MOVE and not _space_held and text_session == null and not state.is_editing_path():
+	if dev_mode and state.tool == AppState.Tool.MOVE and not _space_held:
+		var node := _pick(pos, true)
+		if node:
+			id = node.id
+	elif _is_select_tool() and not _space_held and text_session == null and not state.is_editing_path():
 		var node := _pick(pos)
 		if node and not (_is_see_through_frame(node) and _frame_label_at(pos) == null):
 			id = node.id
@@ -1408,7 +1541,10 @@ func _update_cursor(pos := Vector2(-1, -1)) -> void:
 	if pos == Vector2(-1, -1):
 		pos = get_local_mouse_position()
 	var shape := CURSOR_ARROW
-	if _drag == Drag.PAN or _space_held or (state and state.tool == AppState.Tool.HAND):
+	var guide_cursor := guide_overlay.cursor_at(pos) if state and guide_overlay and (_drag == Drag.NONE or _drag == Drag.GUIDE) else -1
+	if _drag == Drag.GUIDE or (guide_cursor != -1 and guide_overlay.ruler_axis_at(pos) != -1):
+		shape = guide_cursor as CursorShape
+	elif _drag == Drag.PAN or _space_held or (state and state.tool == AppState.Tool.HAND):
 		shape = CURSOR_DRAG
 	elif state and (AppState.is_shape_tool(state.tool) or state.tool == AppState.Tool.IMAGE or path_tools.wants_crosshair()):
 		shape = CURSOR_CROSS
@@ -1416,6 +1552,8 @@ func _update_cursor(pos := Vector2(-1, -1)) -> void:
 		shape = CURSOR_IBEAM
 	elif text_session and (_drag == Drag.TEXT_SELECT or _over_edited_text(pos)):
 		shape = CURSOR_IBEAM
+	elif dev_mode:
+		shape = CURSOR_ARROW
 	elif _crop_id != "" or _drag == Drag.CROP_MOVE or _drag == Drag.CROP_SCALE:
 		var corner := _crop_corner_at(pos) if _drag == Drag.NONE else (_handle if _drag == Drag.CROP_SCALE else -1)
 		match corner:
@@ -1435,6 +1573,8 @@ func _update_cursor(pos := Vector2(-1, -1)) -> void:
 		elif _drag == Drag.ROTATE or (_drag == Drag.NONE and _rotate_corner_at(pos) != -1):
 			var angle := (pos - world_to_screen(_rotate_pivot)).angle() if _drag == Drag.ROTATE else _rotate_zone_angle(_rotate_corner_at(pos))
 			shape = _use_rotate_cursor(angle)
+		elif guide_cursor != -1 and state.tool == AppState.Tool.MOVE:
+			shape = guide_cursor as CursorShape
 	mouse_default_cursor_shape = shape
 
 
@@ -1484,6 +1624,8 @@ func _draw() -> void:
 	_content.update()
 	if present_root_id != "":
 		return
+	if show_layout_grids:
+		guide_overlay.draw_layout_grids()
 	_draw_frame_labels(state.document.get_child_map()[""])
 	_draw_frame_labels(_labelled_nodes())
 	if not outline_mode:
@@ -1491,12 +1633,14 @@ func _draw() -> void:
 	_draw_component_sets()
 	if show_pixel_grid and zoom >= PIXEL_GRID_MIN_ZOOM:
 		_draw_pixel_grid()
+	guide_overlay.draw_guides()
 	_draw_overlay()
 	_gradient.draw()
 	if prototype_mode:
 		prototype_overlay.draw()
 	if show_rulers:
 		_draw_rulers()
+		guide_overlay.draw_ruler_labels()
 
 
 ## A proxy draws one layer without its effects ("id"), or everything
@@ -1993,7 +2137,9 @@ func _draw_overlay() -> void:
 	for node in state.get_selected_nodes():
 		if node.visible:
 			_draw_outline(node, _outline_color(node), 1.0)
-	var ids := state.get_editable_ids()
+	if dev_mode:
+		_draw_dev_overlay()
+	var ids := state.get_editable_ids() if not dev_mode else []
 	if not ids.is_empty() and _crop_id == "":
 		var bounds := state.get_selection_bounds()
 		var line := _single_line_selected()
@@ -2024,6 +2170,56 @@ func _draw_overlay() -> void:
 		_draw_crop_overlay()
 	if state.tool == AppState.Tool.IMAGE and not state.pending_images.is_empty() and _drag == Drag.NONE:
 		_draw_place_preview()
+
+
+## Dev Mode: the selection's size, and the shaded padding and gaps of the
+## frame whose box model is hovered in the inspect panel.
+func _draw_dev_overlay() -> void:
+	if not state.selection.is_empty():
+		var bounds := state.get_selection_bounds(false)
+		var frame_size: Vector2 = bounds.size
+		var nodes := state.get_selected_nodes()
+		if nodes.size() == 1:
+			frame_size = DevInspect.relative_rect(state.document, nodes[0]).size
+		_draw_size_label(bounds, "%s × %s" % [NumberField.format_number(frame_size.x, 1), NumberField.format_number(frame_size.y, 1)])
+	for r in get_spacing_overlay():
+		var sr := _bounds_to_screen(r)
+		draw_rect(sr, Color(UiTheme.SPACING, 0.25))
+		draw_rect(sr, Color(UiTheme.SPACING, 0.6), false, 1.0)
+
+
+## Document rects of the padding and gaps of `spacing_overlay_id` (empty
+## unless it is an auto layout frame).
+func get_spacing_overlay() -> Array:
+	var frame := state.document.get_node_by_id(spacing_overlay_id) if spacing_overlay_id != "" else null
+	if frame == null or not frame.has_auto_layout():
+		return []
+	var out := []
+	var r := frame.get_rect()
+	var inner := Rect2(r.position + Vector2(frame.padding_left, frame.padding_top), r.size - Vector2(frame.padding_left + frame.padding_right, frame.padding_top + frame.padding_bottom))
+	if frame.padding_top > 0.0:
+		out.append(Rect2(r.position, Vector2(r.size.x, frame.padding_top)))
+	if frame.padding_bottom > 0.0:
+		out.append(Rect2(Vector2(r.position.x, r.end.y - frame.padding_bottom), Vector2(r.size.x, frame.padding_bottom)))
+	if frame.padding_left > 0.0:
+		out.append(Rect2(Vector2(r.position.x, inner.position.y), Vector2(frame.padding_left, maxf(inner.size.y, 0.0))))
+	if frame.padding_right > 0.0:
+		out.append(Rect2(Vector2(r.end.x - frame.padding_right, inner.position.y), Vector2(frame.padding_right, maxf(inner.size.y, 0.0))))
+	var a := 0 if frame.is_horizontal_layout() else 1
+	var c := 1 - a
+	var kids := state.document.get_flow_children(frame)
+	for i in range(1, kids.size()):
+		var prev: Rect2 = kids[i - 1].get_bounds()
+		var next: Rect2 = kids[i].get_bounds()
+		if next.position[a] <= prev.end[a]:
+			continue # a new row when wrapping
+		var g := Rect2()
+		g.position[a] = prev.end[a]
+		g.size[a] = next.position[a] - prev.end[a]
+		g.position[c] = minf(prev.position[c], next.position[c])
+		g.size[c] = maxf(prev.end[c], next.end[c]) - g.position[c]
+		out.append(g)
+	return out
 
 
 ## A bar across the auto layout frame where dragged layers will land.
@@ -2064,7 +2260,7 @@ func _draw_flow_indicator() -> void:
 ## to, or else the frame the pointer is in (so distances to a parent frame's
 ## edges show anywhere inside it). Null when not measuring.
 func get_measure_target() -> DesignNode:
-	if not _alt_held or _drag != Drag.NONE or state.selection.is_empty() or state.tool != AppState.Tool.MOVE:
+	if not (_alt_held or dev_mode) or _drag != Drag.NONE or state.selection.is_empty() or state.tool != AppState.Tool.MOVE:
 		return null
 	var node: DesignNode = null
 	if _hover_id != "" and not state.is_selected(_hover_id):
@@ -2336,6 +2532,8 @@ func _can_drop_data(_at_position: Vector2, data: Variant) -> bool:
 
 
 func _drop_data(at_position: Vector2, data: Variant) -> void:
+	if dev_mode:
+		return
 	var world := screen_to_world(at_position).round()
 	var frame := state.frame_at(world)
 	state.create_instance(str(data.get("id", "")), world, frame.id if frame else "")

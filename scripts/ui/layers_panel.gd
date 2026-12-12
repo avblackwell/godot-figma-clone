@@ -232,10 +232,20 @@ func toggle_locked(id: String) -> void:
 		state.set_props([id], {"locked": not node.locked}, "Lock/Unlock")
 
 
+## Opens the name field of layer `id`'s row (Ctrl+R with one layer).
+func start_rename(id: String) -> void:
+	var row: LayerRow = _rows.get(id)
+	if row == null:
+		return
+	if _scroll.is_ancestor_of(row):
+		_scroll.ensure_control_visible(row)
+	row.start_rename()
+
+
 func rename(id: String, new_name: String) -> void:
 	var node := state.document.get_node_by_id(id)
 	if node and node.name != new_name:
-		state.set_props([id], {"name": new_name}, "Rename")
+		state.set_props([id], {"name": new_name, "auto_name": false}, "Rename")
 
 
 # --- Drag and drop ----------------------------------------------------------

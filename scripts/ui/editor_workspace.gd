@@ -12,6 +12,8 @@ signal export_requested(targets: Array)
 signal present_requested(frame_id: String)
 
 const RAIL_WIDTH := 48.0
+## The tools under the tool bar's move button.
+const MOVE_TOOLS := [AppState.Tool.MOVE, AppState.Tool.HAND, AppState.Tool.SCALE]
 
 var state: AppState
 var canvas: CanvasView
@@ -20,6 +22,8 @@ var pages: PagesPanel
 var assets: AssetsPanel
 var properties: PropertiesPanel
 var prototype: PrototypePanel
+## Dev Mode's right panel (see set_dev_mode()).
+var inspect: InspectPanel
 ## "design" or "prototype": the tab the right panel shows.
 var right_tab := "design"
 ## Runs a command by name (set by the window, which also handles app-level
@@ -46,6 +50,12 @@ var _design_scroll: ScrollContainer
 var _prototype_scroll: ScrollContainer
 var _design_tab: Button
 var _prototype_tab: Button
+var _inspect_tab: Button
+var _inspect_scroll: ScrollContainer
+var _present_button: ToolbarButton
+var _dev_toggle: DevModeToggle
+## Tool bar controls that only make sense while editing.
+var _edit_tools: Array = []
 var _mini_bar: Control
 var _mini_title: Label
 var _toolbar: Control
@@ -63,6 +73,8 @@ var _frame_button: ToolbarButton
 var _frame_menu: PopupMenu
 var _view_menu: PopupMenu
 var _context_menu: PopupMenu
+## The bulk rename dialog (made the first time it is needed).
+var rename_dialog: BulkRenameDialog
 
 
 func _init() -> void:
@@ -103,6 +115,11 @@ func is_pristine() -> bool:
 
 func run_command(command: String) -> void:
 	if canvas.is_dragging():
+		return
+	if state.dev_mode and not Commands.allowed_in_dev_mode(command):
+		return
+	if command == "toggle_dev_mode":
+		set_dev_mode(not state.dev_mode)
 		return
 	if not command.begins_with("tool_") and not command.begins_with("zoom"):
 		canvas.finish_path_session()
@@ -152,7 +169,8 @@ func run_command(command: String) -> void:
 		"duplicate":
 			state.duplicate_selected()
 		"delete":
-			state.delete_selected()
+			if not state.remove_selected_guide():
+				state.delete_selected()
 		"select_all":
 			state.select_all()
 		"deselect":
@@ -179,7 +197,7 @@ func run_command(command: String) -> void:
 			state.remove_auto_layout()
 		"select_children":
 			var picked := state.get_selected_nodes()
-			if picked.size() == 1 and picked[0].type == DesignNode.TYPE_TEXT:
+			if picked.size() == 1 and picked[0].type == DesignNode.TYPE_TEXT and not state.dev_mode:
 				canvas.begin_text_edit(picked[0].id, true)
 			else:
 				state.select_children()
@@ -237,6 +255,14 @@ func run_command(command: String) -> void:
 		"toggle_outlines":
 			canvas.outline_mode = not canvas.outline_mode
 			_update_view_menu()
+		"toggle_layout_grids":
+			canvas.show_layout_grids = not canvas.show_layout_grids
+			_update_view_menu()
+		"toggle_lock_guides":
+			state.set_guides_locked(not state.document.current_page.guides_locked)
+			_update_view_menu()
+		"remove_all_guides":
+			state.remove_all_guides()
 		"toggle_pixel_grid":
 			canvas.show_pixel_grid = not canvas.show_pixel_grid
 			_update_view_menu()
@@ -275,6 +301,10 @@ func run_command(command: String) -> void:
 			state.set_tool(AppState.Tool.MOVE)
 		"tool_hand":
 			state.set_tool(AppState.Tool.HAND)
+		"tool_scale":
+			state.set_tool(AppState.Tool.SCALE)
+		"rename":
+			rename_selection()
 		"tool_rect":
 			state.set_tool(AppState.Tool.RECT)
 		"tool_ellipse":
@@ -472,6 +502,14 @@ func _build() -> void:
 	prototype = PrototypePanel.new()
 	prototype.size_flags_horizontal = SIZE_EXPAND_FILL
 	_prototype_scroll.add_child(prototype)
+	_inspect_scroll = ScrollContainer.new()
+	_inspect_scroll.size_flags_vertical = SIZE_EXPAND_FILL
+	_inspect_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_inspect_scroll.visible = false
+	right_box.add_child(_inspect_scroll)
+	inspect = InspectPanel.new()
+	inspect.size_flags_horizontal = SIZE_EXPAND_FILL
+	_inspect_scroll.add_child(inspect)
 
 	canvas.setup(state)
 	canvas.shortcut_handler = func(e): return shortcut_handler.call(e) if shortcut_handler.is_valid() else false
@@ -479,7 +517,9 @@ func _build() -> void:
 	layers.setup(state)
 	pages.setup(state)
 	assets.setup(state)
-	assets.insert_handler = func(id): state.create_instance(id, canvas.get_view_center())
+	assets.insert_handler = func(id):
+		if not state.dev_mode:
+			state.create_instance(id, canvas.get_view_center())
 	assets.go_to_handler = func(id):
 		var page := state.document.find_page_of(id)
 		if page:
@@ -492,6 +532,14 @@ func _build() -> void:
 	properties.crop_requested.connect(canvas.begin_crop_edit)
 	prototype.setup(state)
 	prototype.present_requested.connect(func(id): present_requested.emit(id))
+	inspect.setup(state)
+	inspect.focus_requested.connect(func(id):
+		state.set_selection([id])
+		canvas.zoom_to_selection())
+	inspect.export_requested.connect(func(t): export_requested.emit(t))
+	inspect.go_to_main_requested.connect(go_to_main_component)
+	inspect.spacing_hovered.connect(func(id): canvas.spacing_overlay_id = id)
+	state.dev_mode_changed.connect(_on_dev_mode_changed)
 
 	_context_menu = Commands.make_menu([], _send)
 	add_child(_context_menu)
@@ -511,8 +559,8 @@ func _main_menu() -> PopupMenu:
 	var menu := PopupMenu.new()
 	for entry in [
 		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "import", "export", "-", "close_tab", "quit"]],
-		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "paste_over_selection", "duplicate", "delete", "-", Commands.copy_paste_as(), "-", "select_all", "deselect", "find", "-", "variables"]],
-		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui", "-", "show_design", "show_prototype", "present"]],
+		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "paste_over_selection", "duplicate", "delete", "-", Commands.copy_paste_as(), "-", "select_all", "deselect", "find", "rename", "-", "variables"]],
+		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "toggle_layout_grids", "-", "toggle_lock_guides", "remove_all_guides", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui", "-", "show_design", "show_prototype", "present"]],
 		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_underline", "text_strikethrough", "-", "text_bullet_list", "text_number_list", "-", "text_bigger", "text_smaller"]],
 		["Object", ["frame_selection", "group", "ungroup", "wrap_in_section", "-", "use_as_mask", "release_mask", "-", "boolean_union", "boolean_subtract", "boolean_intersect", "boolean_exclude", "flatten", "-", "create_component", "create_multiple_components", "combine_as_variants", "add_variant", "go_to_main", "reset_overrides", "detach_instance", "-", "add_auto_layout", "remove_auto_layout", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
 	]:
@@ -587,12 +635,17 @@ func _build_right_header() -> Control:
 	row.add_child(_design_tab)
 	_prototype_tab = _tab_button("Prototype", "prototype")
 	row.add_child(_prototype_tab)
+	_inspect_tab = _tab_button("Inspect", "inspect")
+	_style_tab(_inspect_tab, true)
+	_inspect_tab.visible = false
+	row.add_child(_inspect_tab)
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = SIZE_EXPAND_FILL
 	row.add_child(spacer)
 	var present := ToolbarButton.new("play", "Present (%s)" % Commands.shortcut_text("present"), Vector2(28, 32))
 	present.pressed.connect(func(): _send("present"))
 	row.add_child(present)
+	_present_button = present
 	_zoom_button = Button.new()
 	_zoom_button.focus_mode = FOCUS_NONE
 	_zoom_button.custom_minimum_size = Vector2(60, 32)
@@ -637,8 +690,13 @@ func _style_tab(b: Button, active: bool) -> void:
 ## Shows the Design or Prototype tab of the right panel. The canvas shows
 ## prototype connections while the Prototype tab is open.
 func set_right_tab(tab: String) -> void:
+	if tab == "inspect":
+		return
 	right_tab = "prototype" if tab == "prototype" else "design"
 	if _design_scroll == null:
+		return
+	if state.dev_mode:
+		# Dev Mode keeps the Inspect tab; the choice applies when it ends.
 		return
 	_design_scroll.visible = right_tab == "design"
 	_prototype_scroll.visible = right_tab == "prototype"
@@ -647,11 +705,49 @@ func set_right_tab(tab: String) -> void:
 	canvas.prototype_mode = right_tab == "prototype"
 
 
+## Turns Dev Mode on or off: a read-only view of the file where the right
+## panel inspects the selection (InspectPanel), clicks pick the layer under
+## the pointer, hovering measures distances, and editing is switched off.
+func set_dev_mode(on: bool) -> void:
+	state.set_dev_mode(on)
+
+
+func _on_dev_mode_changed() -> void:
+	var on := state.dev_mode
+	if on:
+		canvas.end_text_edit()
+		canvas.end_crop_edit()
+		canvas.finish_path_session()
+		if _left_mode == "assets":
+			_show_left("layers")
+	canvas.dev_mode = on
+	canvas.spacing_overlay_id = ""
+	_design_tab.visible = not on
+	_prototype_tab.visible = not on
+	_inspect_tab.visible = on
+	_inspect_scroll.visible = on
+	if on:
+		_design_scroll.visible = false
+		_prototype_scroll.visible = false
+		canvas.prototype_mode = false
+		inspect.refresh()
+	else:
+		set_right_tab(right_tab)
+	for c in _edit_tools:
+		c.visible = not on
+	_dev_toggle.on = on
+	# Shrink or grow the tool bar around the tools it now shows.
+	_toolbar.reset_size()
+	_toolbar.set_anchors_and_offsets_preset(PRESET_CENTER_BOTTOM, PRESET_MODE_MINSIZE, 16)
+	_update_panels()
+	canvas.queue_redraw()
+
+
 func _update_view_menu() -> void:
 	if _view_menu == null:
 		return
-	Commands.fill_menu(_view_menu, ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "-", "zoom_50", "zoom_100", "zoom_200", "-", "toggle_pixel_grid", "toggle_rulers", "toggle_outlines", "-", "toggle_snap_pixel", "toggle_snap_objects"])
-	var checks := {"toggle_snap_pixel": canvas.snap_to_pixel_grid if canvas else true, "toggle_snap_objects": canvas.snap_to_objects if canvas else true, "toggle_pixel_grid": canvas.show_pixel_grid if canvas else true, "toggle_rulers": canvas.show_rulers if canvas else false, "toggle_outlines": canvas.outline_mode if canvas else false}
+	Commands.fill_menu(_view_menu, ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "-", "zoom_50", "zoom_100", "zoom_200", "-", "toggle_pixel_grid", "toggle_layout_grids", "toggle_rulers", "toggle_outlines", "-", "toggle_snap_pixel", "toggle_snap_objects"])
+	var checks := {"toggle_layout_grids": canvas.show_layout_grids if canvas else true, "toggle_snap_pixel": canvas.snap_to_pixel_grid if canvas else true, "toggle_snap_objects": canvas.snap_to_objects if canvas else true, "toggle_pixel_grid": canvas.show_pixel_grid if canvas else true, "toggle_rulers": canvas.show_rulers if canvas else false, "toggle_outlines": canvas.outline_mode if canvas else false}
 	for i in _view_menu.item_count:
 		var c = _view_menu.get_item_metadata(i)
 		if c is String and checks.has(c):
@@ -668,12 +764,12 @@ func _build_toolbar() -> PanelContainer:
 
 	_move_button = ToolbarButton.new("move", "Move (V)")
 	_move_button.pressed.connect(func():
-		state.set_tool(state.tool if state.tool in [AppState.Tool.MOVE, AppState.Tool.HAND] else AppState.Tool.MOVE))
+		state.set_tool(state.tool if state.tool in MOVE_TOOLS else AppState.Tool.MOVE))
 	row.add_child(_move_button)
 	var move_more := ToolbarButton.new("chevron_down", "Move tools", Vector2(16, 32))
 	move_more.icon_size = 12
 	row.add_child(move_more)
-	var move_menu := Commands.make_menu(["tool_move", "tool_hand"], _send)
+	var move_menu := Commands.make_menu(["tool_move", "tool_hand", "tool_scale"], _send)
 	move_more.add_child(move_menu)
 	move_more.pressed.connect(func(): _popup_above(move_menu, _move_button))
 
@@ -720,12 +816,21 @@ func _build_toolbar() -> PanelContainer:
 	_text_button.pressed.connect(func(): state.set_tool(AppState.Tool.TEXT))
 	row.add_child(_text_button)
 
+	_edit_tools = [_frame_button, frame_more, _shape_button, shape_more, _pen_button, pen_more, _text_button]
+
 	var sep := VSeparator.new()
 	sep.custom_minimum_size = Vector2(9, 0)
 	row.add_child(sep)
 	var actions := ToolbarButton.new("actions", "Actions (%s)" % Commands.shortcut_text("quick_actions"))
 	actions.pressed.connect(func(): _send("quick_actions"))
 	row.add_child(actions)
+	var sep2 := VSeparator.new()
+	sep2.custom_minimum_size = Vector2(9, 0)
+	row.add_child(sep2)
+	_dev_toggle = DevModeToggle.new()
+	_dev_toggle.tooltip_text = "Dev Mode (%s)" % Commands.shortcut_text("toggle_dev_mode")
+	_dev_toggle.pressed.connect(func(): _send("toggle_dev_mode"))
+	row.add_child(_dev_toggle)
 	return panel
 
 
@@ -767,11 +872,16 @@ func _popup_above(menu: PopupMenu, anchor: Control) -> void:
 
 func _show_context_menu(screen_position: Vector2) -> void:
 	var items := ["paste", "-", "select_all", "-", "zoom_fit"]
-	if not state.selection.is_empty():
+	if state.dev_mode:
+		items = ["select_all", "-", "zoom_fit"]
+		if not state.selection.is_empty():
+			var copy_as := ["copy_as_text"] if state.can_copy_as_text() else []
+			items = ["copy", ["Copy as", copy_as + ["copy_as_css", "copy_as_svg", "copy_as_png"]], "-", "select_parent", "zoom_selection", "-", "zoom_fit"]
+	elif not state.selection.is_empty():
 		items = ["copy", "cut", "paste"]
 		if state.clipboard_has_layers():
 			items.append("paste_over_selection")
-		items += [Commands.copy_paste_as(state.can_copy_as_text()), "-", "duplicate", "delete", "-", "frame_selection", "group"]
+		items += [Commands.copy_paste_as(state.can_copy_as_text()), "-", "duplicate", "delete", "rename", "-", "frame_selection", "group"]
 		if state.get_selected_nodes().any(func(n): return n.is_container()):
 			items.append("ungroup")
 		if state.can_use_as_mask():
@@ -833,6 +943,23 @@ func _show_left(mode: String) -> void:
 	_update_panels()
 
 
+## Ctrl+R: renames one selected layer in place in the layers panel, or
+## opens the bulk rename dialog for several.
+func rename_selection() -> void:
+	var ids := state.selection.filter(func(id): return state.document.get_node_by_id(id) != null)
+	if ids.is_empty():
+		return
+	if ids.size() == 1:
+		if _left_collapsed or _left_mode != "layers":
+			_show_left("layers")
+		layers.start_rename.call_deferred(ids[0])
+		return
+	if rename_dialog == null:
+		rename_dialog = BulkRenameDialog.new(state)
+		add_child(rename_dialog)
+	rename_dialog.open(ids)
+
+
 ## Selects the main component of the selected instance (opening its page)
 ## and brings it into view.
 func go_to_main_component() -> void:
@@ -871,9 +998,12 @@ func _update_panels() -> void:
 
 func _update_tool_buttons() -> void:
 	var t := state.tool
-	_move_button.icon_name = "hand" if t == AppState.Tool.HAND else "move"
-	_move_button.tooltip_text = "Hand tool (H)" if t == AppState.Tool.HAND else "Move (V)"
-	_move_button.active = t == AppState.Tool.MOVE or t == AppState.Tool.HAND
+	# The move button shows the move tool in use (Move, Hand or Scale).
+	var move_tool := t if t in MOVE_TOOLS else AppState.Tool.MOVE
+	var move_command := "tool_" + AppState.tool_icon(move_tool)
+	_move_button.icon_name = AppState.tool_icon(move_tool)
+	_move_button.tooltip_text = "%s (%s)" % [Commands.label(move_command), Commands.shortcut_text(move_command)]
+	_move_button.active = t in MOVE_TOOLS
 	var shape := state.last_shape_tool
 	var shape_command := "tool_" + AppState.tool_icon(shape)
 	_shape_button.icon_name = AppState.tool_icon(shape)

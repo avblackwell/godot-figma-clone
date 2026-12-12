@@ -22,11 +22,18 @@ signal path_edit_changed
 ## Text editing on the canvas started or ended, or its caret, selection or
 ## typing style changed.
 signal text_edit_changed
+## Dev Mode was turned on or off (see dev_mode).
+signal dev_mode_changed
+
+## Dev Mode: the file is open for inspecting, not editing. Only the move and
+## hand tools work, and the window lets through only commands that leave the
+## document as it is (see Commands.allowed_in_dev_mode()).
+var dev_mode := false
 
 ## The text layer being edited on the canvas, if any (set by the canvas).
 var text_session: TextEditSession
 
-enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL, ARROW, POLYGON, STAR, IMAGE, SECTION, SLICE }
+enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL, ARROW, POLYGON, STAR, IMAGE, SECTION, SLICE, SCALE }
 
 ## Region tools in the order the toolbar's frame menu lists them.
 const REGION_TOOLS := [Tool.FRAME, Tool.SECTION, Tool.SLICE]
@@ -77,6 +84,10 @@ var editing_path_id := ""
 var point_selection: Array = []
 ## Page id -> the selection that page had when it was last left.
 var _page_selection := {}
+## The ruler guide picked on the canvas: {"owner": "" (the page) or a frame
+## id, "index": int}, or {} when none is. A picked guide and a layer
+## selection never go together.
+var selected_guide := {}
 
 
 func _init() -> void:
@@ -126,6 +137,8 @@ static func tool_label(t: int) -> String:
 			return "Move"
 		Tool.HAND:
 			return "Hand tool"
+		Tool.SCALE:
+			return "Scale"
 		Tool.ARROW:
 			return "Arrow"
 	return DesignNode.type_label(node_type_for_tool(t))
@@ -137,6 +150,8 @@ static func tool_icon(t: int) -> String:
 			return "move"
 		Tool.HAND:
 			return "hand"
+		Tool.SCALE:
+			return "scale"
 		Tool.ARROW:
 			return "arrow"
 	return node_type_for_tool(t)
@@ -315,6 +330,8 @@ func _on_version_changed() -> void:
 # --- Tools ------------------------------------------------------------------
 
 func set_tool(t: int) -> void:
+	if dev_mode and t != Tool.MOVE and t != Tool.HAND:
+		return
 	if t != Tool.IMAGE:
 		pending_images = []
 	if t in SHAPE_TOOLS:
@@ -325,6 +342,16 @@ func set_tool(t: int) -> void:
 		return
 	tool = t
 	tool_changed.emit(t)
+
+
+func set_dev_mode(on: bool) -> void:
+	if on == dev_mode:
+		return
+	if on:
+		exit_path_edit()
+		set_tool(Tool.MOVE)
+	dev_mode = on
+	dev_mode_changed.emit()
 
 
 # --- Selection --------------------------------------------------------------
@@ -339,6 +366,8 @@ func set_selection(ids: Array) -> void:
 	if clean == selection:
 		return
 	selection = clean
+	if not clean.is_empty():
+		selected_guide = {}
 	set_paint_focus({})
 	if editing_path_id != "" and selection != [editing_path_id]:
 		exit_path_edit()
@@ -346,6 +375,7 @@ func set_selection(ids: Array) -> void:
 
 
 func clear_selection() -> void:
+	_drop_guide_pick()
 	set_selection([])
 
 
@@ -514,6 +544,7 @@ func _on_node_removed(id: String) -> void:
 func _on_document_reset() -> void:
 	exit_path_edit()
 	selection = []
+	selected_guide = {}
 	selection_changed.emit()
 
 
@@ -1002,6 +1033,87 @@ func nudge_selected(delta: Vector2) -> void:
 ## Turns the editable selection about the centre of its bounds. Containers
 ## carry their descendants (every layer is in page coordinates, so turning a
 ## whole subtree about one pivot keeps it together).
+## The colours, colour styles and colour variables used in the editable
+## selection and everything inside it (see SelectionColors.collect()).
+func get_selection_colors() -> Array:
+	return SelectionColors.collect(document, snapshot_subtrees(get_editable_ids()))
+
+
+## Changes every plain use of colour `from` in the editable selection (and
+## inside it) to `to`. With merge, picker drags fold into one undo step.
+func replace_selection_color(from: Color, to: Color, merge := false) -> void:
+	_edit_selection_tree(func(d): return SelectionColors.replace_color(d, from, to), "Change selection color", merge)
+
+
+## Swaps colour style `from_id` for `to_id` wherever the selection uses it.
+func swap_selection_style(from_id: String, to_id: String) -> void:
+	var style := document.library.get_style(to_id)
+	if style.is_empty() or str(style["kind"]) != DesignLibrary.KIND_PAINT or from_id == to_id:
+		return
+	_edit_selection_tree(func(d): return SelectionColors.replace_style(d, from_id, style), "Swap style")
+
+
+## Binds the selection's paints that use colour variable `from_id` to
+## `to_id` instead.
+func swap_selection_variable(from_id: String, to_id: String) -> void:
+	if document.library.get_variable(to_id).get("type") != DesignLibrary.TYPE_COLOR or from_id == to_id:
+		return
+	_edit_selection_tree(func(d):
+		var value: Variant = document.resolve_for_data(d, to_id)
+		var c := DesignLibrary.to_color(value) if value != null else Color.BLACK
+		return SelectionColors.replace_variable(d, from_id, to_id, c), "Swap variable")
+
+
+## Runs fn (layer data -> layer data) over the editable selection and its
+## descendants as one undo step.
+func _edit_selection_tree(fn: Callable, action: String, merge := false) -> void:
+	var before := snapshot_subtrees(get_editable_ids())
+	var after := {}
+	for id in before:
+		var d: Dictionary = fn.call(before[id])
+		if d != before[id]:
+			after[id] = d
+	for id in before.keys():
+		if not after.has(id):
+			before.erase(id)
+	commit_props(action, before, after, false, merge)
+
+
+## Renames `ids` with BulkRename.rename() as one undo step, numbering them
+## in layers panel order. Returns the number of layers whose name changed.
+func rename_layers(ids: Array, rename_to: String, match_text := "", start := 1) -> int:
+	var ordered := BulkRename.panel_order(document, ids)
+	var names := ordered.map(func(id): return document.get_node_by_id(id).name)
+	var renamed := BulkRename.rename(names, rename_to, match_text, start)
+	var before := {}
+	var after := {}
+	for i in ordered.size():
+		if renamed[i] == names[i]:
+			continue
+		var node := document.get_node_by_id(ordered[i])
+		before[node.id] = node.to_dict()
+		var d: Dictionary = before[node.id].duplicate()
+		d["name"] = renamed[i]
+		# Renamed text stops following its content.
+		d["auto_name"] = false
+		after[node.id] = d
+	commit_props("Rename layers", before, after)
+	return after.size()
+
+
+## Scales the editable selection by `factor` about one of its anchor points
+## (see LayerScaling.ANCHORS), with strokes, radii, effects and text sizes,
+## as one undo step.
+func scale_selected(factor: float, anchor := LayerScaling.DEFAULT_ANCHOR, action := "Scale") -> void:
+	var roots := get_editable_ids()
+	if roots.is_empty() or factor <= 0.0 or is_equal_approx(factor, 1.0):
+		return
+	var before := snapshot_subtrees(roots)
+	var point := LayerScaling.anchor_point(get_selection_bounds(), anchor)
+	apply_live(LayerScaling.scale_snapshot(before, factor, point))
+	commit_props(action, before, snapshot(before.keys()), true)
+
+
 func rotate_selected(degrees: float, action := "Rotate") -> void:
 	var roots := get_editable_ids()
 	if not can_rotate(roots):
@@ -1052,6 +1164,166 @@ func set_background(color: Color, before: Color, already_applied := false) -> vo
 	undo_redo.commit_action(not already_applied)
 
 
+# --- Ruler guides -----------------------------------------------------------
+
+## The guides of `owner`: the page's canvas guides for "", else a frame's.
+func guide_list(owner: String) -> Array:
+	if owner == "":
+		return document.current_page.guides
+	var node := document.get_node_by_id(owner)
+	return node.guides if node else []
+
+
+## Frames that can hold guides: top-level, unturned frames.
+func can_hold_guides(node: DesignNode) -> bool:
+	return node != null and node.is_frame() and document.is_top_level(node) and not node.is_transformed()
+
+
+## True when the guides of `owner` cannot be moved or removed on the canvas:
+## the page's guides are locked, or the frame holding them is.
+func guides_locked_for(owner: String) -> bool:
+	if document.current_page.guides_locked:
+		return true
+	var node := document.get_node_by_id(owner) if owner != "" else null
+	return node != null and node.locked
+
+
+## Picks a guide (and drops the layer selection), or clears the pick with {}.
+func select_guide(guide: Dictionary) -> void:
+	if guide == selected_guide:
+		return
+	selected_guide = guide.duplicate()
+	if not guide.is_empty() and not selection.is_empty():
+		selection = []
+		set_paint_focus({})
+		if editing_path_id != "":
+			exit_path_edit()
+		selection_changed.emit()
+	else:
+		selection_changed.emit()
+
+
+## The picked guide's data, or {} when none is picked (or it is gone).
+func get_selected_guide() -> Dictionary:
+	if selected_guide.is_empty():
+		return {}
+	var list := guide_list(str(selected_guide["owner"]))
+	var i := int(selected_guide["index"])
+	return list[i] if i >= 0 and i < list.size() else {}
+
+
+## Replaces the guides of each owner in `changes` ("" for the page, else a
+## frame id -> its new guide list) as one undo step.
+func set_guides(changes: Dictionary, action := "Change guides") -> void:
+	var page_before := document.current_page.guides.duplicate(true)
+	var page_after: Array = RulerGuide.normalize_list(changes[""]) if changes.has("") else page_before
+	var ids := changes.keys().filter(func(k): return k != "" and document.has_node_id(k))
+	var before := snapshot(ids)
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		d["guides"] = RulerGuide.normalize_list(changes[id])
+		after[id] = d
+	var nodes_change := before != after
+	if page_after == page_before and not nodes_change:
+		return
+	undo_redo.create_action(action)
+	if page_after != page_before:
+		undo_redo.add_do_method(on_page(document.set_page_guides.bind(page_after)))
+		undo_redo.add_undo_method(on_page(document.set_page_guides.bind(page_before)))
+	if nodes_change:
+		undo_redo.add_do_method(on_page(_apply_snapshot.bind(after)))
+		undo_redo.add_undo_method(on_page(_apply_snapshot.bind(before)))
+	undo_redo.add_do_method(_drop_guide_pick)
+	undo_redo.add_undo_method(_drop_guide_pick)
+	undo_redo.commit_action()
+
+
+func _drop_guide_pick() -> void:
+	if not selected_guide.is_empty():
+		selected_guide = {}
+		selection_changed.emit()
+
+
+## Adds a guide to `owner` ("" for the page) at `offset` (page coordinates
+## for the page, from the frame's top-left corner for a frame). Returns its
+## pick ({"owner", "index"}).
+func add_guide(owner: String, axis: int, offset: float, action := "Add guide") -> Dictionary:
+	var list := guide_list(owner).duplicate(true)
+	list.append(RulerGuide.make(axis, offset))
+	set_guides({owner: list}, action)
+	var pick := {"owner": owner, "index": guide_list(owner).size() - 1}
+	select_guide(pick)
+	return pick
+
+
+## Moves guide `index` of `from_owner` to `offset` in `to_owner` (which may
+## be the same). Returns its new pick.
+func move_guide(from_owner: String, index: int, to_owner: String, offset: float) -> Dictionary:
+	var src := guide_list(from_owner).duplicate(true)
+	if index < 0 or index >= src.size():
+		return {}
+	var g: Dictionary = src[index]
+	var moved := RulerGuide.make(int(g["axis"]), offset)
+	if to_owner == from_owner:
+		if src[index] == moved:
+			return {"owner": from_owner, "index": index}
+		src[index] = moved
+		set_guides({from_owner: src}, "Move guide")
+		var pick := {"owner": from_owner, "index": index}
+		select_guide(pick)
+		return pick
+	src.remove_at(index)
+	var dst := guide_list(to_owner).duplicate(true)
+	dst.append(moved)
+	set_guides({from_owner: src, to_owner: dst}, "Move guide")
+	var pick := {"owner": to_owner, "index": guide_list(to_owner).size() - 1}
+	select_guide(pick)
+	return pick
+
+
+func remove_guide(owner: String, index: int) -> void:
+	var list := guide_list(owner).duplicate(true)
+	if index < 0 or index >= list.size():
+		return
+	list.remove_at(index)
+	set_guides({owner: list}, "Remove guide")
+
+
+## Removes the picked guide. Returns false when no guide is picked.
+func remove_selected_guide() -> bool:
+	if get_selected_guide().is_empty():
+		return false
+	var pick := selected_guide
+	remove_guide(str(pick["owner"]), int(pick["index"]))
+	selected_guide = {}
+	selection_changed.emit()
+	return true
+
+
+## Removes every guide on the page, its frames' included, as one undo step.
+func remove_all_guides() -> void:
+	var changes := {}
+	if not document.current_page.guides.is_empty():
+		changes[""] = []
+	for node in document.nodes:
+		if not node.guides.is_empty():
+			changes[node.id] = []
+	if not changes.is_empty():
+		set_guides(changes, "Remove all guides")
+
+
+func set_guides_locked(locked: bool) -> void:
+	var before := document.current_page.guides_locked
+	if before == locked:
+		return
+	undo_redo.create_action("Lock guides" if locked else "Unlock guides")
+	undo_redo.add_do_method(on_page(document.set_guides_locked.bind(locked)))
+	undo_redo.add_undo_method(on_page(document.set_guides_locked.bind(before)))
+	undo_redo.add_do_method(_drop_guide_pick)
+	undo_redo.commit_action()
+
+
 # --- Pages ------------------------------------------------------------------
 
 ## Wraps an undo/redo callable so it runs on the page that is active now,
@@ -1071,6 +1343,7 @@ func switch_page(id: String) -> void:
 	if document.get_page(id) == null or document.current_page.id == id:
 		return
 	_page_selection[document.current_page.id] = selection.duplicate()
+	selected_guide = {}
 	document.set_current_page(id)
 	set_selection(_page_selection.get(id, []))
 
