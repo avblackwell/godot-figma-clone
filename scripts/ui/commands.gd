@@ -28,6 +28,15 @@ static func table() -> Dictionary:
 			"copy": ["Copy", c | KEY_C],
 			"cut": ["Cut", c | KEY_X],
 			"paste": ["Paste", c | KEY_V],
+			"paste_over_selection": ["Paste over selection", c | s | KEY_V],
+			"paste_to_replace": ["Paste to replace", c | s | KEY_R],
+			"copy_as_text": ["Copy as text", 0],
+			"copy_as_css": ["Copy as CSS", 0],
+			"copy_as_svg": ["Copy as SVG", 0],
+			"copy_as_png": ["Copy as PNG", c | s | KEY_C],
+			"copy_properties": ["Copy properties", c | a | KEY_C],
+			"paste_properties": ["Paste properties", c | a | KEY_V],
+			"import": ["Import…", 0],
 			"duplicate": ["Duplicate", c | KEY_D],
 			"delete": ["Delete", KEY_DELETE],
 			"select_all": ["Select all", c | KEY_A],
@@ -133,7 +142,7 @@ const DEV_MODE_COMMANDS := ["new", "open", "save", "save_as", "export", "close_t
 	"zoom_selection", "zoom_50", "zoom_100", "zoom_200", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid",
 	"toggle_snap_pixel", "toggle_snap_objects", "toggle_minimize", "toggle_ui", "tool_move", "tool_hand",
 	"previous_page", "next_page", "select_children", "select_parent", "go_to_main", "assets", "present",
-	"toggle_dev_mode"]
+	"toggle_dev_mode", "copy_as_text", "copy_as_css", "copy_as_svg", "copy_as_png"]
 
 
 static func allowed_in_dev_mode(command: String) -> bool:
@@ -160,11 +169,17 @@ static func shortcut_text(command: String) -> String:
 	return ev.as_text_keycode()
 
 
-## A popup menu of `commands` ("-" for a separator) that calls `handler`
-## with the command name.
+## The Copy/Paste as submenu, as an entry for make_menu() and fill_menu().
+static func copy_paste_as(with_text := true) -> Array:
+	var items := ["copy_as_text"] if with_text else []
+	return ["Copy/Paste as", items + ["copy_as_css", "copy_as_svg", "copy_as_png", "-", "copy_properties", "paste_properties", "-", "paste_to_replace"]]
+
+
+## A popup menu of `commands` ("-" for a separator, [label, commands] for a
+## submenu) that calls `handler` with the command name.
 static func make_menu(commands: Array, handler: Callable) -> PopupMenu:
 	var menu := PopupMenu.new()
-	fill_menu(menu, commands)
+	fill_menu(menu, commands, handler)
 	menu.index_pressed.connect(func(i):
 		var c = menu.get_item_metadata(i)
 		if c is String:
@@ -172,9 +187,17 @@ static func make_menu(commands: Array, handler: Callable) -> PopupMenu:
 	return menu
 
 
-static func fill_menu(menu: PopupMenu, commands: Array) -> void:
+static func fill_menu(menu: PopupMenu, commands: Array, handler := Callable()) -> void:
 	menu.clear()
+	for child in menu.get_children():
+		if child is PopupMenu:
+			menu.remove_child(child)
+			child.queue_free()
 	for c in commands:
+		if c is Array:
+			if handler.is_valid():
+				menu.add_submenu_node_item(c[0], make_menu(c[1], handler))
+			continue
 		if c == "-":
 			menu.add_separator()
 			continue
@@ -214,7 +237,9 @@ static func for_event(k: InputEventKey) -> String:
 			KEY_Q:
 				return "quit"
 			KEY_C:
-				return "copy"
+				if shift:
+					return "copy_as_png"
+				return "copy_properties" if alt else "copy"
 			KEY_X:
 				return "text_strikethrough" if shift else "cut"
 			KEY_U:
@@ -224,7 +249,9 @@ static func for_event(k: InputEventKey) -> String:
 			KEY_7, KEY_AMPERSAND:
 				return "text_number_list" if shift else ""
 			KEY_V:
-				return "paste"
+				if shift:
+					return "paste_over_selection"
+				return "paste_properties" if alt else "paste"
 			KEY_D:
 				return "duplicate"
 			KEY_A:
@@ -232,7 +259,9 @@ static func for_event(k: InputEventKey) -> String:
 			KEY_F:
 				return "find"
 			KEY_R:
-				return "" if shift or alt else "rename"
+				if shift:
+					return "" if alt else "paste_to_replace"
+				return "" if alt else "rename"
 			KEY_K:
 				if alt:
 					return "create_component"

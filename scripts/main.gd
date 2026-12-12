@@ -35,6 +35,11 @@ var _export_file_dialog: FileDialog
 ## Files waiting for the user to pick where to save them.
 var _pending_export: Array = []
 var _image_dialog: FileDialog
+## File ▸ Import…: SVG files, images and design files.
+var _import_dialog: FileDialog
+## The tab that SVG files chosen in the Place image dialog go into (they are
+## imported as layers, not placed as images).
+var _svg_target: EditorWorkspace
 ## Called with the chosen image entries when the image dialog closes.
 var _image_dialog_target := Callable()
 var _confirm: ConfirmationDialog
@@ -229,7 +234,11 @@ func run_command(command: String) -> void:
 		"tool_image":
 			if active():
 				var ws := active()
+				_svg_target = ws
 				choose_images(func(entries): ws.state.begin_place_images(entries))
+		"import":
+			if active() == null or not state.dev_mode:
+				_import_dialog.popup_centered_ratio(0.6)
 		"quick_actions":
 			_quick_actions.open_centered_in(Rect2(get_screen_position(), size))
 		"quit":
@@ -310,7 +319,17 @@ func _build_dialogs() -> void:
 	var patterns := ", ".join(ImagePaint.EXTENSIONS.map(func(e): return "*." + e))
 	_image_dialog.filters = PackedStringArray(["%s ; Images" % patterns])
 	_image_dialog.files_selected.connect(_on_images_selected)
+	_image_dialog.canceled.connect(func(): _svg_target = null)
 	add_child(_image_dialog)
+
+	_import_dialog = FileDialog.new()
+	_import_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_import_dialog.use_native_dialog = true
+	_import_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
+	_import_dialog.title = "Import"
+	_import_dialog.filters = PackedStringArray(["%s, *.%s ; Images, SVG and design files" % [patterns, DesignDocument.FILE_EXTENSION]])
+	_import_dialog.files_selected.connect(func(paths): import_files(paths, Vector2.INF))
+	add_child(_import_dialog)
 
 	_confirm = ConfirmationDialog.new()
 	_confirm.title = "Unsaved changes"
@@ -353,9 +372,19 @@ func choose_images(then: Callable) -> void:
 
 func _on_images_selected(paths: PackedStringArray) -> void:
 	var then := _image_dialog_target
+	var svg_target := _svg_target
 	_image_dialog_target = Callable()
+	_svg_target = null
 	if active() == null:
 		return
+	if svg_target == active():
+		# Place image: SVG files come in as editable layers.
+		var svgs := _svg_paths(paths)
+		if not svgs.is_empty():
+			_import_svgs(active(), svgs, active().canvas.get_view_center())
+			paths = PackedStringArray(Array(paths).filter(func(p): return not svgs.has(p)))
+			if paths.is_empty():
+				return
 	var entries := _import_images(active(), paths)
 	if not entries.is_empty() and then.is_valid():
 		then.call(entries)
@@ -375,9 +404,16 @@ func _import_images(ws: EditorWorkspace, paths: PackedStringArray) -> Array:
 	return entries
 
 
-## Images dropped on the window are placed where they were dropped; a
-## dropped design file is opened.
+## Images and SVG files dropped on the window are placed where they were
+## dropped (SVG files as editable layers); a dropped design file is opened.
 func _on_files_dropped(paths: PackedStringArray) -> void:
+	import_files(paths, Vector2.ZERO)
+
+
+## Opens design files and brings images and SVG files into the active tab
+## (a new one if none is open): at the drop point when `at` is
+## Vector2.ZERO, in the middle of the view otherwise.
+func import_files(paths: PackedStringArray, at: Vector2) -> void:
 	var image_paths := PackedStringArray()
 	for path in paths:
 		if path.get_extension().to_lower() == DesignDocument.FILE_EXTENSION:
@@ -389,9 +425,38 @@ func _on_files_dropped(paths: PackedStringArray) -> void:
 	var ws := active() if active() else new_tab()
 	if ws.state.dev_mode:
 		return
-	var entries := _import_images(ws, image_paths)
+	var center := ws.canvas.get_drop_point() if at == Vector2.ZERO else ws.canvas.get_view_center()
+	var svgs := _svg_paths(image_paths)
+	if not svgs.is_empty():
+		_import_svgs(ws, svgs, center)
+	var rest := PackedStringArray(Array(image_paths).filter(func(p): return not svgs.has(p)))
+	if rest.is_empty():
+		return
+	var entries := _import_images(ws, rest)
 	if not entries.is_empty():
-		ws.state.place_images(entries, ws.canvas.get_drop_point(), "Place image")
+		ws.state.place_images(entries, center, "Place image")
+
+
+static func _svg_paths(paths: PackedStringArray) -> PackedStringArray:
+	return PackedStringArray(Array(paths).filter(func(p): return p.get_extension().to_lower() == "svg"))
+
+
+## Imports SVG files side by side, the first centred on `center`.
+func _import_svgs(ws: EditorWorkspace, paths: PackedStringArray, center: Vector2) -> void:
+	var failed := []
+	var made := []
+	for path in paths:
+		var id := ws.state.import_svg_file(path, center)
+		if id == "":
+			failed.append(path.get_file())
+			continue
+		made.append(id)
+		var frame := ws.state.document.get_node_by_id(id)
+		center.x = frame.position.x + frame.size.x + 40.0 + frame.size.x * 0.5
+	if made.size() > 1:
+		ws.state.set_selection(made)
+	if not failed.is_empty():
+		_show_error("Could not read %s as SVG." % ", ".join(failed))
 
 
 func _show_open_dialog() -> void:
