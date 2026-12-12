@@ -166,7 +166,20 @@ static func shortcut_text(command: String) -> String:
 	ev.command_or_control_autoremap = (key & KEY_MASK_CMD_OR_CTRL) != 0
 	ev.shift_pressed = (key & KEY_MASK_SHIFT) != 0
 	ev.alt_pressed = (key & KEY_MASK_ALT) != 0
-	return ev.as_text_keycode()
+	var text := ev.as_text_keycode()
+	# Show punctuation keys as the characters printed on them.
+	var parts := text.split("+")
+	var last := parts[parts.size() - 1]
+	if KEY_SYMBOLS.has(last):
+		parts[parts.size() - 1] = KEY_SYMBOLS[last]
+	return "+".join(parts)
+
+
+const KEY_SYMBOLS := {
+	"BracketLeft": "[", "BracketRight": "]", "Equal": "=", "Minus": "-",
+	"Apostrophe": "'", "Backslash": "\\", "Slash": "/", "Comma": ",",
+	"Period": ".", "Semicolon": ";", "QuoteLeft": "`",
+}
 
 
 ## The Copy/Paste as submenu, as an entry for make_menu() and fill_menu().

@@ -9,9 +9,13 @@ var active := false:
 		queue_redraw()
 var icon_size := 16.0
 ## Selected look for navigation items: soft background instead of solid accent.
+## (Every toggle in the panels has that look now; see `accent`.)
 var soft_active := false
 ## Drawn as one option of a segmented control (white chip when active).
 var segment := false
+## Tools in the floating tool bar: a solid accent background when active.
+## Other toggles (panel options, rail items) use a soft grey one.
+var accent := false
 
 
 func _init(p_icon := "", p_tooltip := "", p_size := Vector2(32, 32)) -> void:
@@ -27,16 +31,17 @@ func _init(p_icon := "", p_tooltip := "", p_size := Vector2(32, 32)) -> void:
 func _draw() -> void:
 	var r := Rect2(Vector2.ZERO, size)
 	var color := UiTheme.TEXT
+	var radius := 6 if size.y >= 30 else UiTheme.RADIUS
 	if disabled:
-		color = Color(UiTheme.TEXT, 0.3)
+		color = UiTheme.TEXT_TERTIARY
 	elif active and segment:
 		draw_style_box(UiTheme.bordered(UiTheme.PANEL, UiTheme.BORDER, 4), r)
-	elif active and soft_active:
-		draw_style_box(UiTheme.box(UiTheme.HOVER.darkened(0.03), 6), r)
-	elif active:
-		draw_style_box(UiTheme.box(UiTheme.ACCENT, 6), r)
+	elif active and accent:
+		draw_style_box(UiTheme.box(UiTheme.ACCENT.darkened(0.06) if is_hovered() else UiTheme.ACCENT, radius), r)
 		color = Color.WHITE
+	elif active:
+		draw_style_box(UiTheme.box(UiTheme.SELECTED, radius), r)
 	elif is_hovered() or (toggle_mode and button_pressed):
-		draw_style_box(UiTheme.box(UiTheme.HOVER, 6), r)
+		draw_style_box(UiTheme.box(UiTheme.HOVER, radius), r)
 	var icon_rect := Rect2((size - Vector2(icon_size, icon_size)) * 0.5, Vector2(icon_size, icon_size))
 	Icons.draw(self, icon_name, icon_rect, color)

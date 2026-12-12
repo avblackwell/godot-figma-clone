@@ -190,9 +190,13 @@ tests/rough_edges_tests.gd Group angles, turned-layer snapping, exact masks, Exc
 tools/screenshot.gd Renders the screenshot above
 tools/effects_preview.gd Renders a sample of every effect
 tools/dev_mode_preview.gd Renders Dev Mode screenshots
+tools/chrome_tour.gd Renders every part of the editor chrome (panels, popovers,
+                    menus, dialogs, Dev Mode, Present mode, Home) for visual review
 export_presets.cfg  Linux, Windows and macOS export presets
 .github/workflows/  tests.yml runs the tests; build.yml packages the builds
 ```
+
+The look of the chrome lives in `scripts/ui/ui_theme.gd`: colour and size tokens (`FIELD_HEIGHT`, `RADIUS`, `POPOVER_RADIUS`, `SELECTED` and the rest), the Godot theme that styles fields, dropdowns, check boxes, switches, menus, lists and dialogs, and the `PrimaryButton`, `SecondaryButton` and `ChipButton` variations. Icon buttons are `ToolbarButton`s: tools in the floating tool bar show a solid accent when active (`accent`), every other toggle a soft grey.
 
 The model knows nothing about the UI. Every edit goes through `AppState` as one of four operations (insert layers, remove layers, set properties, reorder), each recorded in Godot's `UndoRedo`. The document's `nodes` and `background` always refer to the open page; layer edits are recorded through `AppState.on_page()` so undo and redo switch back to the page they belong to. Frames and groups fit the same scheme: a layer's container is just its `parent_id` property, layers keep absolute coordinates, and structural edits such as grouping are recorded as a diff of those four operations (`AppState.commit_structure`). Frames clip by intersecting outlines with `Geometry2D`. The small set of operations is the natural unit to sync for multiplayer.
 
