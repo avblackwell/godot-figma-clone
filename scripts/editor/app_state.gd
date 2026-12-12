@@ -42,6 +42,14 @@ const REGION_TOOLS := [Tool.FRAME, Tool.SECTION, Tool.SLICE]
 const SHAPE_TOOLS := [Tool.RECT, Tool.LINE, Tool.ARROW, Tool.ELLIPSE, Tool.POLYGON, Tool.STAR]
 
 const CLIPBOARD_FORMAT := "godot-design-clipboard"
+## Copy as PNG renders at twice the layer size, like other design tools.
+const PNG_COPY_SCALE := 2.0
+## What Copy properties carries for every layer, and for text layers.
+const COPIED_PROPERTIES := ["fills", "strokes", "stroke_width", "stroke_align", "blend_mode", "opacity",
+	"effects", "corner_radius", "fill_style_id", "stroke_style_id", "effect_style_id", "exports"]
+const TEXT_PROPERTIES := ["font_family", "font_weight", "font_italic", "font_size", "line_height",
+	"line_height_unit", "letter_spacing", "text_align", "text_align_vertical", "text_decoration", "text_case",
+	"paragraph_spacing", "paragraph_indent", "list_type", "text_style_id"]
 ## Room left around layers wrapped in a new section.
 const SECTION_PADDING := 40.0
 
@@ -62,6 +70,14 @@ var _saved_version := 0
 ## shows: {"key": "fills" | "strokes", "index": int, "stop": int}, or {}.
 var paint_focus := {}
 var _clipboard := ""
+## Stands in for the system clipboard's text where there is none.
+var _text_clipboard := ""
+## The last Copy as PNG, and the clipboard text right after it (to tell
+## whether something else has been copied since).
+var _png_clipboard: Image = null
+var _png_marker := ""
+## Copy properties: the copied keys and "_type", the source layer's type.
+var _properties_clipboard := {}
 ## The vector layer whose points are being edited, or "".
 var editing_path_id := ""
 ## Indices of the selected vertices while editing points.
@@ -2212,6 +2228,20 @@ func send_to_back() -> void:
 
 # --- Clipboard --------------------------------------------------------------
 
+## The system clipboard's text. Without a system clipboard (headless runs)
+## an internal one stands in, so every clipboard command still works.
+func get_clipboard_text() -> String:
+	if DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD):
+		return DisplayServer.clipboard_get()
+	return _text_clipboard
+
+
+func set_clipboard_text(text: String) -> void:
+	_text_clipboard = text
+	if DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD):
+		DisplayServer.clipboard_set(text)
+
+
 func copy_selected() -> bool:
 	var nodes := get_selected_nodes()
 	if nodes.is_empty():
@@ -2223,8 +2253,8 @@ func copy_selected() -> bool:
 			data.append(document.get_node_by_id(id).to_dict())
 	var image_data := document.encode_images(DesignDocument.used_image_hashes(data.map(func(d): return DesignNode.from_dict(d)).filter(func(n): return n != null)))
 	_clipboard = JSON.stringify({"format": CLIPBOARD_FORMAT, "nodes": data, "images": image_data})
-	if DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD):
-		DisplayServer.clipboard_set(_clipboard)
+	_png_clipboard = null
+	set_clipboard_text(_clipboard)
 	return true
 
 
@@ -2233,52 +2263,338 @@ func cut_selected() -> void:
 		delete_nodes(selection.duplicate(), "Cut")
 
 
+## Layers copied in the editor: {"nodes": [...], "images": {...}}, or {}.
+## The system clipboard wins; without layers there, the last layers copied
+## in this tab are used.
+func _clipboard_layers() -> Dictionary:
+	var text := get_clipboard_text()
+	var parsed: Variant = JSON.parse_string(text) if text.contains(CLIPBOARD_FORMAT) else null
+	if not (parsed is Dictionary and str(parsed.get("format", "")) == CLIPBOARD_FORMAT):
+		parsed = JSON.parse_string(_clipboard) if _clipboard != "" else null
+	if not (parsed is Dictionary) or not (parsed.get("nodes") is Array):
+		return {}
+	return parsed
+
+
 ## Pastes at the copied position with fresh ids: into the selected frame if
 ## one frame is selected, otherwise into the layers' original container if it
 ## still exists, otherwise onto the page. Pasted layers go to the front.
 func paste() -> void:
-	var text := ""
-	if DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD):
-		text = DisplayServer.clipboard_get()
-	var parsed: Variant = JSON.parse_string(text) if text != "" else null
-	if not (parsed is Dictionary and str(parsed.get("format", "")) == CLIPBOARD_FORMAT):
-		parsed = JSON.parse_string(_clipboard) if _clipboard != "" else null
-	if not (parsed is Dictionary) or not (parsed.get("nodes") is Array):
+	var before := capture()
+	var roots := _paste_layers({})
+	if roots.is_empty():
 		return
+	_normalize_order()
+	commit_structure("Paste", before)
+	set_selection(roots)
+
+
+## Adds a copy of the clipboard's layers and returns the ids of its top
+## layers (nothing is recorded for undo: callers wrap this in capture() and
+## commit_structure()). `place` may hold "parent" (the container to paste
+## into, "" for the page), "index" (where in the layer list), and "at" (a
+## point for the top-left corner of the pasted layers) or "center".
+func _paste_layers(place: Dictionary) -> Array:
+	var parsed := _clipboard_layers()
+	if parsed.is_empty():
+		return []
 	if parsed.get("images") is Dictionary:
 		document.add_encoded_images(parsed["images"])
 	var items: Array = parsed["nodes"].filter(func(item): return item is Dictionary and DesignNode.from_dict(item) != null)
 	if items.is_empty():
-		return
+		return []
 	var target := ""
 	var selected := get_selected_nodes()
-	if selected.size() == 1 and (selected[0].is_frame() or selected[0].is_section()) and not selected[0].is_instance() and not document.is_inside_instance(selected[0].id):
+	if place.is_empty() and selected.size() == 1 and (selected[0].is_frame() or selected[0].is_section()) and not selected[0].is_instance() and not document.is_inside_instance(selected[0].id):
 		target = selected[0].id
 	var ids := {}
 	for item in items:
 		ids[str(item.get("id", ""))] = true
-	var before := capture()
 	var roots := []
 	# Copies remember their original container; resolve it per root.
 	var copies := _copy_dicts(items, "", Vector2.ZERO)
 	_keep_cut_component_ids(copies)
+	var forced_parent: Variant = str(place.get("parent", "")) if place.has("parent") else null
 	for i in copies.size():
 		var node: DesignNode = copies[i]
 		var original_parent := str(items[i].get("parent_id", ""))
 		if not ids.has(original_parent):
-			var parent := document.get_node_by_id(original_parent)
-			var usable := parent != null and parent.can_hold(node.type) and not parent.is_instance() and not document.is_inside_instance(original_parent)
-			var target_ok := target != "" and document.get_node_by_id(target).can_hold(node.type)
-			node.parent_id = target if target_ok else (original_parent if usable else "")
-			roots.append(node.id)
+			if forced_parent != null:
+				var holder := document.get_node_by_id(forced_parent)
+				node.parent_id = forced_parent if holder != null and holder.can_hold(node.type) else ""
+			else:
+				var parent := document.get_node_by_id(original_parent)
+				var usable := parent != null and parent.can_hold(node.type) and not parent.is_instance() and not document.is_inside_instance(original_parent)
+				var target_ok := target != "" and document.get_node_by_id(target).can_hold(node.type)
+				node.parent_id = target if target_ok else (original_parent if usable else "")
+			roots.append(node)
+	if place.has("at") or place.has("center"):
+		var bounds := Rect2()
+		for k in roots.size():
+			bounds = roots[k].get_bounds() if k == 0 else bounds.merge(roots[k].get_bounds())
+		var delta: Vector2 = place["at"] - bounds.position if place.has("at") else place["center"] - bounds.get_center()
+		delta = delta.round()
+		for node in copies:
+			node.position += delta
 	link_component_copies(copies)
 	document.begin_batch()
+	var index := int(place.get("index", -1))
 	for node in copies:
-		document.add_node(node)
+		document.add_node(node, index)
+		if index >= 0:
+			index += 1
 	document.end_batch()
+	return roots.map(func(n): return n.id)
+
+
+## Pastes whatever the clipboard holds, the way the Paste command does:
+## layers copied in the editor, an image, SVG markup (as editable layers) or
+## plain text (as a new text layer), centred on `center` when it comes from
+## outside the editor.
+func paste_from_clipboard(center: Vector2) -> void:
+	var text := get_clipboard_text()
+	if text.contains(CLIPBOARD_FORMAT):
+		paste()
+	elif _png_clipboard != null and text == _png_marker and not _system_has_image():
+		_paste_png(center)
+	elif paste_clipboard_image(center):
+		pass
+	elif SvgImporter.looks_like_svg(text):
+		import_svg(text, center, "SVG", "Paste")
+	elif text.strip_edges() != "":
+		paste_text_layer(text, center)
+	else:
+		paste()
+
+
+func _system_has_image() -> bool:
+	return DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD) and DisplayServer.clipboard_has_image()
+
+
+func _paste_png(center: Vector2) -> void:
+	var key := document.add_image_data(_png_clipboard)
+	if key != "":
+		place_images([{"hash": key, "name": ""}], center, "Paste")
+
+
+## Plain text pasted onto the canvas becomes an auto width text layer
+## centred on `center` (or into the selected frame, like other pastes).
+func paste_text_layer(text: String, center: Vector2) -> String:
+	text = text.replace("\r\n", "\n").replace("\r", "\n")
+	if text.length() > 100000:
+		text = text.left(100000)
+	var node := DesignNode.create(DesignNode.TYPE_TEXT)
+	node.apply_dict({"text": text, "font_size": 12.0, "text_resize": DesignNode.RESIZE_AUTO_WIDTH}, false)
+	node.fit_text()
+	node.position = (center - node.size * 0.5).round()
+	var selected := get_selected_nodes()
+	if selected.size() == 1 and selected[0].is_frame() and not selected[0].is_instance() and not document.is_inside_instance(selected[0].id):
+		node.parent_id = selected[0].id
+	var before := capture()
+	document.add_node(node)
 	_normalize_order()
 	commit_structure("Paste", before)
+	set_selection([node.id])
+	return node.id
+
+
+## Paste over selection (Ctrl+Shift+V): the copied layers go next to the
+## selected layer, in front of it in the same container, with their top-left
+## corner on the selection's. With nothing selected it is a normal paste.
+func paste_over_selection(center: Vector2) -> void:
+	var selected := get_selected_nodes()
+	if selected.is_empty() or not text_has_layers():
+		paste_from_clipboard(center)
+		return
+	var top: DesignNode = selected[-1]
+	var child_map := document.get_child_map()
+	var after_index := document.index_of(top.id) + document.get_descendant_ids(top.id, child_map).size() + 1
+	var parent_id := top.parent_id
+	if document.is_inside_instance(top.id):
+		parent_id = ""
+		after_index = -1
+	var before := capture()
+	var roots := _paste_layers({"parent": parent_id, "index": after_index, "at": get_selection_bounds(false).position})
+	if roots.is_empty():
+		return
+	_normalize_order()
+	commit_structure("Paste over selection", before)
 	set_selection(roots)
+
+
+## Paste to replace (Ctrl+Shift+R): each selected layer is swapped for a copy
+## of the clipboard's layers, centred where it was, in the same container
+## and place in the layer order, taking over its constraints.
+func paste_to_replace() -> void:
+	var targets := get_selected_nodes().filter(func(n): return not document.is_inside_instance(n.id))
+	if targets.is_empty() or not text_has_layers():
+		return
+	var before := capture()
+	var all_roots := []
+	for target in targets:
+		var roots := _paste_layers({"parent": target.parent_id, "index": document.index_of(target.id), "center": target.get_bounds().get_center()})
+		for id in roots:
+			var node := document.get_node_by_id(id)
+			if node != null:
+				document.set_node_props(id, {"constraint_h": target.constraint_h, "constraint_v": target.constraint_v})
+		all_roots.append_array(roots)
+	var child_map := document.get_child_map()
+	var doomed := []
+	for target in targets:
+		if document.has_node_id(target.id):
+			doomed.append_array([target.id] + document.get_descendant_ids(target.id, child_map))
+	for id in doomed:
+		if document.has_node_id(id):
+			document.remove_node(id)
+	_remove_empty_groups()
+	_normalize_order()
+	commit_structure("Paste to replace", before)
+	set_selection(all_roots.filter(func(id): return document.has_node_id(id)))
+
+
+## True when the clipboard holds layers copied in the editor.
+func text_has_layers() -> bool:
+	return not _clipboard_layers().is_empty()
+
+
+# --- Copy as ----------------------------------------------------------------
+
+## What Copy as SVG and Copy as PNG write: the selected layer, or several
+## layers together over their combined bounds.
+func selection_export_target() -> Dictionary:
+	var nodes := get_selected_nodes()
+	if nodes.is_empty():
+		return {}
+	if nodes.size() == 1:
+		return DesignExporter.layer_target(document, nodes[0])
+	var child_map := document.get_child_map()
+	return {
+		"id": "",
+		"document": document,
+		"name": "Selection",
+		"roots": nodes,
+		"child_map": child_map,
+		"bounds": DesignExporter.content_bounds(nodes, child_map),
+		"background": Color(0, 0, 0, 0),
+		"settings": [],
+	}
+
+
+## Copy as SVG: the selection as SVG markup, on the clipboard as text.
+func copy_as_svg() -> bool:
+	var target := selection_export_target()
+	if target.is_empty() or not target["bounds"].has_area():
+		return false
+	set_clipboard_text(DesignExporter.to_svg(target, 1.0))
+	_png_clipboard = null
+	return true
+
+
+## Copy as PNG (Ctrl+Shift+C): the selection rendered at 2x. Godot cannot
+## put images on the system clipboard itself, so SystemClipboard hands the
+## PNG to the platform's clipboard tool; pasting in the editor uses the
+## image kept here either way.
+func copy_as_png() -> bool:
+	var target := selection_export_target()
+	if target.is_empty() or not target["bounds"].has_area():
+		return false
+	var img := DesignExporter.render_image(target, PNG_COPY_SCALE)
+	if img == null:
+		return false
+	_png_clipboard = img
+	if not SystemClipboard.set_png(img.save_png_to_buffer()):
+		# Nothing else to paste: clear text so Paste picks the image.
+		set_clipboard_text("")
+	_png_marker = get_clipboard_text()
+	return true
+
+
+## Copy as text: the characters of the selected text layers (and text
+## layers inside selected frames and groups), one layer per line.
+func copy_as_text() -> bool:
+	var parts := PackedStringArray()
+	var child_map := document.get_child_map()
+	for node in get_selected_nodes():
+		for id in [node.id] + document.get_descendant_ids(node.id, child_map):
+			var n := document.get_node_by_id(id)
+			if n.type == DesignNode.TYPE_TEXT and n.visible:
+				parts.append(n.text)
+	if parts.is_empty():
+		return false
+	set_clipboard_text("\n".join(parts))
+	_png_clipboard = null
+	return true
+
+
+## Copy as code ▸ CSS: a CSS block per selected layer.
+func copy_as_css() -> bool:
+	var nodes := get_selected_nodes()
+	if nodes.is_empty():
+		return false
+	var blocks := PackedStringArray()
+	for node in nodes:
+		blocks.append(CssSnippet.for_node(document, node))
+	set_clipboard_text("\n\n".join(blocks))
+	_png_clipboard = null
+	return true
+
+
+func can_copy_as_text() -> bool:
+	var child_map := document.get_child_map()
+	for node in get_selected_nodes():
+		for id in [node.id] + document.get_descendant_ids(node.id, child_map):
+			if document.get_node_by_id(id).type == DesignNode.TYPE_TEXT:
+				return true
+	return false
+
+
+## Copy properties (Ctrl+Alt+C): the look of the first selected layer.
+func copy_properties() -> bool:
+	var nodes := get_selected_nodes()
+	if nodes.is_empty():
+		return false
+	var d: Dictionary = nodes[-1].to_dict()
+	var props := {}
+	for key in COPIED_PROPERTIES + TEXT_PROPERTIES:
+		if d.has(key):
+			props[key] = d[key] if not (d[key] is Array or d[key] is Dictionary) else d[key].duplicate(true)
+	props["_type"] = nodes[-1].type
+	_properties_clipboard = props
+	return true
+
+
+func has_copied_properties() -> bool:
+	return not _properties_clipboard.is_empty()
+
+
+## Paste properties (Ctrl+Alt+V): applies the copied look to every selected
+## layer, as far as each layer type has those properties.
+func paste_properties() -> void:
+	if _properties_clipboard.is_empty():
+		return
+	var ids := get_selected_nodes().map(func(n): return n.id)
+	var before := snapshot(ids)
+	var after := {}
+	for id in before:
+		var node := document.get_node_by_id(id)
+		var d: Dictionary = before[id].duplicate(true)
+		for key in COPIED_PROPERTIES:
+			if not _properties_clipboard.has(key):
+				continue
+			if key == "fills" and node.type == DesignNode.TYPE_LINE:
+				continue
+			if key == "corner_radius" and not node.type in [DesignNode.TYPE_RECT, DesignNode.TYPE_FRAME, DesignNode.TYPE_POLYGON, DesignNode.TYPE_STAR]:
+				continue
+			if key == "blend_mode" and node.is_container() != DesignNode.is_container_type(_properties_clipboard["_type"]):
+				continue
+			d[key] = _properties_clipboard[key].duplicate(true) if (_properties_clipboard[key] is Array or _properties_clipboard[key] is Dictionary) else _properties_clipboard[key]
+		if node.type == DesignNode.TYPE_TEXT and _properties_clipboard["_type"] == DesignNode.TYPE_TEXT:
+			for key in TEXT_PROPERTIES:
+				if _properties_clipboard.has(key):
+					d[key] = _properties_clipboard[key]
+			d["styles"] = []
+		after[id] = d
+	commit_props("Paste properties", before, after)
 
 
 # --- Images -----------------------------------------------------------------
@@ -2371,12 +2687,42 @@ func paste_clipboard_image(center: Vector2) -> bool:
 	return true
 
 
+## Imports SVG markup as editable layers: a frame named `name` holding the
+## SVG's groups, paths, shapes and text, centred on `center`, as one undo
+## step. Returns the frame's id, or "" when the markup could not be read.
+func import_svg(text: String, center: Vector2, name := "SVG", action := "Import SVG") -> String:
+	var result := SvgImporter.import_svg(text, name, document)
+	var nodes: Array = result["nodes"]
+	if nodes.is_empty():
+		return ""
+	var frame: DesignNode = nodes[0]
+	var offset := (center - frame.size * 0.5).round() - frame.position
+	for node in nodes:
+		node.position += offset
+	var before := capture()
+	document.begin_batch()
+	for node in nodes:
+		document.add_node(node)
+	document.end_batch()
+	_remove_empty_groups()
+	_normalize_order()
+	commit_structure(action, before)
+	set_selection([frame.id])
+	return frame.id
+
+
+## Reads an SVG file and imports it (see import_svg()).
+func import_svg_file(path: String, center: Vector2) -> String:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null or f.get_length() > SvgImporter.MAX_BYTES:
+		return ""
+	var text := f.get_as_text()
+	return import_svg(text, center, path.get_file().get_basename(), "Import SVG")
+
+
 ## True when the system clipboard holds layers copied from this editor.
 func clipboard_has_layers() -> bool:
-	if not DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD):
-		return _clipboard != ""
-	var text := DisplayServer.clipboard_get()
-	return text.contains(CLIPBOARD_FORMAT)
+	return get_clipboard_text().contains(CLIPBOARD_FORMAT)
 
 
 # --- Components -----------------------------------------------------------------

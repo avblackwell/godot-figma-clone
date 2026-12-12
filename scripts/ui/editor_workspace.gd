@@ -146,10 +146,26 @@ func run_command(command: String) -> void:
 		"cut":
 			state.cut_selected()
 		"paste":
-			# Layers copied in the editor win; otherwise an image on the
-			# system clipboard is placed in the middle of the view.
-			if state.clipboard_has_layers() or not state.paste_clipboard_image(canvas.get_view_center()):
-				state.paste()
+			# Layers copied in the editor win; otherwise an image, SVG
+			# markup or text on the system clipboard is placed in the middle
+			# of the view.
+			state.paste_from_clipboard(canvas.get_view_center())
+		"paste_over_selection":
+			state.paste_over_selection(canvas.get_view_center())
+		"paste_to_replace":
+			state.paste_to_replace()
+		"copy_as_text":
+			state.copy_as_text()
+		"copy_as_css":
+			state.copy_as_css()
+		"copy_as_svg":
+			state.copy_as_svg()
+		"copy_as_png":
+			state.copy_as_png()
+		"copy_properties":
+			state.copy_properties()
+		"paste_properties":
+			state.paste_properties()
 		"duplicate":
 			state.duplicate_selected()
 		"delete":
@@ -354,7 +370,7 @@ func _run_text_edit_command(command: String) -> bool:
 			session.copy()
 		"cut":
 			session.cut()
-		"paste":
+		"paste", "paste_over_selection":
 			session.paste()
 		"select_all":
 			session.select_all()
@@ -542,8 +558,8 @@ func _header_margin() -> MarginContainer:
 func _main_menu() -> PopupMenu:
 	var menu := PopupMenu.new()
 	for entry in [
-		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "export", "-", "close_tab", "quit"]],
-		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find", "rename", "-", "variables"]],
+		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "import", "export", "-", "close_tab", "quit"]],
+		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "paste_over_selection", "duplicate", "delete", "-", Commands.copy_paste_as(), "-", "select_all", "deselect", "find", "rename", "-", "variables"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "toggle_layout_grids", "-", "toggle_lock_guides", "remove_all_guides", "-", "toggle_snap_pixel", "toggle_snap_objects", "-", "toggle_minimize", "toggle_ui", "-", "show_design", "show_prototype", "present"]],
 		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_underline", "text_strikethrough", "-", "text_bullet_list", "text_number_list", "-", "text_bigger", "text_smaller"]],
 		["Object", ["frame_selection", "group", "ungroup", "wrap_in_section", "-", "use_as_mask", "release_mask", "-", "boolean_union", "boolean_subtract", "boolean_intersect", "boolean_exclude", "flatten", "-", "create_component", "create_multiple_components", "combine_as_variants", "add_variant", "go_to_main", "reset_overrides", "detach_instance", "-", "add_auto_layout", "remove_auto_layout", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
@@ -859,9 +875,13 @@ func _show_context_menu(screen_position: Vector2) -> void:
 	if state.dev_mode:
 		items = ["select_all", "-", "zoom_fit"]
 		if not state.selection.is_empty():
-			items = ["copy", "-", "select_parent", "zoom_selection", "-", "zoom_fit"]
+			var copy_as := ["copy_as_text"] if state.can_copy_as_text() else []
+			items = ["copy", ["Copy as", copy_as + ["copy_as_css", "copy_as_svg", "copy_as_png"]], "-", "select_parent", "zoom_selection", "-", "zoom_fit"]
 	elif not state.selection.is_empty():
-		items = ["copy", "cut", "paste", "duplicate", "delete", "rename", "-", "frame_selection", "group"]
+		items = ["copy", "cut", "paste"]
+		if state.clipboard_has_layers():
+			items.append("paste_over_selection")
+		items += [Commands.copy_paste_as(state.can_copy_as_text()), "-", "duplicate", "delete", "rename", "-", "frame_selection", "group"]
 		if state.get_selected_nodes().any(func(n): return n.is_container()):
 			items.append("ungroup")
 		if state.can_use_as_mask():
@@ -891,7 +911,7 @@ func _show_context_menu(screen_position: Vector2) -> void:
 			items += ["boolean_union", "boolean_subtract", "boolean_intersect", "boolean_exclude"]
 		items.append("flatten")
 		items += ["-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "-", "toggle_visible", "toggle_lock"]
-	Commands.fill_menu(_context_menu, items)
+	Commands.fill_menu(_context_menu, items, _send)
 	_context_menu.reset_size()
 	_context_menu.popup(Rect2i(Vector2i(screen_position), Vector2i.ZERO))
 
