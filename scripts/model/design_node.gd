@@ -9,6 +9,11 @@ extends RefCounted
 ## For rectangles and ellipses `position` is the top-left corner and `size` is
 ## never negative. For lines `position` is the start point and `size` is the
 ## vector from start to end, so it can be negative.
+##
+## A layer's fill is either a solid colour or an image. With an image fill,
+## `fill_image` holds the image's hash in the document's image store and the
+## alpha of `fill` is the image's opacity (its colour is kept for switching
+## back to solid).
 
 const TYPE_RECT := "rect"
 const TYPE_ELLIPSE := "ellipse"
@@ -28,6 +33,12 @@ var corner_radius := 0.0
 var fill := DEFAULT_FILL
 var stroke := Color(0, 0, 0, 0)
 var stroke_width := 1.0
+var fill_image := ""
+var image_mode := ImagePaint.MODE_FILL
+var image_rotation := 0
+var image_scale := 1.0
+## Visible part of the image in crop mode, in image units (0..1).
+var image_crop := Rect2(0, 0, 1, 1)
 var opacity := 1.0
 var visible := true
 var locked := false
@@ -58,6 +69,14 @@ static func type_label(node_type: String) -> String:
 		TYPE_LINE:
 			return "Line"
 	return "Layer"
+
+
+func has_fill() -> bool:
+	return type != TYPE_LINE and (fill_image != "" or fill.a > 0.0)
+
+
+func has_image_fill() -> bool:
+	return type != TYPE_LINE and fill_image != ""
 
 
 func get_end() -> Vector2:
@@ -136,6 +155,11 @@ func to_dict() -> Dictionary:
 		"height": size.y,
 		"corner_radius": corner_radius,
 		"fill": fill.to_html(true),
+		"fill_image": fill_image,
+		"image_mode": image_mode,
+		"image_rotation": image_rotation,
+		"image_scale": image_scale,
+		"image_crop": [image_crop.position.x, image_crop.position.y, image_crop.size.x, image_crop.size.y],
 		"stroke": stroke.to_html(true),
 		"stroke_width": stroke_width,
 		"opacity": opacity,
@@ -164,6 +188,17 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		corner_radius = maxf(0.0, float(data["corner_radius"]))
 	if data.has("fill"):
 		fill = parse_color(data["fill"], fill)
+	if data.has("fill_image"):
+		fill_image = str(data["fill_image"]) if data["fill_image"] != null else ""
+	if data.has("image_mode"):
+		var mode := str(data["image_mode"])
+		image_mode = mode if ImagePaint.MODES.has(mode) else ImagePaint.MODE_FILL
+	if data.has("image_rotation"):
+		image_rotation = posmod(snappedi(int(data["image_rotation"]), 90), 360)
+	if data.has("image_scale"):
+		image_scale = maxf(ImagePaint.MIN_TILE_SCALE, float(data["image_scale"]))
+	if data.has("image_crop"):
+		image_crop = _parse_crop(data["image_crop"])
 	if data.has("stroke"):
 		stroke = parse_color(data["stroke"], stroke)
 	if data.has("stroke_width"):
@@ -193,6 +228,16 @@ func clone_with_new_id() -> DesignNode:
 	var copy := DesignNode.from_dict(to_dict())
 	copy.id = generate_id()
 	return copy
+
+
+static func _parse_crop(value: Variant) -> Rect2:
+	if value is Rect2:
+		return value
+	if value is Array and value.size() == 4:
+		var r := Rect2(float(value[0]), float(value[1]), float(value[2]), float(value[3]))
+		if r.size.x > 0.0 and r.size.y > 0.0:
+			return r
+	return Rect2(0, 0, 1, 1)
 
 
 static func parse_color(value: Variant, fallback: Color) -> Color:

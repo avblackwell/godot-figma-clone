@@ -2,7 +2,8 @@ class_name CanvasView
 extends Control
 ## The infinite canvas. Draws the document and handles navigation (scroll to
 ## pan, Ctrl/Cmd+scroll or pinch to zoom, Space/middle-drag or Hand tool to
-## pan) and the editing tools (select, move, resize, marquee, draw shapes).
+## pan) and the editing tools (select, move, resize, marquee, draw shapes,
+## place images, crop image fills).
 
 signal view_changed
 signal context_menu_requested(screen_position: Vector2)
@@ -20,7 +21,10 @@ const GRID_COLOR := Color(0, 0, 0, 0.07)
 const HANDLE_LINE_START := 100
 const HANDLE_LINE_END := 101
 
-enum Drag { NONE, PAN, MOVE, RESIZE, MARQUEE, CREATE }
+enum Drag { NONE, PAN, MOVE, RESIZE, MARQUEE, CREATE, PLACE, CROP_MOVE, CROP_SCALE }
+
+const PLACE_PREVIEW_SIZE := 56.0
+const CROP_GHOST_ALPHA := 0.35
 
 var state: AppState
 var zoom := 1.0
@@ -44,13 +48,21 @@ var _marquee_rect := Rect2()
 var _hover_id := ""
 var _space_held := false
 var _centered := false
+var _mouse_screen := Vector2(-1, -1)
+## Layer whose image fill is being cropped on the canvas, or "".
+var _crop_id := ""
+var _crop_shown := Rect2()
 
 
 func setup(p_state: AppState) -> void:
 	state = p_state
 	state.document.changed.connect(queue_redraw)
 	state.selection_changed.connect(queue_redraw)
-	state.tool_changed.connect(func(_t): _update_cursor(); queue_redraw())
+	state.tool_changed.connect(func(_t): end_crop_edit(); _update_cursor(); queue_redraw())
+	state.selection_changed.connect(func():
+		if _crop_id != "" and state.selection != [_crop_id]:
+			end_crop_edit())
+	state.document.reset.connect(end_crop_edit)
 
 
 func _ready() -> void:
@@ -65,7 +77,8 @@ func _notification(what: int) -> void:
 				_centered = true
 				reset_view()
 		NOTIFICATION_MOUSE_EXIT:
-			if _hover_id != "":
+			_mouse_screen = Vector2(-1, -1)
+			if _hover_id != "" or (state and state.tool == AppState.Tool.IMAGE):
 				_hover_id = ""
 				queue_redraw()
 
@@ -168,6 +181,11 @@ func _gui_input(event: InputEvent) -> void:
 		zoom_at(m.position, zoom * m.factor)
 		accept_event()
 	elif event is InputEventKey:
+		var k := event as InputEventKey
+		if _crop_id != "" and k.pressed and k.keycode in [KEY_ESCAPE, KEY_ENTER, KEY_KP_ENTER]:
+			end_crop_edit()
+			accept_event()
+			return
 		if shortcut_handler.is_valid() and shortcut_handler.call(event):
 			accept_event()
 
@@ -241,6 +259,19 @@ func _on_left_press(mb: InputEventMouseButton) -> void:
 	if AppState.is_shape_tool(state.tool):
 		_begin_create(mb.position)
 		return
+	if state.tool == AppState.Tool.IMAGE:
+		_begin(Drag.PLACE, mb.position)
+		_creating_id = ""
+		return
+	if _crop_id != "":
+		if _begin_crop_drag(mb.position):
+			return
+		end_crop_edit()
+	if mb.double_click and not mb.shift_pressed:
+		var target := state.document.node_at(screen_to_world(mb.position), HIT_TOLERANCE / zoom)
+		if target and target.has_image_fill() and state.selection == [target.id]:
+			begin_crop_edit(target.id)
+			return
 	var handle := _handle_at(mb.position)
 	if handle != -1:
 		_begin(Drag.RESIZE, mb.position)
@@ -268,6 +299,9 @@ func _on_left_press(mb: InputEventMouseButton) -> void:
 
 func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 	var pos := mm.position
+	_mouse_screen = pos
+	if state.tool == AppState.Tool.IMAGE:
+		queue_redraw()
 	if _drag == Drag.NONE:
 		_update_hover(pos)
 		return
@@ -292,6 +326,10 @@ func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 			_drag_marquee(pos)
 		Drag.CREATE:
 			_drag_create(world, mm.shift_pressed, mm.alt_pressed)
+		Drag.PLACE:
+			_drag_place(world, mm.alt_pressed)
+		Drag.CROP_MOVE, Drag.CROP_SCALE:
+			_drag_crop(world, mm.alt_pressed)
 	_last_screen = pos
 	queue_redraw()
 
@@ -312,6 +350,11 @@ func _finish_drag() -> void:
 				state.commit_props("Resize", _before, state.snapshot(_before.keys()), true)
 		Drag.CREATE:
 			_finish_create(was_active)
+		Drag.PLACE:
+			_finish_place(was_active)
+		Drag.CROP_MOVE, Drag.CROP_SCALE:
+			if was_active:
+				state.commit_props("Crop image", _before, state.snapshot(_before.keys()), true)
 	_before = {}
 	_handle = -1
 	_duplicating = false
@@ -566,6 +609,11 @@ func _update_hover(pos: Vector2) -> void:
 		var node := state.document.node_at(screen_to_world(pos), HIT_TOLERANCE / zoom)
 		if node:
 			id = node.id
+	elif state.tool == AppState.Tool.IMAGE and not _space_held:
+		# Clicking a shape with the image tool fills it with the image.
+		var node := state.document.node_at(screen_to_world(pos), HIT_TOLERANCE / zoom)
+		if node and node.type != DesignNode.TYPE_LINE:
+			id = node.id
 	if id != _hover_id:
 		_hover_id = id
 		queue_redraw()
@@ -578,8 +626,17 @@ func _update_cursor(pos := Vector2(-1, -1)) -> void:
 	var shape := CURSOR_ARROW
 	if _drag == Drag.PAN or _space_held or (state and state.tool == AppState.Tool.HAND):
 		shape = CURSOR_DRAG
-	elif state and AppState.is_shape_tool(state.tool):
+	elif state and (AppState.is_shape_tool(state.tool) or state.tool == AppState.Tool.IMAGE):
 		shape = CURSOR_CROSS
+	elif _crop_id != "" or _drag == Drag.CROP_MOVE or _drag == Drag.CROP_SCALE:
+		var corner := _crop_corner_at(pos) if _drag == Drag.NONE else (_handle if _drag == Drag.CROP_SCALE else -1)
+		match corner:
+			0, 4:
+				shape = CURSOR_FDIAGSIZE
+			2, 6:
+				shape = CURSOR_BDIAGSIZE
+			_:
+				shape = CURSOR_MOVE if _drag == Drag.CROP_MOVE or _bounds_to_screen(_crop_shown).has_point(pos) else CURSOR_ARROW
 	else:
 		var h := _handle if _drag == Drag.RESIZE else (_handle_at(pos) if _drag == Drag.NONE else -1)
 		match h:
@@ -606,6 +663,8 @@ func _draw() -> void:
 	for node in state.document.nodes:
 		if node.visible:
 			_draw_node(node)
+	if _crop_id != "":
+		_draw_crop_ghost()
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 	if zoom >= PIXEL_GRID_MIN_ZOOM:
 		_draw_pixel_grid()
@@ -636,7 +695,9 @@ func _draw_node(node: DesignNode) -> void:
 	var pts := node.get_outline()
 	if pts.size() < 3:
 		return
-	if node.fill.a > 0.0:
+	if node.has_image_fill():
+		_draw_image_fill(node, pts, alpha)
+	elif node.fill.a > 0.0:
 		var fill_color := _fade(node.fill, alpha)
 		draw_colored_polygon(pts, fill_color)
 		if not has_stroke and fill_color.a >= 0.99:
@@ -667,7 +728,7 @@ func _draw_overlay() -> void:
 		if node.visible:
 			_draw_outline(node, ACCENT, 1.0)
 	var ids := state.get_editable_ids()
-	if not ids.is_empty():
+	if not ids.is_empty() and _crop_id == "":
 		var bounds := state.get_selection_bounds()
 		var line := _single_line_selected()
 		if line:
@@ -688,6 +749,10 @@ func _draw_overlay() -> void:
 	if _drag == Drag.MARQUEE and _drag_active:
 		draw_rect(_marquee_rect, Color(ACCENT, 0.08))
 		draw_rect(_marquee_rect, ACCENT, false, 1.0)
+	if _crop_id != "":
+		_draw_crop_overlay()
+	if state.tool == AppState.Tool.IMAGE and not state.pending_images.is_empty() and _drag == Drag.NONE:
+		_draw_place_preview()
 
 
 func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
@@ -719,3 +784,240 @@ func _draw_size_label(bounds: Rect2, text: String) -> void:
 	var box := Rect2(Vector2(r.get_center().x - box_size.x * 0.5, r.end.y + 8.0).round(), box_size)
 	draw_style_box(UiTheme.box(ACCENT, 3, 0, 0), box)
 	draw_string(font, box.position + Vector2(5, 2 + font.get_ascent(fs)), text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Color.WHITE)
+
+
+# --- Images -----------------------------------------------------------------
+
+func _draw_image_fill(node: DesignNode, outline: PackedVector2Array, alpha: float) -> void:
+	var doc := state.document
+	var tile := node.image_mode == ImagePaint.MODE_TILE
+	var tex := doc.get_image_texture(node.fill_image, tile)
+	var paint_alpha := node.fill.a * alpha
+	if tex == null:
+		# Missing image: a neutral placeholder so the layer stays visible.
+		draw_colored_polygon(outline, Color(0.85, 0.85, 0.85, paint_alpha))
+		return
+	var shown := _image_shown_rect(node)
+	var colors := PackedColorArray([Color(1, 1, 1, paint_alpha)])
+	for part in ImagePaint.fill_polygons(outline, shown, node.image_mode, node.image_rotation):
+		draw_polygon(part[0], colors, part[1], tex)
+
+
+## Where the node's whole image sits in document space.
+func _image_shown_rect(node: DesignNode) -> Rect2:
+	var isz := state.document.get_image_size(node.fill_image)
+	return ImagePaint.image_rect(node.get_bounds(), isz, node.image_mode, node.image_rotation, node.image_scale, node.image_crop)
+
+
+## Screen position for dropping or pasting: the pointer if it is over the
+## canvas, otherwise the centre of the view. In document coordinates.
+func get_drop_point() -> Vector2:
+	var p := get_local_mouse_position()
+	if not Rect2(Vector2.ZERO, size).has_point(p):
+		p = size * 0.5
+	return screen_to_world(p).round()
+
+
+func get_view_center() -> Vector2:
+	return screen_to_world(size * 0.5).round()
+
+
+func _pending_image_aspect() -> float:
+	var entry: Dictionary = state.pending_images[0]
+	var isz := state.document.get_image_size(entry["hash"])
+	return isz.x / isz.y if isz.y > 0.0 else 1.0
+
+
+func _drag_place(world: Vector2, from_center: bool) -> void:
+	if state.pending_images.is_empty():
+		return
+	if _creating_id == "":
+		var node := state.make_image_node(state.pending_images[0], _press_world)
+		state.document.add_node(node)
+		_creating_id = node.id
+		state.set_selection([node.id])
+	var start := _press_world.round()
+	var d := world.round() - start
+	var aspect := _pending_image_aspect()
+	var w := absf(d.x)
+	var h := absf(d.y)
+	if h <= 0.0 or w / h > aspect:
+		h = w / aspect
+	else:
+		w = h * aspect
+	var ext := Vector2(_sign1(d.x) * w, _sign1(d.y) * h)
+	var r := Rect2(start - ext.abs(), ext.abs() * 2.0) if from_center else Rect2(start, ext).abs()
+	state.document.set_node_props(_creating_id, {"x": r.position.x, "y": r.position.y, "width": r.size.x, "height": r.size.y})
+
+
+func _finish_place(was_dragged: bool) -> void:
+	if state.pending_images.is_empty():
+		state.set_tool(AppState.Tool.MOVE)
+		return
+	var entry: Dictionary = state.pending_images[0]
+	if was_dragged and _creating_id != "":
+		var node := state.document.get_node_by_id(_creating_id)
+		state.document.set_node_props(_creating_id, {"width": maxf(node.size.x, 1.0), "height": maxf(node.size.y, 1.0)})
+		state.commit_live_insert([_creating_id], "Place image")
+		state.set_selection([_creating_id])
+	else:
+		var target := state.document.node_at(_press_world, HIT_TOLERANCE / zoom)
+		if target and target.type != DesignNode.TYPE_LINE:
+			state.set_image_fill([target.id], entry["hash"], "Fill with image")
+			state.set_selection([target.id])
+		else:
+			state.add_new_nodes([state.make_image_node(entry, _press_world.round())], "Place image")
+	_creating_id = ""
+	state.pending_images.remove_at(0)
+	if state.pending_images.is_empty():
+		state.set_tool(AppState.Tool.MOVE)
+
+
+func _draw_place_preview() -> void:
+	if _mouse_screen.x < 0.0:
+		return
+	var entry: Dictionary = state.pending_images[0]
+	var tex := state.document.get_image_thumbnail(entry["hash"])
+	if tex == null:
+		return
+	var isz := Vector2(tex.get_size())
+	var s := PLACE_PREVIEW_SIZE / maxf(isz.x, isz.y)
+	var r := Rect2((_mouse_screen + Vector2(14, 14)).round(), (isz * s).round().max(Vector2.ONE))
+	draw_rect(r.grow(2), Color.WHITE)
+	draw_texture_rect(tex, r, false)
+	draw_rect(r.grow(2), Color(0, 0, 0, 0.2), false, 1.0)
+	var count := state.pending_images.size()
+	if count > 1:
+		var font := get_theme_default_font()
+		var text := str(count)
+		var fs := 11
+		var tw := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x
+		var badge := Rect2(Vector2(r.end.x - tw * 0.5 - 8, r.position.y - 10), Vector2(tw + 10, 18))
+		draw_style_box(UiTheme.box(ACCENT, 9, 0, 0), badge)
+		draw_string(font, badge.position + Vector2(5, 2 + font.get_ascent(fs)), text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Color.WHITE)
+
+
+# --- Crop -------------------------------------------------------------------
+
+func is_crop_editing() -> bool:
+	return _crop_id != ""
+
+
+## Shows the whole image around a layer so it can be moved and scaled
+## inside the layer. Switches the fill to crop mode first, keeping what is
+## visible, as its own undo step.
+func begin_crop_edit(id: String) -> void:
+	var node := state.document.get_node_by_id(id)
+	if node == null or not node.has_image_fill() or node.locked:
+		return
+	if node.image_mode != ImagePaint.MODE_CROP:
+		var shown := _image_shown_rect(node)
+		var crop := ImagePaint.crop_for(node.get_bounds(), shown)
+		state.set_props([id], {"image_mode": ImagePaint.MODE_CROP, "image_crop": [crop.position.x, crop.position.y, crop.size.x, crop.size.y]}, "Crop image")
+	state.set_selection([id])
+	_crop_id = id
+	_crop_shown = _image_shown_rect(node)
+	_update_cursor()
+	queue_redraw()
+
+
+func end_crop_edit() -> void:
+	if _crop_id == "":
+		return
+	_crop_id = ""
+	_update_cursor()
+	queue_redraw()
+
+
+func _crop_node() -> DesignNode:
+	var node := state.document.get_node_by_id(_crop_id)
+	if node == null or not node.has_image_fill():
+		_crop_id = ""
+		return null
+	return node
+
+
+## Corner of the shown image under `screen` (0, 2, 4, 6 as for handles) or -1.
+func _crop_corner_at(screen: Vector2) -> int:
+	if _crop_node() == null:
+		return -1
+	var pts := _handle_points(_bounds_to_screen(_crop_shown))
+	for i in [0, 2, 4, 6]:
+		if absf(pts[i].x - screen.x) <= HANDLE_GRAB and absf(pts[i].y - screen.y) <= HANDLE_GRAB:
+			return i
+	return -1
+
+
+func _begin_crop_drag(screen: Vector2) -> bool:
+	var node := _crop_node()
+	if node == null:
+		return false
+	_crop_shown = _image_shown_rect(node)
+	var corner := _crop_corner_at(screen)
+	if corner != -1:
+		_begin(Drag.CROP_SCALE, screen)
+		_handle = corner
+	elif _bounds_to_screen(_crop_shown).has_point(screen):
+		_begin(Drag.CROP_MOVE, screen)
+	else:
+		return false
+	_before = state.snapshot([_crop_id])
+	_start_bounds = _crop_shown
+	return true
+
+
+## Moves the image inside the layer, or scales it from a corner keeping its
+## proportions (Alt scales around the centre).
+func _drag_crop(world: Vector2, from_center: bool) -> void:
+	var node := _crop_node()
+	if node == null:
+		return
+	var start := _start_bounds
+	var shown := start
+	if _drag == Drag.CROP_MOVE:
+		shown.position = start.position + (world - _press_world).round()
+	else:
+		var anchor := start.get_center() if from_center else _handle_points(start)[(_handle + 4) % 8]
+		var grabbed := _handle_points(start)[_handle]
+		var base := (grabbed - anchor).abs()
+		var now := (world - anchor).abs()
+		var factor := maxf(now.x / maxf(base.x, 0.001), now.y / maxf(base.y, 0.001))
+		var min_side := 1.0
+		factor = maxf(factor, min_side / maxf(minf(start.size.x, start.size.y), 0.001))
+		var new_size := start.size * factor
+		var dir := (start.get_center() - anchor).sign()
+		var center := anchor + dir * new_size * 0.5 if not from_center else anchor
+		shown = Rect2(center - new_size * 0.5, new_size)
+	_crop_shown = shown
+	var crop := ImagePaint.crop_for(node.get_bounds(), shown)
+	state.document.set_node_props(_crop_id, {"image_crop": [crop.position.x, crop.position.y, crop.size.x, crop.size.y]})
+
+
+## The parts of the image outside the layer, faded, drawn above everything.
+func _draw_crop_ghost() -> void:
+	var node := _crop_node()
+	if node == null or not node.visible:
+		return
+	var tex := state.document.get_image_texture(node.fill_image)
+	if tex == null:
+		return
+	_crop_shown = _image_shown_rect(node)
+	var r := _crop_shown
+	var quad := PackedVector2Array([r.position, Vector2(r.end.x, r.position.y), r.end, Vector2(r.position.x, r.end.y)])
+	var uvs := PackedVector2Array()
+	for p in quad:
+		uvs.append(ImagePaint.uv_at(p, r, node.image_rotation))
+	draw_polygon(quad, PackedColorArray([Color(1, 1, 1, CROP_GHOST_ALPHA)]), uvs, tex)
+	_draw_node(node)
+
+
+func _draw_crop_overlay() -> void:
+	var node := _crop_node()
+	if node == null:
+		return
+	var shown := _bounds_to_screen(_crop_shown)
+	draw_rect(shown, Color(ACCENT, 0.8), false, 1.0)
+	_draw_outline(node, ACCENT, 1.5)
+	var pts := _handle_points(shown)
+	for i in [0, 2, 4, 6]:
+		_draw_handle(pts[i])

@@ -26,6 +26,9 @@ var _move_menu: PopupMenu
 var _shape_menu: PopupMenu
 var _context_menu: PopupMenu
 var _file_dialog: FileDialog
+var _image_dialog: FileDialog
+## Called with the chosen image entries when the image dialog closes.
+var _image_dialog_target := Callable()
 var _confirm: ConfirmationDialog
 var _error: AcceptDialog
 var _pending_after_confirm := Callable()
@@ -41,6 +44,7 @@ func _ready() -> void:
 	_build_ui()
 	_build_dialogs()
 	state.tool_changed.connect(func(_t): _update_tool_buttons())
+	get_window().files_dropped.connect(_on_files_dropped)
 	state.file_state_changed.connect(_update_title)
 	canvas.view_changed.connect(_update_zoom_label)
 	_update_tool_buttons()
@@ -91,6 +95,7 @@ func _define_commands() -> void:
 		"tool_rect": ["Rectangle", KEY_R],
 		"tool_ellipse": ["Ellipse", KEY_O],
 		"tool_line": ["Line", KEY_L],
+		"tool_image": ["Place image…", cmd | KEY_MASK_SHIFT | KEY_K],
 	}
 
 
@@ -120,7 +125,10 @@ func run_command(command: String) -> void:
 		"cut":
 			state.cut_selected()
 		"paste":
-			state.paste()
+			# Layers copied in the editor win; otherwise an image on the
+			# system clipboard is placed in the middle of the view.
+			if state.clipboard_has_layers() or not state.paste_clipboard_image(canvas.get_view_center()):
+				state.paste()
 		"duplicate":
 			state.duplicate_selected()
 		"delete":
@@ -172,6 +180,8 @@ func run_command(command: String) -> void:
 			state.set_tool(AppState.Tool.ELLIPSE)
 		"tool_line":
 			state.set_tool(AppState.Tool.LINE)
+		"tool_image":
+			choose_images(func(entries): state.begin_place_images(entries))
 
 
 ## Keyboard shortcuts. Called for keys the canvas receives and for keys no
@@ -229,6 +239,8 @@ func handle_shortcut(event: InputEvent) -> bool:
 				command = "toggle_visible" if shift else ""
 			KEY_L:
 				command = "toggle_lock" if shift else ""
+			KEY_K:
+				command = "tool_image" if shift else ""
 	else:
 		match k.keycode:
 			KEY_V:
@@ -337,6 +349,8 @@ func _build_ui() -> void:
 	canvas.context_menu_requested.connect(_show_context_menu)
 	layers.setup(state)
 	properties.setup(state)
+	properties.image_chooser = choose_images
+	properties.crop_requested.connect(canvas.begin_crop_edit)
 
 	_context_menu = PopupMenu.new()
 	_context_menu.index_pressed.connect(func(i): run_command(_context_menu.get_item_metadata(i)))
@@ -356,7 +370,7 @@ func _build_file_header() -> Control:
 	row.add_child(menu_button)
 	_main_menu = PopupMenu.new()
 	for entry in [
-		["File", ["new", "open", "-", "save", "save_as", "-", "quit"]],
+		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "-", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "toggle_ui"]],
 		["Object", ["bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]],
@@ -425,7 +439,7 @@ func _build_toolbar() -> PanelContainer:
 	var shape_more := ToolbarButton.new("chevron_down", "Shape tools", Vector2(16, 32))
 	shape_more.icon_size = 12
 	row.add_child(shape_more)
-	_shape_menu = _make_menu(["tool_rect", "tool_line", "tool_ellipse"])
+	_shape_menu = _make_menu(["tool_rect", "tool_line", "tool_ellipse", "-", "tool_image"])
 	shape_more.add_child(_shape_menu)
 	shape_more.pressed.connect(func(): _popup_above(_shape_menu, _shape_button))
 	return panel
@@ -478,7 +492,7 @@ func _update_tool_buttons() -> void:
 	var shape := state.last_shape_tool
 	_shape_button.icon_name = AppState.node_type_for_tool(shape)
 	_shape_button.tooltip_text = {AppState.Tool.RECT: "Rectangle (R)", AppState.Tool.ELLIPSE: "Ellipse (O)", AppState.Tool.LINE: "Line (L)"}[shape]
-	_shape_button.active = AppState.is_shape_tool(t)
+	_shape_button.active = AppState.is_shape_tool(t) or t == AppState.Tool.IMAGE
 
 
 func _update_zoom_label() -> void:
@@ -501,6 +515,16 @@ func _build_dialogs() -> void:
 	_file_dialog.file_selected.connect(_on_file_selected)
 	add_child(_file_dialog)
 
+	_image_dialog = FileDialog.new()
+	_image_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_image_dialog.use_native_dialog = true
+	_image_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
+	_image_dialog.title = "Place image"
+	var patterns := ", ".join(ImagePaint.EXTENSIONS.map(func(e): return "*." + e))
+	_image_dialog.filters = PackedStringArray(["%s ; Images" % patterns])
+	_image_dialog.files_selected.connect(_on_images_selected)
+	add_child(_image_dialog)
+
 	_confirm = ConfirmationDialog.new()
 	_confirm.title = "Unsaved changes"
 	_confirm.dialog_text = "You have unsaved changes. Discard them?"
@@ -515,6 +539,49 @@ func _build_dialogs() -> void:
 	_error = AcceptDialog.new()
 	_error.title = "Something went wrong"
 	add_child(_error)
+
+
+## Opens the image picker; `then` gets the imported entries (see
+## AppState.import_image_file) if at least one file could be read.
+func choose_images(then: Callable) -> void:
+	_image_dialog_target = then
+	_image_dialog.popup_centered_ratio(0.6)
+
+
+func _on_images_selected(paths: PackedStringArray) -> void:
+	var then := _image_dialog_target
+	_image_dialog_target = Callable()
+	var entries := _import_images(paths)
+	if not entries.is_empty() and then.is_valid():
+		then.call(entries)
+
+
+func _import_images(paths: PackedStringArray) -> Array:
+	var entries := []
+	var failed := []
+	for path in paths:
+		var entry := state.import_image_file(path)
+		if entry.is_empty():
+			failed.append(path.get_file())
+		else:
+			entries.append(entry)
+	if not failed.is_empty():
+		_show_error("Could not read %s as an image." % ", ".join(failed))
+	return entries
+
+
+## Images dropped on the window are placed where they were dropped; a
+## dropped design file is opened.
+func _on_files_dropped(paths: PackedStringArray) -> void:
+	var image_paths := PackedStringArray()
+	for path in paths:
+		if path.get_extension().to_lower() == DesignDocument.FILE_EXTENSION:
+			_confirm_discard(open_path.bind(path))
+			return
+		image_paths.append(path)
+	var entries := _import_images(image_paths)
+	if not entries.is_empty():
+		state.place_images(entries, canvas.get_drop_point(), "Place image")
 
 
 func _confirm_discard(then: Callable) -> void:

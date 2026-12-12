@@ -17,6 +17,7 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 - **Move and resize:** drag to move (Shift locks the axis, Alt-drag duplicates), corner and edge handles to resize one or many layers (Shift keeps proportions, Alt resizes from the centre), line end points with 45° snapping, arrow-key nudges (Shift for 10 px).
 - **Layers panel:** frontmost first, rename by double-click, drag to reorder, hover to show and toggle visibility and lock.
 - **Design panel:** X, Y, W and H for one layer or a whole selection, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
+- **Images:** place images from the file picker (Ctrl + Shift + K, or the shape tool menu), by dragging files onto the window, or by pasting an image. With the place tool, click to drop each image at its natural size, drag to size it (proportions kept), or click a shape to fill it with the image. An image is a fill on a layer: the fill swatch opens a Solid / Image editor with Fill, Fit, Crop and Tile modes, tile scale, 90° rotation and Replace image. Double-click an image layer (or use Adjust crop) to move and scale the image inside it; Esc or Enter finishes. Images are stored once per document, inside the `.gdesign` file, and travel with copy and paste.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
 - **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt.
 
@@ -28,6 +29,7 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | --- | --- |
 | Move / Hand tool | V / H |
 | Rectangle / Ellipse / Line | R / O / L |
+| Place image | Ctrl + Shift + K |
 | Pan | Space + drag, middle-drag, scroll |
 | Zoom | Ctrl + scroll, pinch, Ctrl + = / Ctrl + - |
 | Zoom to 100% / fit / selection | Shift + 0 / Shift + 1 / Shift + 2 |
@@ -44,7 +46,7 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 ## Project layout
 
 ```
-scripts/model/      DesignNode (a layer) and DesignDocument (ordered layers, file format)
+scripts/model/      DesignNode (a layer), DesignDocument (ordered layers, image store, file format), ImagePaint (image fill geometry)
 scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state
 scripts/ui/         CanvasView, LayersPanel, PropertiesPanel, NumberField, theme and icons
 scripts/main.gd     Window layout, menus, shortcuts, dialogs
@@ -65,4 +67,4 @@ The same commands run in GitHub Actions on every pull request.
 
 ## Not built yet
 
-Frames and groups, rotation, vector path editing and boolean operations, text, images, components, export, and real-time collaboration.
+Frames and groups, rotation, vector path editing and boolean operations, text, image adjustments (exposure, contrast and so on), components, export, and real-time collaboration.

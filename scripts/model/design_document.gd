@@ -1,6 +1,7 @@
 class_name DesignDocument
 extends RefCounted
-## An ordered list of layers (back to front) plus page settings.
+## An ordered list of layers (back to front) plus page settings, and the
+## images that image fills refer to.
 ##
 ## The document only knows how to change itself and tell listeners about it.
 ## Undo/redo, selection and tools live in AppState, which makes every edit go
@@ -24,7 +25,13 @@ const DEFAULT_BACKGROUND := Color("#f5f5f5")
 
 var nodes: Array[DesignNode] = []
 var background := DEFAULT_BACKGROUND
+## Image store: hash -> original file bytes. Images are only ever added
+## while a document is open (adding is idempotent and needs no undo); saving
+## writes just the images that layers still use.
+var images := {}
 var _by_id := {}
+var _textures := {}
+var _image_sizes := {}
 
 
 func get_node_count() -> int:
@@ -139,7 +146,11 @@ func get_content_bounds() -> Rect2:
 
 
 func next_name(node_type: String) -> String:
-	var label := DesignNode.type_label(node_type)
+	return next_name_for(DesignNode.type_label(node_type))
+
+
+## "<label> N" with N one past the highest number in use.
+func next_name_for(label: String) -> String:
 	var highest := 0
 	for node in nodes:
 		if node.name.begins_with(label + " "):
@@ -152,6 +163,7 @@ func next_name(node_type: String) -> String:
 func clear() -> void:
 	nodes.clear()
 	_by_id.clear()
+	_clear_images()
 	background = DEFAULT_BACKGROUND
 	reset.emit()
 	changed.emit()
@@ -166,6 +178,7 @@ func to_dict() -> Dictionary:
 		"version": FORMAT_VERSION,
 		"background": background.to_html(true),
 		"nodes": node_dicts,
+		"images": encode_images(used_image_hashes(nodes)),
 	}
 
 
@@ -194,12 +207,114 @@ func load_dict(data: Variant) -> Error:
 			node.id = DesignNode.generate_id()
 		seen[node.id] = node
 		new_nodes.append(node)
+	var raw_images: Variant = data.get("images", {})
 	nodes = new_nodes
 	_by_id = seen
+	_clear_images()
+	if raw_images is Dictionary:
+		add_encoded_images(raw_images)
 	background = DesignNode.parse_color(data.get("background", ""), DEFAULT_BACKGROUND)
 	reset.emit()
 	changed.emit()
 	return OK
+
+
+# --- Images -----------------------------------------------------------------
+
+## Adds an image file's bytes to the store. Returns its hash, or "" when the
+## bytes are not a readable image.
+func add_image(bytes: PackedByteArray) -> String:
+	var key := ImagePaint.hash_bytes(bytes)
+	if images.has(key):
+		return key
+	var img := ImagePaint.decode(bytes)
+	if img == null:
+		return ""
+	images[key] = bytes
+	_image_sizes[key] = img.get_size()
+	return key
+
+
+## Adds an in-memory image (for example from the clipboard) as a PNG.
+func add_image_data(img: Image) -> String:
+	if img == null or img.is_empty():
+		return ""
+	return add_image(img.save_png_to_buffer())
+
+
+func has_image(key: String) -> bool:
+	return images.has(key)
+
+
+## Pixel size of a stored image, or (0, 0) if it is not in the store.
+func get_image_size(key: String) -> Vector2:
+	if not _image_sizes.has(key):
+		return Vector2.ZERO
+	return Vector2(_image_sizes[key])
+
+
+## A texture for drawing the image. `repeat` gives one that tiles.
+func get_image_texture(key: String, repeat := false) -> Texture2D:
+	if not images.has(key):
+		return null
+	if not _textures.has(key):
+		var img := ImagePaint.decode(images[key])
+		if img == null:
+			return null
+		if img.is_compressed():
+			img.decompress()
+		img.generate_mipmaps()
+		var tex := ImageTexture.create_from_image(img)
+		var pair := []
+		for r in [false, true]:
+			var ct := CanvasTexture.new()
+			ct.diffuse_texture = tex
+			ct.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
+			ct.texture_repeat = CanvasItem.TEXTURE_REPEAT_ENABLED if r else CanvasItem.TEXTURE_REPEAT_DISABLED
+			pair.append(ct)
+		pair.append(tex)
+		_textures[key] = pair
+	return _textures[key][1 if repeat else 0]
+
+
+## The plain texture (for thumbnails in the UI).
+func get_image_thumbnail(key: String) -> Texture2D:
+	if get_image_texture(key) == null:
+		return null
+	return _textures[key][2]
+
+
+static func used_image_hashes(list: Array) -> Array:
+	var out := []
+	for node in list:
+		if node.fill_image != "" and not out.has(node.fill_image):
+			out.append(node.fill_image)
+	return out
+
+
+## hash -> base64 of the file bytes, for the given hashes that are stored.
+func encode_images(keys: Array) -> Dictionary:
+	var out := {}
+	for key in keys:
+		if images.has(key):
+			out[key] = Marshalls.raw_to_base64(images[key])
+	return out
+
+
+## Adds images in the shape encode_images() produces. Entries that do not
+## decode are skipped.
+func add_encoded_images(data: Dictionary) -> void:
+	for key in data:
+		if images.has(str(key)):
+			continue
+		var bytes := Marshalls.base64_to_raw(str(data[key]))
+		add_image(bytes)
+
+
+func _clear_images() -> void:
+	images.clear()
+	_textures.clear()
+	_image_sizes.clear()
 
 
 func save_to_file(path: String) -> Error:

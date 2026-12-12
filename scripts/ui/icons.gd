@@ -69,6 +69,18 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			ci.draw_line(p.call(3.5, 13), p.call(3.5, 8), color, w, true)
 			ci.draw_arc(p.call(8.5, 8), 5.0 * s, PI, PI * 1.5, 12, color, w, true)
 			ci.draw_line(p.call(8.5, 3), p.call(13, 3), color, w, true)
+		"image":
+			_stroke_rect(ci, Rect2(p.call(2.5, 3.5), Vector2(11, 9) * s), color, w)
+			ci.draw_circle(p.call(10.5, 6.3), 1.2 * s, color)
+			ci.draw_polyline(PackedVector2Array([p.call(2.5, 11.5), p.call(6, 7.8), p.call(9, 10.5), p.call(10.5, 9.2), p.call(13.5, 11.8)]), color, w, true)
+		"rotate":
+			ci.draw_arc(p.call(8, 8.5), 4.8 * s, -PI * 0.9, PI * 0.65, 24, color, w, true)
+			var tip: Vector2 = p.call(8, 8.5) + Vector2.from_angle(-PI * 0.9) * 4.8 * s
+			ci.draw_colored_polygon(PackedVector2Array([tip + Vector2(-2.4, -0.4) * s, tip + Vector2(1.6, -2.6) * s, tip + Vector2(1.2, 1.8) * s]), color)
+		"tile_scale":
+			for gx in 2:
+				for gy in 2:
+					_stroke_rect(ci, Rect2(p.call(3 + gx * 5.5, 3 + gy * 5.5), Vector2(4.5, 4.5) * s), color, w * 0.9)
 		"stroke_width":
 			ci.draw_line(p.call(3, 4), p.call(13, 4), color, 0.8 * s, true)
 			ci.draw_line(p.call(3, 8), p.call(13, 8), color, 1.6 * s, true)

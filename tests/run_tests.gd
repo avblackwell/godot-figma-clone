@@ -23,6 +23,9 @@ func _run() -> void:
 	_test("layer ordering commands", _test_ordering)
 	_test("clipboard and duplicate", _test_clipboard)
 	_test("bounds mapping", _test_map_props)
+	_test("image paint geometry", _test_image_geometry)
+	_test("document image store", _test_image_store)
+	_test("placing images and image fills", _test_image_edits)
 	await _test_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
@@ -230,6 +233,148 @@ func _test_map_props() -> void:
 	check_eq(Vector2(m["width"], m["height"]), Vector2(100, 25), "size scaled")
 
 
+func _png(w: int, h: int, color := Color.RED) -> PackedByteArray:
+	var img := Image.create(w, h, false, Image.FORMAT_RGBA8)
+	img.fill(color)
+	return img.save_png_to_buffer()
+
+
+func _test_image_geometry() -> void:
+	var b := Rect2(0, 0, 200, 100)
+	var isz := Vector2(100, 100)
+	check_eq(ImagePaint.image_rect(b, isz, ImagePaint.MODE_FILL, 0, 1.0, Rect2()), Rect2(0, -50, 200, 200), "fill covers the layer")
+	check_eq(ImagePaint.image_rect(b, isz, ImagePaint.MODE_FIT, 0, 1.0, Rect2()), Rect2(50, 0, 100, 100), "fit sits inside the layer")
+	check_eq(ImagePaint.image_rect(b, isz, ImagePaint.MODE_TILE, 0, 0.5, Rect2()), Rect2(0, 0, 50, 50), "tile is scaled from the top-left")
+	var crop := Rect2(0.25, 0.25, 0.5, 0.5)
+	var shown := ImagePaint.image_rect(b, isz, ImagePaint.MODE_CROP, 0, 1.0, crop)
+	check_eq(shown, Rect2(-100, -50, 400, 200), "crop maps the crop rect onto the layer")
+	check(ImagePaint.crop_for(b, shown).is_equal_approx(crop), "crop_for inverts image_rect")
+	check_eq(ImagePaint.rotated_size(Vector2(30, 10), 90), Vector2(10, 30), "rotation swaps the image size")
+	var r := Rect2(0, 0, 10, 10)
+	check_eq(ImagePaint.uv_at(Vector2(0, 0), r, 0), Vector2(0, 0), "uv top-left")
+	check_eq(ImagePaint.uv_at(Vector2(10, 0), r, 90), Vector2(0, 0), "90° puts the image's top-left at the top-right")
+	check_eq(ImagePaint.uv_at(Vector2(0, 0), r, 180), Vector2(1, 1), "180° flips both ways")
+	var outline := PackedVector2Array([Vector2(0, 0), Vector2(200, 0), Vector2(200, 100), Vector2(0, 100)])
+	var fit := ImagePaint.fill_polygons(outline, Rect2(50, 0, 100, 100), ImagePaint.MODE_FIT, 0)
+	check_eq(fit.size(), 1, "fit draws one clipped piece")
+	var fit_bounds := Rect2(fit[0][0][0], Vector2.ZERO)
+	for pt in fit[0][0]:
+		fit_bounds = fit_bounds.expand(pt)
+	check_eq(fit_bounds, Rect2(50, 0, 100, 100), "fit piece is clipped to the image")
+	check(ImagePaint.decode(PackedByteArray([1, 2, 3, 4, 5])) == null, "garbage bytes do not decode")
+	check(ImagePaint.decode(_png(3, 2)) != null, "png decodes")
+
+
+func _test_image_store() -> void:
+	var doc := DesignDocument.new()
+	var key := doc.add_image(_png(40, 20))
+	check(key != "", "image added")
+	check_eq(doc.add_image(_png(40, 20)), key, "same bytes share one entry")
+	check_eq(doc.images.size(), 1, "no duplicate stored")
+	check_eq(doc.get_image_size(key), Vector2(40, 20), "image size known")
+	check(doc.get_image_texture(key) != null, "texture created")
+	check_eq(doc.add_image(PackedByteArray([0, 1, 2])), "", "unreadable bytes rejected")
+	var unused := doc.add_image(_png(5, 5, Color.BLUE))
+
+	var n := _rect(0, 0, 40, 20)
+	n.fill_image = key
+	n.image_mode = ImagePaint.MODE_TILE
+	n.image_scale = 0.5
+	n.image_rotation = 270
+	n.image_crop = Rect2(0.1, 0.2, 0.3, 0.4)
+	doc.add_node(n)
+	var data := doc.to_dict()
+	check(data["images"].has(key), "used image saved")
+	check(not data["images"].has(unused), "unused image not saved")
+	var text := JSON.stringify(data)
+	var doc2 := DesignDocument.new()
+	check_eq(doc2.load_dict(JSON.parse_string(text)), OK, "document with images loads")
+	var n2 := doc2.get_node_by_id(n.id)
+	check_eq(n2.fill_image, key, "fill image restored")
+	check_eq(n2.image_mode, ImagePaint.MODE_TILE, "mode restored")
+	check_eq(n2.image_rotation, 270, "rotation restored")
+	check(is_equal_approx(n2.image_scale, 0.5), "tile scale restored")
+	check(n2.image_crop.is_equal_approx(Rect2(0.1, 0.2, 0.3, 0.4)), "crop restored")
+	check(doc2.has_image(key), "image bytes restored")
+	check_eq(doc2.get_image_size(key), Vector2(40, 20), "restored image decodes")
+
+	var old := {"format": DesignDocument.FORMAT, "version": 1, "nodes": [_rect(0, 0, 1, 1).to_dict()]}
+	old["nodes"][0].erase("fill_image")
+	check_eq(doc2.load_dict(old), OK, "files without images still load")
+	check(not doc2.nodes[0].has_image_fill(), "old layers have solid fills")
+	check(doc2.images.is_empty(), "opening a file replaces the image store")
+	var bad := _rect(0, 0, 1, 1).to_dict()
+	bad["image_mode"] = "stretch"
+	bad["image_rotation"] = 100
+	var parsed := DesignNode.from_dict(bad)
+	check_eq(parsed.image_mode, ImagePaint.MODE_FILL, "unknown mode falls back to fill")
+	check_eq(parsed.image_rotation, 90, "rotation snaps to 90° steps")
+
+
+func _test_image_edits() -> void:
+	var s := _state()
+	var path := ProjectSettings.globalize_path("user://test_image.png")
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	f.store_buffer(_png(64, 32))
+	f.close()
+	var entry := s.import_image_file(path)
+	check_eq(entry.get("name"), "test_image", "layer named after the file")
+	var bad_path := ProjectSettings.globalize_path("user://not_an_image.png")
+	f = FileAccess.open(bad_path, FileAccess.WRITE)
+	f.store_string("hello")
+	f.close()
+	check(s.import_image_file(bad_path).is_empty(), "non-image file refused")
+	DirAccess.remove_absolute(path)
+	DirAccess.remove_absolute(bad_path)
+
+	s.place_images([entry, entry], Vector2(0, 0))
+	check_eq(s.document.get_node_count(), 2, "two images placed")
+	var a := s.document.nodes[0]
+	var b := s.document.nodes[1]
+	check_eq(a.size, Vector2(64, 32), "placed at natural size")
+	check_eq(a.position, Vector2(-74, -16), "row centred on the point")
+	check_eq(b.position.x, 10.0, "second image beside the first")
+	check(a.has_image_fill() and a.fill_image == entry["hash"], "placed layer has the image fill")
+	check_eq(s.selection.size(), 2, "placed images selected")
+	s.undo_redo.undo()
+	check_eq(s.document.get_node_count(), 0, "placing is one undo step")
+	s.undo_redo.redo()
+
+	var r := _rect(0, 100, 50, 50)
+	r.fill = Color(1, 0, 0, 0.5)
+	s.add_new_nodes([r], "Add")
+	r = s.document.get_node_by_id(r.id)
+	s.set_image_fill([r.id], entry["hash"])
+	check(r.has_image_fill(), "shape filled with image")
+	check(absf(r.fill.a - 0.5) < 0.01, "fill opacity kept")
+	s.undo_redo.undo()
+	check(not r.has_image_fill(), "image fill undone")
+	s.undo_redo.redo()
+
+	# Copying a layer carries its image into a new document.
+	s.set_selection([r.id])
+	s.copy_selected()
+	s.new_document()
+	check(s.document.images.is_empty(), "new document has no images")
+	s.paste()
+	check_eq(s.document.get_node_count(), 1, "image layer pasted")
+	var pasted := s.document.nodes[0]
+	check(s.document.has_image(pasted.fill_image), "pasted layer's image came along")
+
+	# Duplicate shares the image.
+	s.duplicate_selected()
+	check_eq(s.document.nodes[1].fill_image, pasted.fill_image, "duplicate shares the image")
+	check_eq(s.document.images.size(), 1, "still one stored image")
+
+	# Image tool queue.
+	s.begin_place_images([entry, entry])
+	check_eq(s.tool, AppState.Tool.IMAGE, "image tool armed")
+	check_eq(s.pending_images.size(), 2, "two images waiting")
+	s.set_tool(AppState.Tool.MOVE)
+	check(s.pending_images.is_empty(), "leaving the tool drops the queue")
+	s.free()
+
+
 # --- UI smoke test ----------------------------------------------------------
 
 func _mouse(canvas: Control, pos: Vector2, pressed: bool, shift := false) -> void:
@@ -366,6 +511,82 @@ func _test_ui() -> void:
 	main.open_path(path)
 	check_eq(state.document.to_dict(), before, "reopened document matches")
 	DirAccess.remove_absolute(path)
+
+	# Image tool: click places, drag keeps proportions, click on a shape fills it.
+	rect = state.document.get_node_by_id(rect.id)
+	canvas.reset_view()
+	var image_key := state.document.add_image(_png(80, 40))
+	var image_entry := {"hash": image_key, "name": "photo"}
+	var count := state.document.get_node_count()
+	state.begin_place_images([image_entry, image_entry, image_entry])
+	var spot := canvas.world_to_screen(Vector2(500, 500))
+	_mouse(canvas, spot, true)
+	_mouse(canvas, spot, false)
+	var placed: DesignNode = state.document.nodes[count]
+	check_eq(placed.get_bounds(), Rect2(460, 480, 80, 40), "click places the image centred at natural size")
+	check_eq(placed.name, "photo", "placed image named")
+	check_eq(state.tool, AppState.Tool.IMAGE, "tool stays armed while images remain")
+	var spot2 := canvas.world_to_screen(Vector2(700, 500))
+	_drag(canvas, spot2, spot2 + Vector2(100, 10))
+	var dragged: DesignNode = state.document.nodes[count + 1]
+	check_eq(dragged.size, Vector2(100, 50), "drag keeps the image's proportions")
+	_mouse(canvas, canvas.world_to_screen(rect.get_bounds().get_center()), true)
+	_mouse(canvas, canvas.world_to_screen(rect.get_bounds().get_center()), false)
+	check(rect.has_image_fill(), "clicking a shape fills it with the image")
+	check_eq(state.document.get_node_count(), count + 2, "filling a shape adds no layer")
+	check_eq(state.tool, AppState.Tool.MOVE, "tool returns to Move when the queue is empty")
+
+	# Design panel: scale modes from the fill popover.
+	state.set_selection([rect.id])
+	await process_frame
+	check(props._fill_image_label.visible, "fill row shows Image")
+	props._open_fill_popover()
+	check_eq(props._fill_popover.get_kind(), PaintPopover.KIND_IMAGE, "popover opens on the image page")
+	props._on_image_mode_selected(ImagePaint.MODE_FIT)
+	check_eq(rect.image_mode, ImagePaint.MODE_FIT, "mode changed to fit")
+	props._on_image_rotate()
+	check_eq(rect.image_rotation, 90, "image rotated")
+	props._fill_popover.hide()
+	_key(main, KEY_Z, true)
+	check_eq(rect.image_rotation, 0, "rotation undone")
+	props._on_paint_toggle("fill")
+	check(not rect.has_fill(), "removing the fill clears the image")
+	_key(main, KEY_Z, true)
+	check(rect.has_image_fill(), "fill removal undone")
+
+	# Crop on the canvas: double-click, drag the image, Esc.
+	state.set_selection([rect.id])
+	var center := canvas.world_to_screen(rect.get_bounds().get_center())
+	var dbl := InputEventMouseButton.new()
+	dbl.button_index = MOUSE_BUTTON_LEFT
+	dbl.pressed = true
+	dbl.double_click = true
+	dbl.position = center
+	canvas._gui_input(dbl)
+	_mouse(canvas, center, false)
+	check(canvas.is_crop_editing(), "double-click enters crop")
+	check_eq(rect.image_mode, ImagePaint.MODE_CROP, "crop switches the mode to crop")
+	var crop_before := rect.image_crop
+	_drag(canvas, center, center + Vector2(20, 0))
+	check(not rect.image_crop.is_equal_approx(crop_before), "dragging moves the image inside the layer")
+	check_eq(rect.get_bounds(), Rect2(25, 10, 200, 100), "cropping leaves the layer in place")
+	_key(main, KEY_Z, true)
+	check(rect.image_crop.is_equal_approx(crop_before), "crop drag undone")
+	var esc := InputEventKey.new()
+	esc.keycode = KEY_ESCAPE
+	esc.pressed = true
+	canvas._gui_input(esc)
+	check(not canvas.is_crop_editing(), "Esc leaves crop")
+	check_eq(state.selection, [rect.id], "layer stays selected after crop")
+
+	# The image survives save and reopen.
+	check_eq(state.save_file(path), OK, "save with images")
+	_key(main, KEY_N, true)
+	main.open_path(path)
+	var reopened := state.document.get_node_by_id(rect.id)
+	check(reopened != null and state.document.has_image(reopened.fill_image), "image fill reopened")
+	DirAccess.remove_absolute(path)
+	await process_frame
 
 	# Zoom commands.
 	_key(main, KEY_0, false, true)
