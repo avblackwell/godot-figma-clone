@@ -70,6 +70,9 @@ var _by_id: Dictionary:
 ## only ever added while a document is open (adding is idempotent and needs
 ## no undo); saving writes just the images that layers still use.
 var images := {}
+## Layers being dragged around inside an auto layout frame: they keep their
+## place in the flow, but auto layout leaves their position to the drag.
+var layout_floating := {}
 var _textures := {}
 var _image_sizes := {}
 
@@ -145,6 +148,8 @@ func set_node_props(id: String, props: Dictionary) -> void:
 		order_changed.emit()
 	if node.is_group():
 		_refit_group(node)
+	elif node.has_auto_layout():
+		_layout_frame(node)
 	_refit_groups_from(node.parent_id)
 	changed.emit()
 
@@ -272,6 +277,9 @@ func _refit_group(group: DesignNode) -> void:
 		node_changed.emit(group.id)
 
 
+## Brings `id` and its ancestors up to date after a change inside them,
+## innermost first: groups fit their children and auto layout frames lay
+## theirs out again.
 func _refit_groups_from(id: String) -> void:
 	var guard := 0
 	while id != "" and guard < 1000:
@@ -280,8 +288,137 @@ func _refit_groups_from(id: String) -> void:
 			return
 		if node.is_group():
 			_refit_group(node)
+		elif node.has_auto_layout():
+			_layout_frame(node)
 		id = node.parent_id
 		guard += 1
+
+
+# --- Auto layout and constraints --------------------------------------------
+
+## Children of `frame` that auto layout places, in flow order.
+func get_flow_children(frame: DesignNode) -> Array:
+	return get_children(frame.id).filter(func(n): return is_in_flow(n))
+
+
+## True when the layer is placed by its parent's auto layout.
+func is_in_flow(node: DesignNode) -> bool:
+	if not node.visible or node.layout_absolute:
+		return false
+	var parent := get_parent(node)
+	return parent != null and parent.has_auto_layout()
+
+
+## True when a layer can fill its auto layout parent along an axis: turned
+## layers and groups keep their size.
+static func can_fill(node: DesignNode) -> bool:
+	return not node.is_group() and not node.is_transformed()
+
+
+## Lays out an auto layout frame's children (and resizes the frame where it
+## hugs them). `old_rect` is the frame's box before a resize that has
+## already been applied, so absolutely positioned children can follow their
+## constraints. Runs again while the frame's size keeps changing (filling
+## children whose own height depends on their width, such as wrapping text).
+func _layout_frame(frame: DesignNode, old_rect := Rect2(), depth := 0) -> void:
+	if depth > 64:
+		return
+	if old_rect == Rect2():
+		old_rect = frame.get_rect()
+	for _pass in 3:
+		var kids := get_flow_children(frame)
+		var result := AutoLayout.compute(frame, _layout_items(frame))
+		var new_size: Vector2 = result["size"]
+		if not new_size.is_equal_approx(frame.size):
+			frame.size = new_size
+			node_changed.emit(frame.id)
+		for i in kids.size():
+			if layout_floating.has(kids[i].id):
+				continue
+			var r: Rect2 = result["rects"][i]
+			_place_node(kids[i], Rect2(frame.position + r.position, r.size), depth + 1)
+		if AutoLayout.compute(frame, _layout_items(frame))["size"].is_equal_approx(frame.size):
+			break
+	var new_rect := frame.get_rect()
+	if new_rect != old_rect:
+		for kid in get_children(frame.id):
+			if kid.layout_absolute:
+				_place_node(kid, AutoLayout.constrain(kid.get_bounds(), old_rect, new_rect, kid.constraint_h, kid.constraint_v), depth + 1)
+
+
+func _layout_items(frame: DesignNode) -> Array:
+	var items := []
+	for kid in get_flow_children(frame):
+		var fillable := can_fill(kid)
+		items.append({
+			"size": kid.get_bounds().size,
+			"fill_h": fillable and kid.get_sizing(true) == DesignNode.SIZING_FILL,
+			"fill_v": fillable and kid.get_sizing(false) == DesignNode.SIZING_FILL,
+		})
+	return items
+
+
+## Moves (and where its size differs, resizes) a layer so its drawn bounds
+## become `target`, carrying its descendants: a resized frame lays out its
+## children again or applies their constraints, a resized group scales them.
+func _place_node(node: DesignNode, target: Rect2, depth := 0) -> void:
+	var bounds := node.get_bounds()
+	var resize := not target.size.is_equal_approx(bounds.size) and not node.is_transformed()
+	if not resize:
+		var d := target.position - bounds.position
+		if not d.is_zero_approx():
+			_translate_subtree(node, d)
+		return
+	var old_rect := node.get_rect()
+	match node.type:
+		DesignNode.TYPE_LINE:
+			var sx := -1.0 if node.size.x < 0.0 else 1.0
+			var sy := -1.0 if node.size.y < 0.0 else 1.0
+			node.size = Vector2(target.size.x * sx, target.size.y * sy)
+			node.position = Vector2(target.position.x if sx > 0.0 else target.end.x, target.position.y if sy > 0.0 else target.end.y)
+		DesignNode.TYPE_TEXT, DesignNode.TYPE_VECTOR:
+			node.apply_dict({"width": target.size.x, "height": target.size.y}, false)
+			node.position += target.position - node.get_bounds().position
+		DesignNode.TYPE_GROUP:
+			var kids := get_children(node.id)
+			for kid in kids:
+				var kb: Rect2 = kid.get_bounds()
+				var f := Vector2(
+					target.size.x / old_rect.size.x if old_rect.size.x > 0.0 else 1.0,
+					target.size.y / old_rect.size.y if old_rect.size.y > 0.0 else 1.0)
+				_place_node(kid, Rect2(target.position + (kb.position - old_rect.position) * f, kb.size * f), depth + 1)
+			_refit_group(node)
+			return
+		_:
+			node.position = target.position
+			node.size = target.size.max(Vector2.ZERO)
+	node_changed.emit(node.id)
+	if node.is_frame():
+		if node.has_auto_layout():
+			_layout_frame(node, old_rect, depth + 1)
+		else:
+			var new_rect := node.get_rect()
+			for kid in get_children(node.id):
+				_place_node(kid, AutoLayout.constrain(kid.get_bounds(), old_rect, new_rect, kid.constraint_h, kid.constraint_v), depth + 1)
+
+
+func _translate_subtree(node: DesignNode, delta: Vector2) -> void:
+	node.position += delta
+	node_changed.emit(node.id)
+	for id in get_descendant_ids(node.id):
+		var each := get_node_by_id(id)
+		each.position += delta
+		node_changed.emit(id)
+
+
+## Lays out every auto layout frame on the page, innermost first.
+func relayout_all() -> void:
+	var frames := nodes.filter(func(n): return n.has_auto_layout())
+	if frames.is_empty():
+		return
+	frames.sort_custom(func(a, b): return get_depth(a.id) > get_depth(b.id))
+	for frame in frames:
+		_refit_groups_from(frame.id)
 
 
 ## Reorders layers to match `order` (ids back to front). Ids that are not in
@@ -299,6 +436,7 @@ func set_order(order: Array) -> void:
 		if not used.has(node.id):
 			new_list.append(node)
 	nodes = new_list
+	relayout_all()
 	order_changed.emit()
 	changed.emit()
 
@@ -586,6 +724,8 @@ func _repair_tree() -> void:
 	for node in by_depth:
 		if node.is_group():
 			_refit_group(node)
+		elif node.has_auto_layout():
+			_layout_frame(node)
 
 
 # --- Images -----------------------------------------------------------------

@@ -61,6 +61,7 @@ func _run() -> void:
 	_test("export rendering", _test_export_render)
 	_test("export of every layer type", _test_export_layer_types)
 	_test("export settings are saved and undoable", _test_export_model)
+	_test("auto layout and constraints", load("res://tests/auto_layout_tests.gd").new(self).run_unit)
 	await _test_ui()
 	await _test_containers_ui()
 	await _test_text_ui()

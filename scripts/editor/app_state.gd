@@ -129,6 +129,13 @@ static func map_props(data: Dictionary, from: Rect2, to: Rect2) -> Dictionary:
 		elif not is_equal_approx(float(out["width"]), float(data["width"])) and mode == DesignNode.RESIZE_AUTO_WIDTH:
 			mode = DesignNode.RESIZE_AUTO_HEIGHT
 		out["text_resize"] = mode
+	else:
+		# Resizing by hand fixes a side that hugged its content or filled
+		# its auto layout parent, as in other design tools.
+		for axis in [["width", "layout_sizing_h"], ["height", "layout_sizing_v"]]:
+			if data.has(axis[1]) and str(data[axis[1]]) != DesignNode.SIZING_FIXED \
+					and not is_equal_approx(float(out[axis[0]]), float(data[axis[0]])):
+				out[axis[1]] = DesignNode.SIZING_FIXED
 	if data.has("points"):
 		# Vector paths scale with their own box, from the snapshot, so
 		# squashing a path flat mid-drag and pulling it back loses nothing.
@@ -587,8 +594,11 @@ func snapshot_subtrees(ids: Array) -> Dictionary:
 
 ## The after-state of a snapshot from snapshot_subtrees() once the layers in
 ## `root_after` take the given geometry. Children of a resized group scale
-## with it; children of a frame keep their offset from its top-left corner.
-static func transform_subtrees(before: Dictionary, root_after: Dictionary) -> Dictionary:
+## with it. Children of a resized frame follow their constraints (unless
+## `use_constraints` is false, or the frame is turned, when they keep their
+## offset from its top-left corner); children that auto layout places just
+## move along, and the document lays them out again.
+static func transform_subtrees(before: Dictionary, root_after: Dictionary, use_constraints := true) -> Dictionary:
 	var after := {}
 	for id in before:
 		var d: Dictionary = before[id].duplicate()
@@ -596,15 +606,36 @@ static func transform_subtrees(before: Dictionary, root_after: Dictionary) -> Di
 		if root_after.has(id):
 			d.merge(root_after[id], true)
 		elif after.has(parent_id):
-			var from := rect_of(before[parent_id])
+			var parent_before: Dictionary = before[parent_id]
+			var from := rect_of(parent_before)
 			var to := rect_of(after[parent_id])
-			if str(before[parent_id]["type"]) == DesignNode.TYPE_GROUP:
+			if str(parent_before["type"]) == DesignNode.TYPE_GROUP:
 				d.merge(map_props(before[id], from, to), true)
+			elif use_constraints and _follows_constraints(d, parent_before, after[parent_id]) and not from.size.is_equal_approx(to.size):
+				var child := DesignNode.from_dict(before[id])
+				var cb := child.get_bounds()
+				var nb := AutoLayout.constrain(cb, from, to, child.constraint_h, child.constraint_v)
+				if nb.size.is_equal_approx(cb.size):
+					d["x"] = float(d["x"]) + nb.position.x - cb.position.x
+					d["y"] = float(d["y"]) + nb.position.y - cb.position.y
+				else:
+					d.merge(map_props(before[id], cb, nb), true)
 			else:
 				d["x"] = float(d["x"]) + to.position.x - from.position.x
 				d["y"] = float(d["y"]) + to.position.y - from.position.y
 		after[id] = d
 	return after
+
+
+## True when a child (as snapshot data) follows its constraints as its parent
+## frame goes from `parent_before` to `parent_after`: the frame is not turned
+## or flipped, and the child is not placed by auto layout.
+static func _follows_constraints(child: Dictionary, parent_before: Dictionary, parent_after: Dictionary) -> bool:
+	for p in [parent_before, parent_after]:
+		if not is_zero_approx(float(p.get("rotation", 0.0))) or bool(p.get("flip_x", false)) or bool(p.get("flip_y", false)):
+			return false
+	var auto := str(parent_before.get("layout_mode", DesignNode.LAYOUT_NONE)) != DesignNode.LAYOUT_NONE
+	return not auto or bool(child.get("layout_absolute", false)) or not bool(child.get("visible", true))
 
 
 ## Moves `roots` (and the descendants in `before`) by `delta`.
@@ -617,12 +648,12 @@ static func move_subtrees(before: Dictionary, roots: Array, delta: Vector2) -> D
 
 
 ## Maps `roots` from the box `from` to `to`, carrying their descendants.
-static func resize_subtrees(before: Dictionary, roots: Array, from: Rect2, to: Rect2) -> Dictionary:
+static func resize_subtrees(before: Dictionary, roots: Array, from: Rect2, to: Rect2, use_constraints := true) -> Dictionary:
 	var root_after := {}
 	for id in roots:
 		if before.has(id):
 			root_after[id] = map_props(before[id], from, to)
-	return transform_subtrees(before, root_after)
+	return transform_subtrees(before, root_after, use_constraints)
 
 
 ## Applies a snapshot to the document without recording it (live edits).
@@ -777,6 +808,8 @@ static func _copy_dicts(data: Array, parent_id: String, offset: Vector2) -> Arra
 
 
 func nudge_selected(delta: Vector2) -> void:
+	if reorder_in_flow(delta):
+		return
 	var roots := get_editable_ids()
 	var before := snapshot_subtrees(roots)
 	commit_props("Nudge", before, move_subtrees(before, roots, delta), false, true)
@@ -1043,7 +1076,7 @@ func frame_selected() -> void:
 
 ## Puts the selected layers into `container`, which takes the place of the
 ## frontmost selected layer.
-func _wrap_selection(container: DesignNode, action: String) -> void:
+func _wrap_selection(container: DesignNode, action: String, commit := true) -> void:
 	var nodes := get_selected_nodes()
 	if nodes.is_empty():
 		return
@@ -1063,8 +1096,9 @@ func _wrap_selection(container: DesignNode, action: String) -> void:
 		document.set_node_props(node.id, {"parent_id": container.id})
 	_normalize_order()
 	_remove_empty_groups()
-	commit_structure(action, before)
-	set_selection([container.id])
+	if commit:
+		commit_structure(action, before)
+		set_selection([container.id])
 
 
 ## Ctrl+Shift+G: removes the selected groups and frames, keeping their
@@ -1090,17 +1124,27 @@ func ungroup_selected() -> void:
 ## an `anchor_id` sibling they go just in front of it (above) or behind it;
 ## without one they go to the front (above) or back of the container.
 func move_layers(ids: Array, parent_id: String, anchor_id := "", above := true, action := "Move layers") -> void:
+	var before := capture()
+	var roots := move_layers_live(ids, parent_id, anchor_id, above)
+	if roots.is_empty():
+		return
+	commit_structure(action, before)
+	set_selection(roots)
+
+
+## Does what move_layers() does without recording it, and returns the layers
+## that moved (for live drags, which record the whole drag at the end).
+func move_layers_live(ids: Array, parent_id: String, anchor_id := "", above := true) -> Array:
 	if parent_id != "":
 		var parent := document.get_node_by_id(parent_id)
 		if parent == null or not parent.is_container():
-			return
+			return []
 	var roots := ids.filter(func(id):
 		return document.has_node_id(id) and id != parent_id and id != anchor_id \
 			and not document.is_ancestor_of(id, parent_id) \
 			and not document.get_ancestors(id).any(func(a): return ids.has(a.id)))
 	if roots.is_empty():
-		return
-	var before := capture()
+		return []
 	var tree := document.get_tree_order()
 	roots.sort_custom(func(a, b): return tree.find(a) < tree.find(b))
 	var block := []
@@ -1123,8 +1167,208 @@ func move_layers(ids: Array, parent_id: String, anchor_id := "", above := true, 
 	document.set_order(rest.slice(0, insert_at) + block + rest.slice(insert_at))
 	_normalize_order()
 	_remove_empty_groups()
+	return roots
+
+
+## Live: puts `ids` into auto layout frame `frame_id` at position `index` of
+## its flow (counted among the in-flow children that are not being moved).
+func move_into_flow_live(ids: Array, frame_id: String, index: int) -> void:
+	var frame := document.get_node_by_id(frame_id)
+	if frame == null:
+		return
+	var others := document.get_flow_children(frame).filter(func(n): return not ids.has(n.id))
+	if others.is_empty():
+		move_layers_live(ids, frame_id, "", true)
+	elif index >= others.size():
+		move_layers_live(ids, frame_id, others[others.size() - 1].id, true)
+	else:
+		move_layers_live(ids, frame_id, others[maxi(index, 0)].id, false)
+
+
+## Where in an auto layout frame's flow a layer dropped at `point` goes: the
+## index among the in-flow children not in `exclude`.
+func flow_index_at(frame: DesignNode, point: Vector2, exclude: Dictionary = {}) -> int:
+	var others := document.get_flow_children(frame).filter(func(n): return not exclude.has(n.id))
+	var a := 0 if frame.is_horizontal_layout() else 1
+	var c := 1 - a
+	for i in others.size():
+		var b: Rect2 = others[i].get_bounds()
+		if frame.layout_wrap:
+			# Rows (or columns) first, then the place within the row.
+			if point[c] < b.position[c]:
+				return i
+			if point[c] <= b.end[c] and point[a] < b.get_center()[a]:
+				return i
+		elif point[a] < b.get_center()[a]:
+			return i
+	return others.size()
+
+
+# --- Auto layout and constraints --------------------------------------------
+
+## Shift+A: turns on auto layout for a selected frame that has none, or wraps
+## the selection in a new auto layout frame. Children are put in flow order
+## by where they sit.
+func add_auto_layout() -> void:
+	var nodes := get_selected_nodes().filter(func(n): return not document.is_effectively_locked(n))
+	if nodes.is_empty():
+		return
+	var before := capture()
+	var frame: DesignNode
+	if nodes.size() == 1 and nodes[0].is_frame() and not nodes[0].has_auto_layout():
+		frame = nodes[0]
+		var kids := document.get_children(frame.id).filter(func(n): return n.visible)
+		var props := AutoLayout.guess_props(kids, frame.get_rect())
+		if kids.is_empty():
+			props.erase("layout_sizing_h")
+			props.erase("layout_sizing_v")
+		_sort_flow(frame.id, AutoLayout.sort_along(kids, props["layout_mode"] == DesignNode.LAYOUT_HORIZONTAL))
+		document.set_node_props(frame.id, props)
+	else:
+		var props := AutoLayout.guess_props(nodes)
+		frame = DesignNode.create(DesignNode.TYPE_FRAME)
+		var bounds := get_selection_bounds(false)
+		frame.position = bounds.position
+		frame.size = bounds.size
+		frame.apply_dict(props, false)
+		# Sorted before wrapping, since the new layout moves them.
+		var sorted := AutoLayout.sort_along(nodes, frame.is_horizontal_layout())
+		_wrap_selection(frame, "", false)
+		_sort_flow(frame.id, sorted)
+	commit_structure("Add auto layout", before)
+	set_selection([frame.id])
+
+
+## Alt+Shift+A: turns auto layout off for the selected frames. Their children
+## stay where they are.
+func remove_auto_layout() -> void:
+	var frames := get_selected_nodes().filter(func(n): return n.has_auto_layout())
+	if frames.is_empty():
+		return
+	var before := capture()
+	for frame in frames:
+		for kid in document.get_children(frame.id):
+			var props := {"layout_absolute": false}
+			for key in ["layout_sizing_h", "layout_sizing_v"]:
+				if kid.get(key) == DesignNode.SIZING_FILL:
+					props[key] = DesignNode.SIZING_FIXED
+			document.set_node_props(kid.id, props)
+		document.set_node_props(frame.id, {"layout_mode": DesignNode.LAYOUT_NONE,
+			"layout_sizing_h": DesignNode.SIZING_FIXED, "layout_sizing_v": DesignNode.SIZING_FIXED})
+	commit_structure("Remove auto layout", before)
+
+
+## Puts a frame's children (`sorted_nodes`, as sorted by where they sat) in
+## that order, so turning on auto layout keeps them in the order they read.
+func _sort_flow(frame_id: String, sorted_nodes: Array) -> void:
+	if sorted_nodes.size() < 2:
+		return
+	var sorted := sorted_nodes.map(func(n): return n.id)
+	var order := document.get_order().filter(func(id): return not sorted.has(id))
+	var at := order.find(frame_id) + 1
+	document.set_order(order.slice(0, at) + sorted + order.slice(at))
+	_normalize_order()
+
+
+## Sets auto layout properties on the selected auto layout frames (or, with
+## `ids`, on those layers) as one undo step, including everything the new
+## layout moves.
+func set_layout_props(props: Dictionary, action: String, ids: Array = []) -> void:
+	if ids.is_empty():
+		ids = get_selected_nodes().filter(func(n): return n.has_auto_layout() and not n.locked).map(func(n): return n.id)
+	if ids.is_empty():
+		return
+	var before := capture()
+	for id in ids:
+		document.set_node_props(id, props)
 	commit_structure(action, before)
-	set_selection(roots)
+
+
+## Sets how the selected layers size themselves on one axis: fixed, hug
+## (auto layout frames and text) or fill (children of auto layout frames).
+## For text this sets its resize mode, which is what hugging means there.
+func set_sizing(horizontal: bool, mode: String) -> void:
+	var nodes := get_selected_nodes().filter(func(n): return not n.locked)
+	if nodes.is_empty():
+		return
+	var before := capture()
+	var key := "layout_sizing_h" if horizontal else "layout_sizing_v"
+	for node in nodes:
+		if not sizing_options(node, horizontal).has(mode):
+			continue
+		var props := {key: mode}
+		if node.type == DesignNode.TYPE_TEXT:
+			props.merge(_text_sizing_props(node, horizontal, mode), true)
+		document.set_node_props(node.id, props)
+	commit_structure("Change resizing", before)
+
+
+static func _text_sizing_props(node: DesignNode, horizontal: bool, mode: String) -> Dictionary:
+	var resize := node.text_resize
+	if horizontal:
+		if mode == DesignNode.SIZING_HUG:
+			resize = DesignNode.RESIZE_AUTO_WIDTH
+		elif resize == DesignNode.RESIZE_AUTO_WIDTH:
+			resize = DesignNode.RESIZE_AUTO_HEIGHT
+	else:
+		if mode == DesignNode.SIZING_HUG:
+			if resize == DesignNode.RESIZE_FIXED:
+				resize = DesignNode.RESIZE_AUTO_HEIGHT
+		else:
+			resize = DesignNode.RESIZE_FIXED
+	return {"text_resize": resize}
+
+
+## Sizing choices the design panel offers for a layer on one axis.
+func sizing_options(node: DesignNode, horizontal: bool) -> Array:
+	var out := [DesignNode.SIZING_FIXED]
+	if node.has_auto_layout() or node.type == DesignNode.TYPE_TEXT:
+		out.append(DesignNode.SIZING_HUG)
+	if document.is_in_flow(node) and DesignDocument.can_fill(node):
+		out.append(DesignNode.SIZING_FILL)
+	return out
+
+
+## Sets one constraint (horizontal or vertical) on the selected layers.
+func set_constraint(horizontal: bool, value: String) -> void:
+	var ids := get_editable_ids()
+	if ids.is_empty():
+		return
+	set_props(ids, {"constraint_h" if horizontal else "constraint_v": value}, "Change constraints")
+
+
+## Takes the selected children of auto layout frames out of the flow (or
+## puts them back).
+func set_absolute(on: bool) -> void:
+	var ids := get_selected_nodes().filter(func(n):
+		var parent := document.get_parent(n)
+		return not n.locked and parent != null and parent.has_auto_layout()).map(func(n): return n.id)
+	if ids.is_empty():
+		return
+	set_layout_props({"layout_absolute": on}, "Absolute position" if on else "Auto layout position", ids)
+
+
+## Arrow keys on children of an auto layout frame move them one place along
+## the flow instead of nudging them. Returns false when the selection is not
+## made of such children.
+func reorder_in_flow(delta: Vector2) -> bool:
+	var nodes := get_selected_nodes()
+	if nodes.is_empty() or not nodes.all(func(n): return document.is_in_flow(n) and n.parent_id == nodes[0].parent_id):
+		return false
+	var frame := document.get_parent(nodes[0])
+	var along := delta.x if frame.is_horizontal_layout() else delta.y
+	if is_zero_approx(along):
+		return true
+	var flow := document.get_flow_children(frame)
+	var ids := nodes.map(func(n): return n.id)
+	var first := flow.find(nodes.reduce(func(m, n): return n if flow.find(n) < flow.find(m) else m, nodes[0]))
+	var others := flow.filter(func(n): return not ids.has(n.id))
+	var index := clampi(first + (1 if along > 0.0 else -1), 0, others.size())
+	var before := capture()
+	move_into_flow_live(ids, frame.id, index)
+	commit_structure("Reorder", before)
+	set_selection(ids)
+	return true
 
 
 ## Aligns the editable selection to its own bounding box.

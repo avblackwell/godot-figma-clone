@@ -58,6 +58,8 @@ static func table() -> Dictionary:
 			"frame_selection": ["Frame selection", c | a | KEY_G],
 			"group": ["Group selection", c | KEY_G],
 			"ungroup": ["Ungroup", c | s | KEY_G],
+			"add_auto_layout": ["Add auto layout", s | KEY_A],
+			"remove_auto_layout": ["Remove auto layout", a | s | KEY_A],
 			"select_children": ["Select children", KEY_ENTER],
 			"select_parent": ["Select parent", s | KEY_ENTER],
 			"align_left": ["Align left", a | KEY_A],
@@ -218,7 +220,7 @@ static func for_event(k: InputEventKey) -> String:
 	if alt:
 		match code:
 			KEY_A:
-				return "align_left"
+				return "remove_auto_layout" if shift else "align_left"
 			KEY_H:
 				return "align_hcenter"
 			KEY_D:
@@ -245,7 +247,9 @@ static func for_event(k: InputEventKey) -> String:
 			return "tool_pencil" if shift else "tool_pen"
 		KEY_T:
 			return "tool_text"
-		KEY_F, KEY_A:
+		KEY_A:
+			return "add_auto_layout" if shift else "tool_frame"
+		KEY_F:
 			return "tool_frame"
 		KEY_ENTER, KEY_KP_ENTER:
 			# On a text layer the workspace turns this into editing the text.
