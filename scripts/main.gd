@@ -20,10 +20,14 @@ var _status_label: Label
 var _zoom_button: Button
 var _move_button: ToolbarButton
 var _shape_button: ToolbarButton
+var _pen_button: ToolbarButton
+## The drawing tool the toolbar's pen button shows (last one used).
+var _last_pen_tool: int = AppState.Tool.PEN
 var _main_menu: PopupMenu
 var _zoom_menu: PopupMenu
 var _move_menu: PopupMenu
 var _shape_menu: PopupMenu
+var _pen_menu: PopupMenu
 var _context_menu: PopupMenu
 var _file_dialog: FileDialog
 var _confirm: ConfirmationDialog
@@ -91,12 +95,27 @@ func _define_commands() -> void:
 		"tool_rect": ["Rectangle", KEY_R],
 		"tool_ellipse": ["Ellipse", KEY_O],
 		"tool_line": ["Line", KEY_L],
+		"tool_pen": ["Pen", KEY_P],
+		"tool_pencil": ["Pencil", KEY_MASK_SHIFT | KEY_P],
 	}
 
 
 func run_command(command: String) -> void:
 	if canvas.is_dragging() and command != "quit":
 		return
+	if not command.begins_with("tool_") and not command.begins_with("zoom"):
+		canvas.finish_path_session()
+	if state.is_editing_path():
+		match command:
+			"delete":
+				state.delete_points()
+				return
+			"select_all":
+				canvas.path_tools.select_all_points()
+				return
+			"deselect":
+				state.exit_path_edit()
+				return
 	match command:
 		"new":
 			_confirm_discard(func(): state.new_document(); canvas.reset_view())
@@ -172,6 +191,10 @@ func run_command(command: String) -> void:
 			state.set_tool(AppState.Tool.ELLIPSE)
 		"tool_line":
 			state.set_tool(AppState.Tool.LINE)
+		"tool_pen":
+			state.set_tool(AppState.Tool.PEN)
+		"tool_pencil":
+			state.set_tool(AppState.Tool.PENCIL)
 
 
 ## Keyboard shortcuts. Called for keys the canvas receives and for keys no
@@ -185,6 +208,8 @@ func handle_shortcut(event: InputEvent) -> bool:
 		return true
 	if not k.pressed:
 		return false
+	if canvas.path_tools.key(k):
+		return true
 	var cmd := k.is_command_or_control_pressed()
 	var shift := k.shift_pressed
 	var alt := k.alt_pressed
@@ -241,6 +266,8 @@ func handle_shortcut(event: InputEvent) -> bool:
 				command = "tool_ellipse"
 			KEY_L:
 				command = "tool_line"
+			KEY_P:
+				command = "tool_pencil" if shift else "tool_pen"
 			KEY_DELETE, KEY_BACKSPACE:
 				command = "delete"
 			KEY_ESCAPE:
@@ -428,6 +455,16 @@ func _build_toolbar() -> PanelContainer:
 	_shape_menu = _make_menu(["tool_rect", "tool_line", "tool_ellipse"])
 	shape_more.add_child(_shape_menu)
 	shape_more.pressed.connect(func(): _popup_above(_shape_menu, _shape_button))
+
+	_pen_button = ToolbarButton.new("pen", "Pen (P)")
+	_pen_button.pressed.connect(func(): state.set_tool(_last_pen_tool))
+	row.add_child(_pen_button)
+	var pen_more := ToolbarButton.new("chevron_down", "Drawing tools", Vector2(16, 32))
+	pen_more.icon_size = 12
+	row.add_child(pen_more)
+	_pen_menu = _make_menu(["tool_pen", "tool_pencil"])
+	pen_more.add_child(_pen_menu)
+	pen_more.pressed.connect(func(): _popup_above(_pen_menu, _pen_button))
 	return panel
 
 
@@ -479,6 +516,12 @@ func _update_tool_buttons() -> void:
 	_shape_button.icon_name = AppState.node_type_for_tool(shape)
 	_shape_button.tooltip_text = {AppState.Tool.RECT: "Rectangle (R)", AppState.Tool.ELLIPSE: "Ellipse (O)", AppState.Tool.LINE: "Line (L)"}[shape]
 	_shape_button.active = AppState.is_shape_tool(t)
+	if t == AppState.Tool.PEN or t == AppState.Tool.PENCIL:
+		_last_pen_tool = t
+	var pencil := _last_pen_tool == AppState.Tool.PENCIL
+	_pen_button.icon_name = "pencil" if pencil else "pen"
+	_pen_button.tooltip_text = "Pencil (Shift+P)" if pencil else "Pen (P)"
+	_pen_button.active = t == AppState.Tool.PEN or t == AppState.Tool.PENCIL
 
 
 func _update_zoom_label() -> void:

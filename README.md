@@ -13,6 +13,8 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 
 - **Infinite canvas** with scroll to pan, Ctrl/Cmd+scroll or pinch to zoom around the pointer, Space-drag, middle-drag or the Hand tool to pan, and a pixel grid from 800% zoom.
 - **Shapes:** rectangles (with corner radius), ellipses and lines. Drag to draw, click to place a default size, Shift to constrain, Alt to draw from the centre. The tool returns to Move after drawing.
+- **Pen and pencil:** the pen (P) draws bezier paths: click for corner points, drag for curves (Alt moves only the outgoing handle, Shift snaps to 45°), click the first point to close, and Enter or Esc to finish; Backspace removes the last point while drawing. The pencil (Shift+P) draws freehand and smooths the stroke into a bezier path.
+- **Point editing:** Enter or double-click a vector layer to edit its points. Click, Shift-click or drag a marquee to select points; drag points, segments or handles (handles stay mirrored unless you hold Alt); Ctrl/Cmd-drag a point to bend out handles; double-click a point to switch corner and smooth; double-click a segment to add a point; arrow keys nudge; Delete removes points. With the pen active, click a segment to add a point or an open end to keep drawing. Enter or Esc stops editing.
 - **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label.
 - **Move and resize:** drag to move (Shift locks the axis, Alt-drag duplicates), corner and edge handles to resize one or many layers (Shift keeps proportions, Alt resizes from the centre), line end points with 45° snapping, arrow-key nudges (Shift for 10 px).
 - **Layers panel:** frontmost first, rename by double-click, drag to reorder, hover to show and toggle visibility and lock.
@@ -28,6 +30,8 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | --- | --- |
 | Move / Hand tool | V / H |
 | Rectangle / Ellipse / Line | R / O / L |
+| Pen / Pencil | P / Shift + P |
+| Edit points / stop editing | Enter / Enter or Esc |
 | Pan | Space + drag, middle-drag, scroll |
 | Zoom | Ctrl + scroll, pinch, Ctrl + = / Ctrl + - |
 | Zoom to 100% / fit / selection | Shift + 0 / Shift + 1 / Shift + 2 |
@@ -44,9 +48,9 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 ## Project layout
 
 ```
-scripts/model/      DesignNode (a layer) and DesignDocument (ordered layers, file format)
+scripts/model/      DesignNode (a layer), DesignDocument (ordered layers, file format), PathGeometry (bezier math)
 scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state
-scripts/ui/         CanvasView, LayersPanel, PropertiesPanel, NumberField, theme and icons
+scripts/ui/         CanvasView, PathTools (pen, pencil, point editing), LayersPanel, PropertiesPanel, NumberField, theme and icons
 scripts/main.gd     Window layout, menus, shortcuts, dialogs
 tests/run_tests.gd  Headless tests (model, undo, and a scripted UI session)
 tools/screenshot.gd Renders the screenshot above
@@ -65,4 +69,4 @@ The same commands run in GitHub Actions on every pull request.
 
 ## Not built yet
 
-Frames and groups, rotation, vector path editing and boolean operations, text, images, components, export, and real-time collaboration.
+Frames and groups, rotation, boolean operations, text, images, components, export, and real-time collaboration.

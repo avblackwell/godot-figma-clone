@@ -12,8 +12,10 @@ signal selection_changed
 signal tool_changed(tool: int)
 ## The file path or the unsaved-changes flag changed.
 signal file_state_changed
+## Point editing of a vector layer started, ended, or its selected points changed.
+signal path_edit_changed
 
-enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE }
+enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, PEN, PENCIL }
 
 const CLIPBOARD_FORMAT := "godot-design-clipboard"
 
@@ -26,6 +28,10 @@ var last_shape_tool: int = Tool.RECT
 var file_path := ""
 var _saved_version := 0
 var _clipboard := ""
+## The vector layer whose points are being edited, or "".
+var editing_path_id := ""
+## Indices of the selected vertices while editing points.
+var point_selection: Array = []
 
 
 func _init() -> void:
@@ -66,7 +72,15 @@ static func map_props(data: Dictionary, from: Rect2, to: Rect2) -> Dictionary:
 	var extent := Vector2(float(data["width"]), float(data["height"]))
 	var new_pos := to.position + (pos - from.position) * factor
 	var new_extent := extent * factor
-	return {"x": new_pos.x, "y": new_pos.y, "width": new_extent.x, "height": new_extent.y}
+	var out := {"x": new_pos.x, "y": new_pos.y, "width": new_extent.x, "height": new_extent.y}
+	if data.has("points"):
+		# Vector paths scale from the snapshot, so squashing a path flat
+		# during a drag and pulling it back out loses nothing.
+		var scaled := []
+		for v in data["points"]:
+			scaled.append([v[0] * factor.x, v[1] * factor.y, v[2] * factor.x, v[3] * factor.y, v[4] * factor.x, v[5] * factor.y])
+		out["points"] = scaled
+	return out
 
 
 ## Union of the bounds described by a snapshot from snapshot().
@@ -149,6 +163,8 @@ func set_selection(ids: Array) -> void:
 	if clean == selection:
 		return
 	selection = clean
+	if editing_path_id != "" and selection != [editing_path_id]:
+		exit_path_edit()
 	selection_changed.emit()
 
 
@@ -209,14 +225,102 @@ func get_selection_bounds(editable_only := true) -> Rect2:
 
 
 func _on_node_removed(id: String) -> void:
+	if id == editing_path_id:
+		exit_path_edit()
 	if selection.has(id):
 		selection.erase(id)
 		selection_changed.emit()
 
 
 func _on_document_reset() -> void:
+	exit_path_edit()
 	selection = []
 	selection_changed.emit()
+
+
+# --- Point editing ----------------------------------------------------------
+
+func is_editing_path() -> bool:
+	return editing_path_id != ""
+
+
+func get_editing_node() -> DesignNode:
+	return document.get_node_by_id(editing_path_id) if editing_path_id != "" else null
+
+
+## Starts editing the points of a vector layer (Enter or double-click).
+func enter_path_edit(id: String, points: Array = []) -> bool:
+	var node := document.get_node_by_id(id)
+	if node == null or not node.is_vector() or node.locked:
+		return false
+	if selection != [id]:
+		set_selection([id])
+	editing_path_id = id
+	point_selection = []
+	set_point_selection(points)
+	path_edit_changed.emit()
+	return true
+
+
+func exit_path_edit() -> void:
+	if editing_path_id == "":
+		return
+	editing_path_id = ""
+	point_selection = []
+	path_edit_changed.emit()
+
+
+func set_point_selection(indices: Array) -> void:
+	var node := get_editing_node()
+	var clean := []
+	if node:
+		for i in indices:
+			if i >= 0 and i < node.path_points.size() and not clean.has(i):
+				clean.append(i)
+	clean.sort()
+	if clean == point_selection:
+		return
+	point_selection = clean
+	path_edit_changed.emit()
+
+
+func nudge_points(delta: Vector2) -> void:
+	var node := get_editing_node()
+	if node == null or point_selection.is_empty():
+		return
+	var pts := node.get_path_world_points()
+	for i in point_selection:
+		pts[i] += delta
+	var before := snapshot([node.id])
+	var after := {node.id: DesignNode.path_props(pts, node.path_in, node.path_out, node.path_closed)}
+	commit_props("Nudge points", before, after, false, true)
+
+
+## Deletes the selected vertices. A path left with fewer than two vertices
+## is removed altogether.
+func delete_points() -> void:
+	var node := get_editing_node()
+	if node == null or point_selection.is_empty():
+		return
+	var pts := PackedVector2Array()
+	var ins := PackedVector2Array()
+	var outs := PackedVector2Array()
+	var world := node.get_path_world_points()
+	for i in world.size():
+		if not point_selection.has(i):
+			pts.append(world[i])
+			ins.append(node.path_in[i])
+			outs.append(node.path_out[i])
+	if pts.size() < 2:
+		var id := node.id
+		exit_path_edit()
+		delete_nodes([id], "Delete points")
+		return
+	var before := snapshot([node.id])
+	var after := {node.id: DesignNode.path_props(pts, ins, outs, node.path_closed and pts.size() > 2)}
+	point_selection = []
+	commit_props("Delete points", before, after)
+	path_edit_changed.emit()
 
 
 # --- Undoable edits ---------------------------------------------------------

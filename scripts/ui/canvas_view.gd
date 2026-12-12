@@ -20,7 +20,7 @@ const GRID_COLOR := Color(0, 0, 0, 0.07)
 const HANDLE_LINE_START := 100
 const HANDLE_LINE_END := 101
 
-enum Drag { NONE, PAN, MOVE, RESIZE, MARQUEE, CREATE }
+enum Drag { NONE, PAN, MOVE, RESIZE, MARQUEE, CREATE, PATH }
 
 var state: AppState
 var zoom := 1.0
@@ -28,6 +28,8 @@ var zoom := 1.0
 var pan := Vector2.ZERO
 ## Called with each key event the canvas receives; returns true if handled.
 var shortcut_handler: Callable
+## Pen, pencil and point editing.
+var path_tools: PathTools
 
 var _drag := Drag.NONE
 var _drag_active := false
@@ -51,6 +53,7 @@ func setup(p_state: AppState) -> void:
 	state.document.changed.connect(queue_redraw)
 	state.selection_changed.connect(queue_redraw)
 	state.tool_changed.connect(func(_t): _update_cursor(); queue_redraw())
+	path_tools = PathTools.new(self, state)
 
 
 func _ready() -> void:
@@ -72,6 +75,11 @@ func _notification(what: int) -> void:
 
 func is_dragging() -> bool:
 	return _drag != Drag.NONE
+
+
+## Ends a pen path that is being drawn, keeping it.
+func finish_path_session() -> void:
+	path_tools.finish_pen(false)
 
 
 func set_space_held(held: bool) -> void:
@@ -168,6 +176,8 @@ func _gui_input(event: InputEvent) -> void:
 		zoom_at(m.position, zoom * m.factor)
 		accept_event()
 	elif event is InputEventKey:
+		if _drag != Drag.NONE and _drag != Drag.PATH:
+			return
 		if shortcut_handler.is_valid() and shortcut_handler.call(event):
 			accept_event()
 
@@ -189,8 +199,14 @@ func _on_mouse_button(mb: InputEventMouseButton) -> void:
 					return
 				if _space_held or state.tool == AppState.Tool.HAND:
 					_begin(Drag.PAN, mb.position)
+				elif path_tools.press(mb):
+					_begin(Drag.PATH, mb.position)
 				else:
 					_on_left_press(mb)
+			elif _drag == Drag.PATH:
+				_drag = Drag.NONE
+				path_tools.release(mb)
+				_update_cursor()
 			elif _drag != Drag.NONE:
 				_finish_drag()
 		MOUSE_BUTTON_RIGHT:
@@ -269,7 +285,11 @@ func _on_left_press(mb: InputEventMouseButton) -> void:
 func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 	var pos := mm.position
 	if _drag == Drag.NONE:
+		path_tools.hover(pos)
 		_update_hover(pos)
+		return
+	if _drag == Drag.PATH:
+		path_tools.drag(mm)
 		return
 	if _drag == Drag.PAN:
 		pan += pos - _last_screen
@@ -461,7 +481,7 @@ func _single_line_selected() -> DesignNode:
 
 
 func _handle_at(screen: Vector2) -> int:
-	if state == null or state.tool != AppState.Tool.MOVE:
+	if state == null or state.tool != AppState.Tool.MOVE or state.is_editing_path():
 		return -1
 	var ids := state.get_editable_ids()
 	if ids.is_empty():
@@ -562,7 +582,7 @@ func _finish_create(was_dragged: bool) -> void:
 
 func _update_hover(pos: Vector2) -> void:
 	var id := ""
-	if state.tool == AppState.Tool.MOVE and not _space_held:
+	if state.tool == AppState.Tool.MOVE and not _space_held and not state.is_editing_path():
 		var node := state.document.node_at(screen_to_world(pos), HIT_TOLERANCE / zoom)
 		if node:
 			id = node.id
@@ -578,7 +598,7 @@ func _update_cursor(pos := Vector2(-1, -1)) -> void:
 	var shape := CURSOR_ARROW
 	if _drag == Drag.PAN or _space_held or (state and state.tool == AppState.Tool.HAND):
 		shape = CURSOR_DRAG
-	elif state and AppState.is_shape_tool(state.tool):
+	elif state and (AppState.is_shape_tool(state.tool) or path_tools.wants_crosshair()):
 		shape = CURSOR_CROSS
 	else:
 		var h := _handle if _drag == Drag.RESIZE else (_handle_at(pos) if _drag == Drag.NONE else -1)
@@ -626,6 +646,9 @@ func _draw_pixel_grid() -> void:
 func _draw_node(node: DesignNode) -> void:
 	var alpha := clampf(node.opacity, 0.0, 1.0)
 	var has_stroke := node.stroke.a > 0.0 and node.stroke_width > 0.0
+	if node.is_vector():
+		_draw_vector(node, alpha, has_stroke)
+		return
 	if node.type == DesignNode.TYPE_LINE:
 		if has_stroke:
 			draw_line(node.position, node.get_end(), _fade(node.stroke, alpha), node.stroke_width, true)
@@ -647,6 +670,34 @@ func _draw_node(node: DesignNode) -> void:
 		draw_polyline(_closed(pts), _fade(node.stroke, alpha), node.stroke_width, true)
 
 
+func _draw_vector(node: DesignNode, alpha: float, has_stroke: bool) -> void:
+	var pts := node.get_path_polyline()
+	if pts.size() < 2:
+		return
+	if node.fill.a > 0.0 and pts.size() >= 3:
+		# Open paths fill as if closed, like other design tools. Clipping a
+		# self-intersecting outline against nothing splits it into simple
+		# polygons that can be triangulated; ones inside another are holes.
+		var fill_color := _fade(node.fill, alpha)
+		var polys: Array = [pts]
+		if Geometry2D.triangulate_polygon(pts).is_empty():
+			polys = Geometry2D.merge_polygons(pts, PackedVector2Array())
+		for poly: PackedVector2Array in polys:
+			var is_hole := false
+			for other: PackedVector2Array in polys:
+				if other != poly and Geometry2D.is_point_in_polygon(poly[0], other):
+					is_hole = true
+			if not is_hole and not Geometry2D.triangulate_polygon(poly).is_empty():
+				draw_colored_polygon(poly, fill_color)
+	if has_stroke:
+		var color := _fade(node.stroke, alpha)
+		draw_polyline(_closed(pts) if node.path_closed else pts, color, node.stroke_width, true)
+		if node.stroke_width * zoom > 2.0:
+			# Round joins at vertices and round caps at the ends.
+			for p in node.get_path_world_points():
+				draw_circle(p, node.stroke_width * 0.5, color, true, -1.0, true)
+
+
 static func _fade(c: Color, alpha: float) -> Color:
 	return Color(c.r, c.g, c.b, c.a * alpha)
 
@@ -658,6 +709,9 @@ static func _closed(pts: PackedVector2Array) -> PackedVector2Array:
 
 
 func _draw_overlay() -> void:
+	if path_tools.is_active():
+		path_tools.draw_overlay()
+		return
 	if _hover_id != "" and _drag == Drag.NONE and not state.is_selected(_hover_id):
 		var hovered := state.document.get_node_by_id(_hover_id)
 		if hovered and hovered.visible:
@@ -700,7 +754,8 @@ func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
 	var screen_pts := PackedVector2Array()
 	for p in pts:
 		screen_pts.append(world_to_screen(p))
-	screen_pts.append(screen_pts[0])
+	if not (node.is_vector() and not node.path_closed):
+		screen_pts.append(screen_pts[0])
 	draw_polyline(screen_pts, color, width, true)
 
 
