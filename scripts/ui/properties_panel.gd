@@ -1538,7 +1538,8 @@ func _bind_fields() -> void:
 	_bindable(_line_height_field, ["line_height"])
 	_bindable(_stroke_section.weight_field(), ["stroke_width"])
 	var auto: Dictionary = _auto_layout.fields
-	for key in ["layout_gap", "layout_counter_gap", "padding_left", "padding_top", "padding_right", "padding_bottom"]:
+	for key in ["layout_gap", "layout_counter_gap", "padding_left", "padding_top", "padding_right", "padding_bottom",
+			"min_width", "max_width", "min_height", "max_height"]:
 		if auto.has(key):
 			_bindable(auto[key], [key])
 	if auto.has("padding_h"):

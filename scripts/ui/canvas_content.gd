@@ -238,7 +238,7 @@ static func collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, 
 			var parts := Geometry2D.intersect_polygons(outline, clip)
 			inner = parts[0] if not parts.is_empty() else PackedVector2Array()
 	if not (node.clip_content and inner.is_empty()):
-		collect_children(child_map.get(node.id, []), child_map, a, inner, blend, ops, effects)
+		collect_children(DesignDocument.stacking_order(node, child_map.get(node.id, [])), child_map, a, inner, blend, ops, effects)
 	# Frame strokes sit on top of the frame's contents.
 	if node.has_visible_stroke():
 		ops.append(_op(node, "strokes", -1, a, clip, blend))

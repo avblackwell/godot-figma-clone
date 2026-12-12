@@ -376,7 +376,7 @@ static func _emit_tree_content(node: DesignNode, child_map: Dictionary, out: Pac
 		var fill := _shape_svg(node, ctx, true, false, false)
 		if fill != "":
 			out.append(fill)
-	var kids: Array = child_map.get(node.id, [])
+	var kids: Array = DesignDocument.stacking_order(node, child_map.get(node.id, []))
 	var clipped := node.is_frame() and node.clip_content and not kids.is_empty()
 	if clipped:
 		var clip_id := _next_id(ctx, "clip")

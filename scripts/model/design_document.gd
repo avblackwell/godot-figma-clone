@@ -491,14 +491,58 @@ func _layout_frame(frame: DesignNode, old_rect := Rect2(), depth := 0) -> void:
 
 func _layout_items(frame: DesignNode) -> Array:
 	var items := []
+	var baseline := frame.layout_align_baseline and frame.is_horizontal_layout()
 	for kid in get_flow_children(frame):
 		var fillable := can_fill(kid)
-		items.append({
+		var item := {
 			"size": kid.get_bounds().size,
 			"fill_h": fillable and kid.get_sizing(true) == DesignNode.SIZING_FILL,
 			"fill_v": fillable and kid.get_sizing(false) == DesignNode.SIZING_FILL,
-		})
+		}
+		if kid.has_size_limits() and not kid.is_transformed():
+			var lw: Vector2 = kid.get_size_limits(true)
+			var lh: Vector2 = kid.get_size_limits(false)
+			item["min"] = Vector2(lw.x, lh.x)
+			item["max"] = Vector2(lw.y, lh.y)
+		if baseline:
+			item["baseline"] = get_baseline(kid)
+		if frame.layout_strokes_included:
+			item["outset"] = AutoLayout.stroke_outset(kid)
+		items.append(item)
 	return items
+
+
+## A container's children in the order they are drawn, back to front:
+## their layer order, or reversed for auto layout frames whose canvas
+## stacking puts the first child on top. Masks keep the layer order, since
+## they clip the layers above them.
+static func stacking_order(parent: DesignNode, children: Array) -> Array:
+	if parent == null or not parent.layout_first_on_top or not parent.has_auto_layout() or children.size() < 2:
+		return children
+	if children.any(func(n): return n.is_mask):
+		return children
+	var out := children.duplicate()
+	out.reverse()
+	return out
+
+
+## The first text baseline in a layer, measured from the top of its bounds:
+## a text layer's first line, or for an auto layout frame the baseline of
+## the first child in its flow that has one. NAN when there is none.
+func get_baseline(node: DesignNode, depth := 0) -> float:
+	if depth > 64 or node.is_transformed():
+		return NAN
+	if node.type == DesignNode.TYPE_TEXT:
+		var layout := node.get_text_layout()
+		if layout.lines.is_empty():
+			return NAN
+		return float(layout.lines[0]["baseline"])
+	if node.has_auto_layout():
+		for kid in get_flow_children(node):
+			var b := get_baseline(kid, depth + 1)
+			if not is_nan(b):
+				return kid.get_bounds().position.y - node.position.y + b
+	return NAN
 
 
 ## Moves (and where its size differs, resizes) a layer so its drawn bounds
@@ -635,7 +679,7 @@ func node_at(point: Vector2, tolerance: float) -> DesignNode:
 
 
 func _node_at_in(child_map: Dictionary, parent_id: String, point: Vector2, tolerance: float) -> DesignNode:
-	var list: Array = child_map.get(parent_id, [])
+	var list: Array = stacking_order(get_node_by_id(parent_id) if parent_id != "" else null, child_map.get(parent_id, []))
 	var masks := mask_map(list)
 	for i in range(list.size() - 1, -1, -1):
 		var node: DesignNode = list[i]
