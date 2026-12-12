@@ -19,6 +19,7 @@ var state: AppState
 ## Opens a file picker and calls its argument with the chosen image entries
 ## (see AppState.import_image_file). Set by the window.
 var image_chooser: Callable
+var effects_section: EffectsSection
 var _title: Label
 var _page_section: VBoxContainer
 var _selection_section: VBoxContainer
@@ -311,6 +312,10 @@ func _build_selection_section() -> void:
 	_caps_row.add_child(swap)
 	_caps_row.add_child(_end_cap)
 	_stroke_rows.add_child(_caps_row)
+
+	effects_section = EffectsSection.new()
+	_selection_section.add_child(effects_section)
+	effects_section.setup(state)
 
 
 func _cap_menu(key: String, tooltip: String) -> OptionButton:

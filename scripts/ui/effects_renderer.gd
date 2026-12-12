@@ -1,0 +1,309 @@
+class_name EffectsRenderer
+extends Node
+## Draws layer effects (shadows and blurs) for a CanvasView.
+##
+## Blurs need the layer as an image, so each layer with effects gets a small
+## chain of SubViewports:
+##   1. a proxy CanvasView that draws just that layer (and its children) into
+##      a texture, using the canvas's own drawing code, so every layer type
+##      gets effects without effect-specific drawing;
+##   2. for a background blur, a second proxy that draws everything painted
+##      before the layer;
+##   3. per effect, shader passes (see effect_pass.gdshader): optional spread,
+##      a separable Gaussian blur at a resolution where the blur stays cheap,
+##      and a full-resolution composite that colours, offsets and masks it.
+## The canvas then draws the finished textures under and over the layer.
+##
+## Each pass is the parent of the pass before it, so Godot renders the chain
+## in order within one frame. Chains are rebuilt only when the document,
+## zoom or the visible part of a large layer changes; panning reuses them.
+
+const PASS_SHADER := preload("res://shaders/effect_pass.gdshader")
+## Blurs are computed at a resolution where the standard deviation is at most
+## this many pixels; the result is smooth, so upscaling it is invisible.
+const MAX_SIGMA_PX := 12.0
+const MAX_TEXTURE := 4096
+const MARGIN_PX := 3.0
+
+enum Mode { DIST_ROWS, DIST_COMBINE, BLUR_ALPHA, BLUR_INVERSE, BLUR_COLOR, DROP, INNER, LAYER, BACKGROUND }
+
+var canvas: CanvasView
+var _entries := {}
+var _version := 0
+var _used := {}
+
+
+func setup(p_canvas: CanvasView) -> void:
+	canvas = p_canvas
+	canvas.state.document.changed.connect(func(): _version += 1)
+
+
+## True if `node` has effects that change how it looks.
+func handles(node: DesignNode) -> bool:
+	return not node.effects.is_empty() and not DesignEffect.active(node.effects).is_empty()
+
+
+func begin_frame() -> void:
+	_used.clear()
+
+
+## Frees the chains of layers that were not drawn this frame.
+func end_frame() -> void:
+	for id in _entries.keys():
+		if not _used.has(id):
+			_free_entry(id)
+
+
+func clear() -> void:
+	for id in _entries.keys():
+		_free_entry(id)
+
+
+## Draws `node` with its effects. Called from CanvasView._draw_tree while the
+## canvas transform is the document transform.
+func draw_layer(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
+	var effects := DesignEffect.active(node.effects)
+	var entry := _prepare(node, child_map, effects)
+	if entry.is_empty():
+		canvas._draw_tree_content(node, child_map, alpha, clip)
+		return
+	_used[node.id] = true
+	var rect: Rect2 = entry["rect"]
+	var modulate := Color(1, 1, 1, alpha)
+	var outputs: Array = entry["outputs"]
+	var has_layer_blur := false
+	# Background blur and drop shadows go under the layer, bottom row first.
+	for i in range(effects.size() - 1, -1, -1):
+		var t: String = effects[i]["type"]
+		if t == DesignEffect.BACKGROUND_BLUR or t == DesignEffect.DROP_SHADOW:
+			_blit(outputs[i], rect, modulate, clip)
+		elif t == DesignEffect.LAYER_BLUR:
+			has_layer_blur = true
+	if has_layer_blur:
+		for i in range(effects.size() - 1, -1, -1):
+			if effects[i]["type"] == DesignEffect.LAYER_BLUR:
+				_blit(outputs[i], rect, modulate, clip)
+				break
+	else:
+		canvas._draw_tree_content(node, child_map, alpha, clip)
+	for i in range(effects.size() - 1, -1, -1):
+		if effects[i]["type"] == DesignEffect.INNER_SHADOW:
+			_blit(outputs[i], rect, modulate, clip)
+
+
+func _blit(tex: Texture2D, rect: Rect2, modulate: Color, clip: PackedVector2Array) -> void:
+	if tex == null:
+		return
+	if clip.is_empty():
+		canvas.draw_texture_rect(tex, rect, false, modulate)
+		return
+	var box := PackedVector2Array([rect.position, Vector2(rect.end.x, rect.position.y), rect.end, Vector2(rect.position.x, rect.end.y)])
+	for poly in Geometry2D.intersect_polygons(box, clip):
+		if poly.size() < 3 or Geometry2D.is_polygon_clockwise(poly) != Geometry2D.is_polygon_clockwise(box):
+			continue
+		var uvs := PackedVector2Array()
+		for p in poly:
+			uvs.append((p - rect.position) / rect.size)
+		canvas.draw_colored_polygon(poly, modulate, uvs, tex)
+
+
+# --- Chains -----------------------------------------------------------------
+
+## The area a layer and its children paint, before effects.
+static func content_bounds(node: DesignNode, child_map: Dictionary) -> Rect2:
+	var b := node.get_bounds()
+	if node.stroke.a > 0.0 and node.stroke_width > 0.0:
+		b = b.grow(node.stroke_width * 0.5)
+	if node.type == DesignNode.TYPE_FRAME and node.clip_content:
+		return b
+	for child in child_map.get(node.id, []):
+		if child.visible:
+			b = b.merge(content_bounds(child, child_map))
+	return b
+
+
+## Returns the entry for `node`, rebuilding its chain if anything it depends
+## on changed, or {} if nothing of it is on screen.
+func _prepare(node: DesignNode, child_map: Dictionary, effects: Array) -> Dictionary:
+	var content := content_bounds(node, child_map)
+	var turn := node.get_transform() if node.has_own_rotation() else Transform2D.IDENTITY
+	var full := DesignEffect.visual_bounds(effects, content, turn)
+	var max_reach := 0.0
+	for e in effects:
+		max_reach = maxf(max_reach, float(e["blur"]) * 1.5 + absf(float(e.get("spread", 0.0))))
+	# The passes also need room around the unshifted layer: a shadow's offset
+	# reads its blurred shape from there.
+	full = full.merge(content.grow(max_reach))
+	var zoom := canvas.zoom
+	var margin := MARGIN_PX / zoom
+	full = full.grow(margin)
+	var view := Rect2(canvas.screen_to_world(Vector2.ZERO), canvas.size / zoom)
+	var needed := full.intersection(view)
+	if needed.size.x <= 0.0 or needed.size.y <= 0.0:
+		return {}
+
+	var signature := JSON.stringify(effects)
+	var entry: Dictionary = _entries.get(node.id, {})
+	if not entry.is_empty() and entry["version"] == _version and is_equal_approx(entry["zoom"], zoom) \
+			and entry["signature"] == signature and entry["area"].encloses(needed):
+		return entry
+
+	# Render the whole effect area when it fits; otherwise the visible part
+	# plus half a view on each side, so small pans reuse it.
+	var area := full
+	if full.size.x * zoom > MAX_TEXTURE or full.size.y * zoom > MAX_TEXTURE:
+		area = full.intersection(view.grow_individual(view.size.x * 0.5, view.size.y * 0.5, view.size.x * 0.5, view.size.y * 0.5).grow(max_reach))
+	var scale := zoom
+	var longest := maxf(area.size.x, area.size.y)
+	if longest * scale > MAX_TEXTURE:
+		scale = MAX_TEXTURE / longest
+	var px := Vector2i(maxi(1, ceili(area.size.x * scale)), maxi(1, ceili(area.size.y * scale)))
+	area.size = Vector2(px) / scale
+
+	var structure := ",".join(effects.map(func(e): return "%s:%s" % [e["type"], absf(float(e.get("spread", 0.0))) > 0.0]))
+	if entry.is_empty() or entry["structure"] != structure:
+		_free_entry(node.id)
+		entry = _build(node.id, effects)
+		entry["structure"] = structure
+		_entries[node.id] = entry
+	entry["version"] = _version
+	entry["zoom"] = zoom
+	entry["signature"] = signature
+	entry["area"] = area
+	entry["rect"] = area
+	_configure(entry, node, effects, area, scale, px)
+	return entry
+
+
+## Builds the SubViewport chain for one layer.
+func _build(id: String, effects: Array) -> Dictionary:
+	var entry := {"passes": [], "outputs": [], "pass_info": []}
+	var chain: Array = [] # innermost first
+	var source := _proxy_viewport()
+	chain.append(source)
+	entry["source"] = source
+	var backdrop: SubViewport = null
+	if effects.any(func(e): return e["type"] == DesignEffect.BACKGROUND_BLUR):
+		backdrop = _proxy_viewport()
+		chain.append(backdrop)
+	entry["backdrop"] = backdrop
+	for e in effects:
+		var t: String = e["type"]
+		var steps: Array = []
+		var has_spread := absf(float(e.get("spread", 0.0))) > 0.0
+		match t:
+			DesignEffect.DROP_SHADOW, DesignEffect.INNER_SHADOW:
+				if has_spread:
+					steps.append(["low", Mode.DIST_ROWS, "source", Vector2(1, 0)])
+					steps.append(["low", Mode.DIST_COMBINE, "prev", Vector2(0, 1)])
+				var blur_mode := Mode.BLUR_INVERSE if t == DesignEffect.INNER_SHADOW else Mode.BLUR_ALPHA
+				steps.append(["low", blur_mode, "prev" if has_spread else "source", Vector2(1, 0)])
+				steps.append(["low", Mode.BLUR_ALPHA, "prev", Vector2(0, 1)])
+				steps.append(["full", Mode.INNER if t == DesignEffect.INNER_SHADOW else Mode.DROP, "prev", Vector2.ZERO])
+			DesignEffect.LAYER_BLUR:
+				steps.append(["low", Mode.BLUR_COLOR, "source", Vector2(1, 0)])
+				steps.append(["low", Mode.BLUR_COLOR, "prev", Vector2(0, 1)])
+				steps.append(["full", Mode.LAYER, "prev", Vector2.ZERO])
+			DesignEffect.BACKGROUND_BLUR:
+				steps.append(["low", Mode.BLUR_COLOR, "backdrop", Vector2(1, 0)])
+				steps.append(["low", Mode.BLUR_COLOR, "prev", Vector2(0, 1)])
+				steps.append(["full", Mode.BACKGROUND, "prev", Vector2.ZERO])
+		var prev: SubViewport = null
+		var infos := []
+		for step in steps:
+			var vp := SubViewport.new()
+			vp.transparent_bg = true
+			vp.disable_3d = true
+			vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+			var rect := ColorRect.new()
+			var mat := ShaderMaterial.new()
+			mat.shader = PASS_SHADER
+			mat.set_shader_parameter("mode", step[1])
+			mat.set_shader_parameter("dir", step[3])
+			var input: SubViewport = prev
+			match step[2]:
+				"source":
+					input = source
+				"backdrop":
+					input = backdrop
+			mat.set_shader_parameter("src", input.get_texture())
+			mat.set_shader_parameter("mask", source.get_texture())
+			rect.material = mat
+			vp.add_child(rect)
+			chain.append(vp)
+			infos.append({"viewport": vp, "material": mat, "res": step[0], "rect": rect})
+			prev = vp
+		entry["pass_info"].append(infos)
+		entry["outputs"].append(prev.get_texture())
+	# Nest: each viewport becomes a child of the next one.
+	for i in range(chain.size() - 1):
+		chain[i + 1].add_child(chain[i])
+	add_child(chain[chain.size() - 1])
+	entry["root"] = chain[chain.size() - 1]
+	entry["chain"] = chain
+	return entry
+
+
+func _proxy_viewport() -> SubViewport:
+	var vp := SubViewport.new()
+	vp.transparent_bg = true
+	vp.disable_3d = true
+	vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	var proxy := CanvasView.new()
+	proxy.name = "Proxy"
+	proxy.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	proxy.make_proxy(canvas.state)
+	vp.add_child(proxy)
+	return vp
+
+
+## Points every pass of `entry` at the new area and settings and asks for one
+## render.
+func _configure(entry: Dictionary, node: DesignNode, effects: Array, area: Rect2, scale: float, px: Vector2i) -> void:
+	_setup_proxy(entry["source"], {"id": node.id}, area, scale, px)
+	if entry["backdrop"]:
+		_setup_proxy(entry["backdrop"], {"stop_id": node.id}, area, scale, px)
+	for i in effects.size():
+		var e: Dictionary = effects[i]
+		var sigma_world := float(e["blur"]) * 0.5
+		var low_scale := scale
+		if sigma_world * scale > MAX_SIGMA_PX:
+			low_scale = MAX_SIGMA_PX / sigma_world
+		var low_px := Vector2i(maxi(1, ceili(area.size.x * low_scale)), maxi(1, ceili(area.size.y * low_scale)))
+		for info in entry["pass_info"][i]:
+			var vp: SubViewport = info["viewport"]
+			var full_res: bool = info["res"] == "full"
+			vp.size = px if full_res else low_px
+			info["rect"].size = Vector2(vp.size)
+			var mat: ShaderMaterial = info["material"]
+			var s := scale if full_res else low_scale
+			mat.set_shader_parameter("sigma", sigma_world * s)
+			var spread := float(e.get("spread", 0.0))
+			if e["type"] == DesignEffect.INNER_SHADOW:
+				spread = -spread # grow the shadow inwards: shrink the shape
+			mat.set_shader_parameter("spread", spread * s)
+			mat.set_shader_parameter("range_px", maxf(1.0, absf(spread * s) + 1.0))
+			# Shadows turn and flip with their layer.
+			var offset := node.get_transform().basis_xform(DesignEffect.offset_of(e)) if node.has_own_rotation() else DesignEffect.offset_of(e)
+			mat.set_shader_parameter("shadow_offset", offset / area.size)
+			mat.set_shader_parameter("shadow_color", DesignEffect.color_of(e))
+			mat.set_shader_parameter("show_behind", bool(e.get("show_behind", false)))
+			vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+
+func _setup_proxy(vp: SubViewport, mode: Dictionary, area: Rect2, scale: float, px: Vector2i) -> void:
+	vp.size = px
+	var proxy: CanvasView = vp.get_node("Proxy")
+	proxy.proxy = mode
+	proxy.zoom = scale
+	proxy.pan = -area.position * scale
+	proxy.size = Vector2(px)
+	proxy.queue_redraw()
+	vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+
+func _free_entry(id: String) -> void:
+	var entry: Dictionary = _entries.get(id, {})
+	_entries.erase(id)
+	if not entry.is_empty() and is_instance_valid(entry["root"]):
+		entry["root"].queue_free()

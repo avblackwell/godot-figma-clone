@@ -101,6 +101,13 @@ var _marquee_base := []
 var _marquee_rect := Rect2()
 var _hover_id := ""
 var _space_held := false
+## Shadows and blurs (none on proxies).
+var effects: EffectsRenderer
+## Set on the hidden copies of the canvas that EffectsRenderer draws layers
+## with: {"id": layer} draws one layer and its children, {"stop_id": layer}
+## draws the page up to that layer (for background blur).
+var proxy := {}
+var _proxy_stopped := false
 var _centered := false
 var _snapper: Snapping
 ## Selection bounds on the page when a resize started (_start_bounds is the
@@ -126,6 +133,10 @@ var _crop_shown := Rect2()
 
 func setup(p_state: AppState) -> void:
 	state = p_state
+	effects = EffectsRenderer.new()
+	effects.name = "Effects"
+	add_child(effects)
+	effects.setup(self)
 	state.document.changed.connect(queue_redraw)
 	state.document.current_page_changed.connect(_restore_page_view)
 	state.selection_changed.connect(queue_redraw)
@@ -1304,8 +1315,17 @@ func _use_rotate_cursor(angle: float) -> CursorShape:
 
 # --- Drawing ----------------------------------------------------------------
 
+## Turns this canvas into a hidden renderer for EffectsRenderer.
+func make_proxy(p_state: AppState) -> void:
+	state = p_state
+	_centered = true
+
+
 func _draw() -> void:
 	if state == null:
+		return
+	if not proxy.is_empty():
+		_draw_proxy()
 		return
 	draw_rect(Rect2(Vector2.ZERO, size), state.document.background)
 	var child_map := state.document.get_child_map()
@@ -1320,10 +1340,12 @@ func _draw() -> void:
 				_draw_outline(node, Color(0, 0, 0, 0.85), 1.0)
 	else:
 		draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
+		effects.begin_frame()
 		for node in child_map[""]:
 			_draw_tree(node, child_map, 1.0, PackedVector2Array())
 		if _crop_id != "":
 			_draw_crop_ghost()
+		effects.end_frame()
 		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 	_draw_frame_labels(child_map[""])
 	if show_pixel_grid and zoom >= PIXEL_GRID_MIN_ZOOM:
@@ -1331,6 +1353,22 @@ func _draw() -> void:
 	_draw_overlay()
 	if show_rulers:
 		_draw_rulers()
+
+
+func _draw_proxy() -> void:
+	var child_map := state.document.get_child_map()
+	draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
+	if proxy.has("stop_id"):
+		draw_rect(Rect2(screen_to_world(Vector2.ZERO), size / zoom), state.document.background)
+		_proxy_stopped = false
+		for node in child_map[""]:
+			_draw_tree(node, child_map, 1.0, PackedVector2Array())
+		_proxy_stopped = false
+	else:
+		var node := state.document.get_node_by_id(str(proxy.get("id", "")))
+		if node and node.visible:
+			_draw_tree_content(node, child_map, 1.0, PackedVector2Array())
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
 func _draw_pixel_grid() -> void:
@@ -1348,8 +1386,19 @@ func _draw_pixel_grid() -> void:
 ## containers; `clip` (empty for none) is the area that clipping frames
 ## around this layer leave visible.
 func _draw_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
-	if not node.visible:
+	if not node.visible or _proxy_stopped:
 		return
+	if proxy.get("stop_id", "") == node.id:
+		_proxy_stopped = true
+		return
+	if effects and effects.handles(node):
+		effects.draw_layer(node, child_map, alpha, clip)
+		return
+	_draw_tree_content(node, child_map, alpha, clip)
+
+
+## Draws a layer and its children without effects.
+func _draw_tree_content(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
 	var a := alpha * clampf(node.opacity, 0.0, 1.0)
 	if node.is_group():
 		for child in child_map.get(node.id, []):
