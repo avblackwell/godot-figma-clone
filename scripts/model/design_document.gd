@@ -1568,6 +1568,44 @@ static func _map_into_instance(md: Dictionary, main: DesignNode, inst: DesignNod
 	return out
 
 
+## Points the layers inside `inst` at the layers they will copy once it is
+## an instance of `comp`, matched by name and place, so their changes carry
+## over. Unmatched layers are left to be replaced.
+func remap_instance_sources(inst: DesignNode, comp: DesignNode) -> void:
+	var src_root := comp
+	if inst.source_id != "":
+		# A nested instance going back to the component its main-component
+		# layer uses copies that layer's layers.
+		var orig := get_node_anywhere(inst.source_id)
+		if orig and orig.is_instance() and orig.component_id == comp.id:
+			src_root = orig
+	var page := find_page_of(src_root.id)
+	var targets: Dictionary = with_page(page, func(): return name_paths(src_root.id))
+	var mine := name_paths(inst.id)
+	for path in mine:
+		var node := get_node_by_id(mine[path])
+		var target: DesignNode = get_node_anywhere(targets.get(path, ""))
+		var new_source := target.id if target and target.type == node.type else ""
+		if node.source_id != new_source:
+			set_node_props(node.id, {"source_id": new_source})
+
+
+## Every layer below `root_id` on the active page by its path of names from
+## there ("Card/Title#2" for the second layer named Title).
+func name_paths(root_id: String) -> Dictionary:
+	var out := {}
+	var walk := func(parent_id: String, prefix: String, self_ref: Callable) -> void:
+		var seen := {}
+		for child in get_children(parent_id):
+			var k: int = seen.get(child.name, 0) + 1
+			seen[child.name] = k
+			var path: String = prefix + child.name + ("#%d" % k if k > 1 else "")
+			out[path] = child.id
+			self_ref.call(child.id, path + "/", self_ref)
+	walk.call(root_id, "", walk)
+	return out
+
+
 ## Data of the main-component layer that `node` copies (for an instance, its
 ## main component), or {} when it is not on any page.
 func get_source_data(node: DesignNode) -> Dictionary:

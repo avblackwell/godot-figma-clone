@@ -39,8 +39,8 @@ func connections() -> Array:
 	for node in state.document.nodes:
 		if node.interactions.is_empty() or not state.document.is_effectively_visible(node):
 			continue
-		for i in node.interactions:
-			if not Prototype.FRAME_ACTIONS.has(i["action"]):
+		for i in Prototype.all_actions_of_list(node.interactions):
+			if not Prototype.CONNECTION_ACTIONS.has(i["action"]):
 				continue
 			var dest := state.document.get_node_by_id(i["destination"])
 			if dest == null or not dest.visible or dest == node:
@@ -158,6 +158,15 @@ func frame_at(screen: Vector2, source_id: String) -> DesignNode:
 	var state := _state()
 	var world := canvas.screen_to_world(screen)
 	var top := state.top_frame_of(source_id)
+	# Variants of the set the layer belongs to come first (Change to).
+	var set_node := state.change_to_set(source_id)
+	if set_node:
+		var own := state.document.get_component_ancestor(source_id)
+		var variants := state.document.get_variants(set_node)
+		for k in range(variants.size() - 1, -1, -1):
+			var v: DesignNode = variants[k]
+			if v != own and state.document.is_effectively_visible(v) and v.get_bounds().has_point(world):
+				return v
 	var roots := state.top_level_frames()
 	for k in range(roots.size() - 1, -1, -1):
 		var n: DesignNode = roots[k]

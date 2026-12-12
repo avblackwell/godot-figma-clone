@@ -60,6 +60,7 @@ func setup(source: AppState, frame_id := "") -> void:
 	player.overlays_changed.connect(_on_overlays_changed)
 	player.scroll_requested.connect(_on_scroll_requested)
 	player.link_requested.connect(_on_link)
+	player.variant_changed.connect(_on_variant_changed)
 	player.hint_requested.connect(func(): _hint_left = HINT_TIME; _hint_layer.queue_redraw())
 	_build(page.prototype_background)
 	var start := frame_id if frame_id != "" else source.present_start_frame()
@@ -360,8 +361,7 @@ func _on_screen_changed(change: Dictionary) -> void:
 		new_holder.position = Vector2.ZERO
 		new_holder.modulate = Color.WHITE
 		if transition == Prototype.SMART_ANIMATE:
-			player.restore(from)
-			player.restore(to)
+			player.finish_smart(plan)
 	step.call(0.0, 0.0)
 	_anims.append({"elapsed": 0.0, "time": time, "easing": str(interaction["easing"]), "step": step, "done": done})
 
@@ -415,6 +415,27 @@ func _on_overlays_changed(change: Dictionary) -> void:
 				coming["dim"].modulate = Color.WHITE
 	step.call(0.0, 0.0)
 	_anims.append({"elapsed": 0.0, "time": time, "easing": str(interaction["easing"]), "step": step, "done": done})
+
+
+## An interactive component switched variant: animate its layers from how
+## they looked (Smart animate moves them, Dissolve only fades colours and
+## opacity).
+func _on_variant_changed(change: Dictionary) -> void:
+	var inst := str(change["instance"])
+	# A switch on the same instance takes over from one still running.
+	_anims = _anims.filter(func(a): return str(a.get("instance", "")) != inst)
+	var interaction: Dictionary = change["interaction"]
+	var transition := str(interaction.get("transition", Prototype.INSTANT))
+	var time := Prototype.transition_time(interaction) / 1000.0
+	if time <= 0.0 or transition == Prototype.INSTANT:
+		return
+	var plan := player.prepare_variant_smart(inst, change["before"], transition)
+	var step := func(_t: float, e: float) -> void:
+		player.apply_variant_smart(plan, e)
+	var done := func() -> void:
+		player.apply_variant_smart(plan, 1.0)
+	step.call(0.0, 0.0)
+	_anims.append({"elapsed": 0.0, "time": time, "easing": str(interaction["easing"]), "step": step, "done": done, "instance": inst})
 
 
 func _free_entry(entry: Dictionary) -> void:

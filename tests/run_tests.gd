@@ -95,6 +95,10 @@ func _run() -> void:
 	_current = "prototyping UI"
 	print("• prototyping UI")
 	await load("res://tests/prototype_tests.gd").new(self).run_ui()
+	_test("interactive components and variable actions", func(): load("res://tests/interactive_tests.gd").new(self).run())
+	_current = "interactive components and variable actions UI"
+	print("• interactive components and variable actions UI")
+	await load("res://tests/interactive_tests.gd").new(self).run_ui()
 	await load("res://tests/library_tests.gd").new(self).run_ui()
 	_current = "masks, sections and slices UI"
 	print("• masks, sections and slices UI")
