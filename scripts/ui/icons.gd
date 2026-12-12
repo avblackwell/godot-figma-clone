@@ -328,6 +328,19 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			_stroke_round(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), color, w, 2.5 * s)
 			ci.draw_circle(p.call(10, 6), 1.3 * s, color)
 			ci.draw_line(p.call(5.5, 10.5), p.call(8.5, 7.8), color, w, true)
+		"grid_grid":
+			_stroke_round(ci, Rect2(p.call(2.5, 2.5), Vector2(11, 11) * s), color, w, 1.5 * s)
+			for v in [6.2, 9.8]:
+				ci.draw_line(p.call(v, 2.5), p.call(v, 13.5), color, w * 0.8, true)
+				ci.draw_line(p.call(2.5, v), p.call(13.5, v), color, w * 0.8, true)
+		"grid_columns":
+			_stroke_round(ci, Rect2(p.call(2.5, 2.5), Vector2(11, 11) * s), color, w, 1.5 * s)
+			for x in [4.6, 8.0, 11.4]:
+				ci.draw_rect(Rect2(p.call(x - 0.9, 4.5), Vector2(1.8, 7) * s), Color(color, 0.55))
+		"grid_rows":
+			_stroke_round(ci, Rect2(p.call(2.5, 2.5), Vector2(11, 11) * s), color, w, 1.5 * s)
+			for y in [4.6, 8.0, 11.4]:
+				ci.draw_rect(Rect2(p.call(4.5, y - 0.9), Vector2(7, 1.8) * s), Color(color, 0.55))
 		"fx_drop_shadow":
 			ci.draw_rect(Rect2(p.call(5, 5), Vector2(8.5, 8.5) * s), Color(color, 0.35))
 			_stroke_round(ci, Rect2(p.call(2.5, 2.5), Vector2(8.5, 8.5) * s), color, w, 1.5 * s)

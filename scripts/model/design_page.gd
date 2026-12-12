@@ -19,6 +19,11 @@ var prototype_background := Prototype.DEFAULT_PRESENT_BACKGROUND
 ## Collection id -> mode id: the variable modes this page uses where they
 ## differ from each collection's default (see DesignLibrary).
 var variable_modes := {}
+## Canvas guides dragged out of the rulers (see RulerGuide), in page
+## coordinates. Guides inside top-level frames live on the frames.
+var guides: Array = []
+## While true, guides on this page cannot be moved or removed on the canvas.
+var guides_locked := false
 ## id -> DesignNode for this page.
 var by_id := {}
 ## Last canvas view on this page. Editor state, not saved to the file.
@@ -45,6 +50,8 @@ func to_dict() -> Dictionary:
 		"exports": export_settings.duplicate(true),
 		"prototype": prototype_dict(),
 		"variable_modes": variable_modes.duplicate(),
+		"guides": guides.duplicate(true),
+		"guides_locked": guides_locked,
 		"nodes": node_dicts,
 	}
 
@@ -89,6 +96,8 @@ static func from_dict(data: Dictionary, taken: Dictionary) -> DesignPage:
 	page.export_settings = DesignExporter.normalize_settings(data.get("exports", []))
 	page.apply_prototype_dict(data.get("prototype", {}))
 	page.variable_modes = DesignNode._string_map(data.get("variable_modes", {}))
+	page.guides = RulerGuide.normalize_list(data.get("guides", []))
+	page.guides_locked = bool(data.get("guides_locked", false))
 	var raw: Variant = data.get("nodes", [])
 	var renamed := {}
 	if raw is Array:
@@ -126,6 +135,8 @@ func duplicate_page(new_name: String) -> DesignPage:
 	copy.prototype_device = prototype_device
 	copy.prototype_background = prototype_background
 	copy.variable_modes = variable_modes.duplicate()
+	copy.guides = guides.duplicate(true)
+	copy.guides_locked = guides_locked
 	var new_ids := {}
 	for node in nodes:
 		var n := node.clone_with_new_id()

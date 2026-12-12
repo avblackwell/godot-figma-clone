@@ -27,6 +27,9 @@ var threshold := 6.0
 var epsilon := 0.01
 
 var _lines := [[], []]
+## Extra lines to snap to that belong to no layer: ruler guides and layout
+## grid lines, per axis (see add_lines()).
+var lines := [[], []]
 
 
 func _init(p_targets: Array = [], p_threshold := 6.0, p_epsilon := 0.01) -> void:
@@ -37,6 +40,14 @@ func _init(p_targets: Array = [], p_threshold := 6.0, p_epsilon := 0.01) -> void
 		for axis in 2:
 			for v in rect_values(t, axis):
 				_lines[axis].append(v)
+
+
+## Adds lines across `axis` (x values for AXIS_X) to snap to, such as ruler
+## guides and layout grid lines. Edges that line up with one get a guide.
+func add_lines(axis: int, values: Array) -> void:
+	for v in values:
+		lines[axis].append(float(v))
+		_lines[axis].append(float(v))
 
 
 static func rect_values(r: Rect2, axis: int) -> Array:
@@ -264,7 +275,7 @@ func _guide_at(axis: int, v: float, own_marks: Array) -> Dictionary:
 		for i in 3:
 			if absf(vals[i] - v) <= epsilon:
 				marks.append_array(_marks_for(t, axis, i))
-	if marks.size() == own:
+	if marks.size() == own and not lines[axis].any(func(l): return absf(l - v) <= epsilon):
 		return {}
 	var lo := INF
 	var hi := -INF
