@@ -122,7 +122,7 @@ func node_at(point: Vector2, tolerance: float) -> DesignNode:
 func nodes_in_rect(rect: Rect2) -> Array:
 	var out := []
 	for node in nodes:
-		if node.visible and not node.locked and rect.intersects(node.get_bounds(), true):
+		if node.visible and not node.locked and node.intersects_rect(rect):
 			out.append(node)
 	return out
 

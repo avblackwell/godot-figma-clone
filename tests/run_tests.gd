@@ -23,6 +23,9 @@ func _run() -> void:
 	_test("layer ordering commands", _test_ordering)
 	_test("clipboard and duplicate", _test_clipboard)
 	_test("bounds mapping", _test_map_props)
+	_test("rotation geometry", _test_rotation_geometry)
+	_test("flipping", _test_flip)
+	_test("rotate and flip commands", _test_rotate_commands)
 	await _test_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
@@ -230,6 +233,135 @@ func _test_map_props() -> void:
 	check_eq(Vector2(m["width"], m["height"]), Vector2(100, 25), "size scaled")
 
 
+func near(a: Variant, b: Variant, eps := 0.001) -> bool:
+	if a is Vector2:
+		return a.distance_to(b) <= eps
+	if a is Rect2:
+		return a.position.distance_to(b.position) <= eps and a.size.distance_to(b.size) <= eps
+	return absf(float(a) - float(b)) <= eps
+
+
+func check_near(a: Variant, b: Variant, what: String, eps := 0.001) -> void:
+	check(near(a, b, eps), "%s (got %s, expected %s)" % [what, a, b])
+
+
+func _test_rotation_geometry() -> void:
+	var r := _rect(0, 0, 100, 50)
+	r.rotation = 90.0
+	check(r.is_transformed(), "rotated rect is transformed")
+	check_near(r.get_bounds(), Rect2(25, -25, 50, 100), "90° bounds swap width and height")
+	# Counter-clockwise: the box's top-left corner swings down to bottom-left.
+	check_near(r.get_origin(), Vector2(25, 75), "origin of a quarter turn")
+	check(r.hit_test(Vector2(50, -20), 0), "point inside the turned box hits")
+	check(not r.hit_test(Vector2(5, 25), 0), "point outside the turned box misses")
+	r.rotation = 45.0
+	var half_diag := Vector2(100, 50).length() * 0.5
+	check(r.get_bounds().size.x > 100.0 and r.get_bounds().size.x < half_diag * 2.0 + 0.01, "45° bounds grow")
+	check_eq(r.get_outline().size(), 4, "rotated rect outline keeps 4 points")
+	check(not r.intersects_rect(Rect2(-2, -12, 4, 4)), "marquee in the empty bounds corner misses")
+	check(r.intersects_rect(Rect2(45, 20, 10, 10)), "marquee over the centre hits")
+	r.rotation = 0.0
+	r.rotate_about(Vector2(50, 25), 450.0)
+	check_near(r.rotation, 90.0, "rotation is normalised")
+	r.rotate_about(Vector2(50, 25), 90.0)
+	check_near(r.rotation, 180.0, "180 stays 180")
+	r.rotate_about(Vector2(50, 25), 180.0)
+	check_eq(r.rotation, 0.0, "full turn returns to 0")
+	check_near(r.position, Vector2.ZERO, "full turn about the centre keeps the box")
+	r.rotate_about(Vector2(0, 0), -90.0)
+	check_near(r.get_center(), Vector2(-25, 50), "turning about another point moves the centre")
+	check_near(DesignNode.normalize_degrees(-180.0), 180.0, "-180 normalises to 180")
+	check_near(DesignNode.normalize_degrees(-190.0), 170.0, "-190 normalises to 170")
+
+	var l := DesignNode.create(DesignNode.TYPE_LINE)
+	l.position = Vector2(0, 0)
+	l.size = Vector2(100, 0)
+	check_eq(l.get_rotation_degrees(), 0.0, "horizontal line has no angle")
+	l.rotate_about(l.get_center(), 90.0)
+	check_near(l.position, Vector2(50, 50), "line start turns")
+	check_near(l.get_end(), Vector2(50, -50), "line end turns")
+	check_near(l.get_rotation_degrees(), 90.0, "line angle reported")
+	check_eq(l.rotation, 0.0, "lines store no rotation")
+	l.set_rotation_degrees(45.0)
+	check_near(l.get_rotation_degrees(), 45.0, "set line angle")
+	check_near(l.get_center(), Vector2(50, 0), "line turns about its middle")
+
+	var e := _rect(0, 0, 10, 10)
+	e.rotation = 30.0
+	e.flip_x = true
+	var copy := DesignNode.from_dict(e.to_dict())
+	check_eq(copy.to_dict(), e.to_dict(), "rotation and flips survive a round trip")
+	var old := DesignNode.from_dict({"type": "rect", "x": 1})
+	check(not old.is_transformed(), "files without rotation load unrotated")
+	var line_dict := DesignNode.from_dict({"type": "line", "rotation": 30, "flip_x": true})
+	check(not line_dict.is_transformed(), "lines ignore stored rotation")
+
+
+func _test_flip() -> void:
+	var r := _rect(0, 0, 100, 50)
+	r.flip_about(Vector2(200, 0), true)
+	check(r.flip_x, "horizontal flip sets flip_x")
+	check_near(r.position, Vector2(300, 0), "flip mirrors across the pivot")
+	check_near(r.get_origin(), Vector2(400, 0), "flipped origin is the far corner")
+	r.flip_about(r.get_center(), true)
+	check(not r.flip_x, "flipping twice restores")
+	r.rotation = 30.0
+	var corners_before := r.get_corners()
+	r.flip_about(r.get_center(), false)
+	check_near(r.rotation, -30.0, "vertical flip negates the angle")
+	check(r.flip_y, "vertical flip sets flip_y")
+	var c := r.get_center()
+	var mirrored := true
+	for p in corners_before:
+		var m := Vector2(p.x, 2.0 * c.y - p.y)
+		var found := false
+		for q in r.get_corners():
+			found = found or near(q, m)
+		mirrored = mirrored and found
+	check(mirrored, "flipped corners are the mirrored corners")
+	var l := DesignNode.create(DesignNode.TYPE_LINE)
+	l.size = Vector2(100, 20)
+	l.flip_about(Vector2(50, 10), true)
+	check_near(l.position, Vector2(100, 0), "line flip mirrors the start")
+	check_near(l.get_end(), Vector2(0, 20), "line flip mirrors the end")
+
+
+func _test_rotate_commands() -> void:
+	var s := _state()
+	var a := _rect(0, 0, 100, 50)
+	var b := _rect(200, 0, 100, 50)
+	s.add_new_nodes([a, b], "Add")
+	a = s.document.get_node_by_id(a.id)
+	b = s.document.get_node_by_id(b.id)
+	s.set_selection([a.id])
+	s.rotate_selected(-90.0)
+	check_near(a.rotation, -90.0, "rotate 90° right turns clockwise")
+	check_near(a.get_bounds(), Rect2(25, -25, 50, 100), "turned in place")
+	s.undo_redo.undo()
+	check_eq(a.rotation, 0.0, "rotate undone")
+	s.set_selection([a.id, b.id])
+	s.flip_selected(true)
+	check_near(a.position, Vector2(200, 0), "multi flip swaps places")
+	check(a.flip_x and b.flip_x, "multi flip flips each layer")
+	s.undo_redo.undo()
+	check_near(a.position, Vector2.ZERO, "flip undone")
+	check(not a.flip_x, "flip state undone")
+	s.rotate_selected(90.0)
+	check_near(a.get_center(), Vector2(150, 125), "multi rotate turns about the selection centre")
+	check_near(b.rotation, 90.0, "each layer turns")
+	s.free()
+
+	var snap := {"r": _rect(0, 0, 100, 50).to_dict()}
+	snap["r"]["rotation"] = 90.0
+	var m := AppState.map_props(snap["r"], Rect2(25, -25, 50, 100), Rect2(25, -25, 100, 100))
+	check_near(Vector2(m["width"], m["height"]), Vector2(100, 100), "quarter turn stretches the right side")
+	snap["r"]["rotation"] = 45.0
+	var bounds := AppState.snapshot_bounds(snap)
+	var m2 := AppState.map_props(snap["r"], bounds, Rect2(bounds.position, bounds.size * 2.0))
+	check_near(Vector2(m2["width"], m2["height"]), Vector2(200, 100), "uniform scale keeps proportions")
+	check_near(float(m2["rotation"]), 45.0, "uniform scale keeps the angle")
+
+
 # --- UI smoke test ----------------------------------------------------------
 
 func _mouse(canvas: Control, pos: Vector2, pressed: bool, shift := false) -> void:
@@ -375,6 +507,81 @@ func _test_ui() -> void:
 	check(world_before.distance_to(canvas.screen_to_world(Vector2(10, 10))) < 0.001, "zoom keeps the point under the cursor")
 	_key(main, KEY_1, false, true)
 	check(canvas.zoom > 0.0, "shift+1 zooms to fit")
+
+	await _test_ui_rotation(main, canvas, state)
 	await process_frame
 	main.queue_free()
+	await process_frame
+
+
+func _test_ui_rotation(main: Control, canvas: CanvasView, state: AppState) -> void:
+	_current = "editor UI: rotation"
+	print("• editor UI: rotation")
+	state.new_document()
+	canvas.reset_view()
+	var r := _rect(0, 0, 100, 60)
+	state.add_new_nodes([r], "Add")
+	r = state.document.get_node_by_id(r.id)
+	await process_frame
+
+	# Drag from just outside the top-right corner, a quarter turn clockwise.
+	var c := canvas.world_to_screen(r.get_center())
+	var start := canvas.world_to_screen(Vector2(100, 0)) + Vector2(8, -8)
+	check(canvas._rotate_corner_at(start) != -1, "rotate zone outside a corner")
+	check_eq(canvas._handle_at(start), -1, "rotate zone is not a resize handle")
+	check_eq(canvas._rotate_corner_at(canvas.world_to_screen(Vector2(90, 10))), -1, "no rotate zone inside the box")
+	var rel := start - c
+	var end := c + Vector2(-rel.y, rel.x).rotated(0.05)
+	_drag(canvas, start, end, true)
+	check_near(r.rotation, -90.0, "shift snaps the angle to 15° steps")
+	check_near(r.get_center(), Vector2(50, 30), "rotation turns about the centre")
+	_key(main, KEY_Z, true)
+	check_eq(r.rotation, 0.0, "canvas rotation undone in one step")
+	_drag(canvas, start, start + Vector2(-20, 30))
+	check(not is_zero_approx(r.rotation) and absf(fmod(r.rotation, 15.0)) > 0.01, "without shift the angle is free (%s)" % r.rotation)
+	_key(main, KEY_Z, true)
+
+	# Resize a rotated layer along its own axes.
+	state.set_props([r.id], {"rotation": 90.0}, "Rotate")
+	await process_frame
+	# Its own right edge (handle 3) now faces up the screen.
+	var right_mid := canvas.world_to_screen(r.get_transform() * Vector2(100, 30))
+	check_eq(canvas._handle_at(right_mid), 3, "edge handle follows the rotation")
+	_drag(canvas, right_mid, right_mid + Vector2(0, -40))
+	check_near(r.size, Vector2(140, 60), "dragging the turned edge changes the width")
+	check_near(r.rotation, 90.0, "resizing keeps the angle")
+	check_near(r.get_transform() * (r.position + Vector2(0, 30)), Vector2(50, 80), "opposite edge stays put")
+
+	# Design panel: rotation field, X/Y of the turned corner, flip buttons.
+	await process_frame
+	var props: PropertiesPanel = main.properties
+	var rot: NumberField = props._fields["rotation"]
+	check_near(rot.value, 90.0, "rotation field shows the angle")
+	check_near(props._fields["x"].value, r.get_origin().x, "X shows the turned corner")
+	check_near(props._fields["width"].value, 140.0, "W shows the layer's own width")
+	rot.text = "30"
+	rot._commit_text()
+	check_near(r.rotation, 30.0, "typing an angle rotates")
+	var center := r.get_center()
+	var x: NumberField = props._fields["x"]
+	x.text = "500"
+	x._commit_text()
+	check_near(r.get_origin().x, 500.0, "typing X moves the turned corner")
+	check_near(r.get_center().y, center.y, "typing X keeps Y")
+	var origin := r.get_origin()
+	var w: NumberField = props._fields["width"]
+	w.text = "40"
+	w._commit_text()
+	check_near(r.size.x, 40.0, "typing W resizes the own box")
+	check_near(r.get_origin(), origin, "typing W keeps the turned corner")
+	props._on_turn_button("flip_horizontal")
+	check(r.flip_x, "flip button flips")
+	check_near(r.rotation, -30.0, "flip mirrors the angle")
+	check(_key(main, KEY_H, false, true), "Shift+H handled")
+	check(not r.flip_x, "Shift+H flips back")
+	check(_key(main, KEY_V, false, true), "Shift+V handled")
+	check(r.flip_y, "Shift+V flips vertically")
+	check_eq(state.tool, AppState.Tool.MOVE, "Shift+V does not change the tool")
+	props._on_turn_button("rotate_90")
+	check_near(r.get_rotation_degrees(), -120.0, "rotate 90° right")
 	await process_frame

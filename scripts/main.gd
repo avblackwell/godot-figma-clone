@@ -86,6 +86,9 @@ func _define_commands() -> void:
 		"send_to_back": ["Send to back", cmd | KEY_MASK_ALT | KEY_BRACKETLEFT],
 		"toggle_visible": ["Show/Hide", cmd | KEY_MASK_SHIFT | KEY_H],
 		"toggle_lock": ["Lock/Unlock", cmd | KEY_MASK_SHIFT | KEY_L],
+		"flip_horizontal": ["Flip horizontal", KEY_MASK_SHIFT | KEY_H],
+		"flip_vertical": ["Flip vertical", KEY_MASK_SHIFT | KEY_V],
+		"rotate_90": ["Rotate 90° right", KEY_NONE],
 		"tool_move": ["Move", KEY_V],
 		"tool_hand": ["Hand tool", KEY_H],
 		"tool_rect": ["Rectangle", KEY_R],
@@ -162,6 +165,12 @@ func run_command(command: String) -> void:
 			state.toggle_visible_selected()
 		"toggle_lock":
 			state.toggle_locked_selected()
+		"flip_horizontal":
+			state.flip_selected(true)
+		"flip_vertical":
+			state.flip_selected(false)
+		"rotate_90":
+			state.rotate_selected(-90.0, "Rotate 90° right")
 		"tool_move":
 			state.set_tool(AppState.Tool.MOVE)
 		"tool_hand":
@@ -232,9 +241,9 @@ func handle_shortcut(event: InputEvent) -> bool:
 	else:
 		match k.keycode:
 			KEY_V:
-				command = "tool_move"
+				command = "flip_vertical" if shift else "tool_move"
 			KEY_H:
-				command = "tool_hand"
+				command = "flip_horizontal" if shift else "tool_hand"
 			KEY_R:
 				command = "tool_rect"
 			KEY_O:
@@ -359,7 +368,7 @@ func _build_file_header() -> Control:
 		["File", ["new", "open", "-", "save", "save_as", "-", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect"]],
 		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "toggle_ui"]],
-		["Object", ["bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]],
+		["Object", ["bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
 	]:
 		var sub := _make_menu(entry[1])
 		_main_menu.add_submenu_node_item(entry[0], sub)
@@ -459,7 +468,7 @@ func _show_context_menu(screen_position: Vector2) -> void:
 	_context_menu.clear()
 	var items := ["paste", "-", "select_all", "-", "zoom_fit"]
 	if not state.selection.is_empty():
-		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]
+		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "-", "toggle_visible", "toggle_lock"]
 	for c in items:
 		if c == "-":
 			_context_menu.add_separator()
