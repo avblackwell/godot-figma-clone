@@ -11,13 +11,17 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 
 ## What works today
 
+- **Window chrome:** a dark tab strip along the top with a Home tab (recent files with thumbnails, new and open) and one tab per open file (each its own document and undo history; hover to close, middle-click to close, drag to reorder, unsaved files marked with a dot), a navigation rail on the left (Layers, Find), a file header with the main menu and file actions, Minimize UI (Shift + \\) and Show/Hide UI (Ctrl + \\), and side panels you can resize by dragging their inner edge.
+- **Quick actions:** the Actions button in the tool bar, or Ctrl + K / Ctrl + /, opens a searchable list of every command.
+- **View options** in the zoom menu: pixel grid, rulers (Shift + R) and outline mode (Ctrl + Y).
+
 - **Infinite canvas** with scroll to pan, Ctrl/Cmd+scroll or pinch to zoom around the pointer, Space-drag, middle-drag or the Hand tool to pan, and a pixel grid from 800% zoom.
 - **Shapes:** rectangles (with corner radius), ellipses and lines. Drag to draw, click to place a default size, Shift to constrain, Alt to draw from the centre. The tool returns to Move after drawing.
 - **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label.
 - **Move and resize:** drag to move (Shift locks the axis, Alt-drag duplicates), corner and edge handles to resize one or many layers (Shift keeps proportions, Alt resizes from the centre), line end points with 45° snapping, arrow-key nudges (Shift for 10 px).
 - **Rotate and flip:** drag just outside a corner of the selection to rotate it about its centre (Shift snaps to 15°). A rotated layer keeps its own handles, so resizing follows its sides. Flip horizontally or vertically with Shift+H / Shift+V, the Object menu or the design panel, which also has a rotation field and a rotate 90° button. A multi-layer selection rotates and flips around its shared centre.
 - **Layers panel:** frontmost first, rename by double-click, drag to reorder, hover to show and toggle visibility and lock.
-- **Design panel:** X, Y, W and H for one layer or a whole selection (for one rotated layer, X/Y is its turned top-left corner and W/H its own size), rotation, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
+- **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection (for one rotated layer, X/Y is its turned top-left corner and W/H its own size), rotation, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
 - **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt.
 
@@ -41,7 +45,12 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Show/hide, lock/unlock | Ctrl + Shift + H / Ctrl + Shift + L |
 | Flip horizontal / vertical | Shift + H / Shift + V |
 | Rotate in 15° steps | Shift while rotating |
-| Hide panels | Ctrl + \\ |
+| Align left / h-center / right | Alt + A / Alt + H / Alt + D |
+| Align top / v-center / bottom | Alt + W / Alt + V / Alt + S |
+| Rulers / Outlines / Pixel grid | Shift + R / Ctrl + Y / Shift + ' |
+| Find layers / Quick actions | Ctrl + F / Ctrl + K |
+| Minimize UI / Hide UI | Shift + \\ / Ctrl + \\ |
+| New tab / Close tab / Next tab | Ctrl + N / Ctrl + W / Ctrl + Tab |
 | New / Open / Save / Save as | Ctrl + N / O / S / Shift + S |
 
 ## Project layout

@@ -94,6 +94,68 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			ci.draw_polyline(a, color, w, true)
 			ci.draw_colored_polygon(PackedVector2Array(tri_b.map(map)), color)
 			ci.draw_dashed_line(map.call(axis[0]), map.call(axis[1]), color, 0.9 * s, 1.6 * s)
+		"align_left", "align_hcenter", "align_right":
+			var x: float = {"align_left": 3.0, "align_hcenter": 8.0, "align_right": 13.0}[icon]
+			ci.draw_line(p.call(x, 2.5), p.call(x, 13.5), color, w, true)
+			var long_x: float = {"align_left": 4.5, "align_hcenter": 3.5, "align_right": 3.0}[icon]
+			var short_x: float = {"align_left": 4.5, "align_hcenter": 5.5, "align_right": 7.0}[icon]
+			ci.draw_rect(Rect2(p.call(long_x, 4), Vector2(8.5 if icon != "align_hcenter" else 9.0, 2.6) * s), color)
+			ci.draw_rect(Rect2(p.call(short_x, 9.4), Vector2(4.5 if icon != "align_hcenter" else 5.0, 2.6) * s), color)
+		"align_top", "align_vcenter", "align_bottom":
+			var y: float = {"align_top": 3.0, "align_vcenter": 8.0, "align_bottom": 13.0}[icon]
+			ci.draw_line(p.call(2.5, y), p.call(13.5, y), color, w, true)
+			var long_y: float = {"align_top": 4.5, "align_vcenter": 3.5, "align_bottom": 3.0}[icon]
+			var short_y: float = {"align_top": 4.5, "align_vcenter": 5.5, "align_bottom": 7.0}[icon]
+			ci.draw_rect(Rect2(p.call(4, long_y), Vector2(2.6, 8.5 if icon != "align_vcenter" else 9.0) * s), color)
+			ci.draw_rect(Rect2(p.call(9.4, short_y), Vector2(2.6, 4.5 if icon != "align_vcenter" else 5.0) * s), color)
+		"sidebar":
+			_stroke_rect(ci, Rect2(p.call(2.5, 3), Vector2(11, 10) * s), color, w)
+			ci.draw_line(p.call(6.5, 3), p.call(6.5, 13), color, w, true)
+		"layers":
+			ci.draw_polyline(PackedVector2Array([p.call(2.5, 5.5), p.call(8, 3), p.call(13.5, 5.5), p.call(8, 8), p.call(2.5, 5.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(2.5, 8.5), p.call(8, 11), p.call(13.5, 8.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(2.5, 11.5), p.call(8, 14), p.call(13.5, 11.5)]), color, w, true)
+		"search":
+			ci.draw_arc(p.call(7, 7), 4.2 * s, 0.0, TAU, 28, color, w, true)
+			ci.draw_line(p.call(10.1, 10.1), p.call(13.5, 13.5), color, w * 1.2, true)
+		"actions":
+			for c in [Vector2(5, 5), Vector2(11, 5), Vector2(5, 11)]:
+				ci.draw_arc(p.call(c.x, c.y), 2.4 * s, 0.0, TAU, 20, color, w, true)
+			ci.draw_line(p.call(11, 8.2), p.call(11, 13.8), color, w, true)
+			ci.draw_line(p.call(8.2, 11), p.call(13.8, 11), color, w, true)
+		"link", "unlink":
+			_stroke_round(ci, Rect2(p.call(2.5, 5.5), Vector2(6, 5) * s), color, w)
+			_stroke_round(ci, Rect2(p.call(7.5, 5.5), Vector2(6, 5) * s), color, w)
+			if icon == "unlink":
+				ci.draw_line(p.call(3, 14), p.call(13, 2), color, w, true)
+		"ruler":
+			_stroke_rect(ci, Rect2(p.call(2, 5), Vector2(12, 6) * s), color, w)
+			for xx in [5.0, 8.0, 11.0]:
+				ci.draw_line(p.call(xx, 5), p.call(xx, 7.5), color, w, true)
+		"home":
+			ci.draw_polyline(PackedVector2Array([p.call(2.5, 7.5), p.call(8, 2.8), p.call(13.5, 7.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(4, 6.5), p.call(4, 13.5), p.call(12, 13.5), p.call(12, 6.5)]), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(6.7, 13.5), p.call(6.7, 9.7), p.call(9.3, 9.7), p.call(9.3, 13.5)]), color, w, true)
+		"file":
+			_stroke_round(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), color, w, 2.5 * s)
+			ci.draw_circle(p.call(10, 6), 1.3 * s, color)
+			ci.draw_line(p.call(5.5, 10.5), p.call(8.5, 7.8), color, w, true)
+		"close":
+			ci.draw_line(p.call(4.5, 4.5), p.call(11.5, 11.5), color, w, true)
+			ci.draw_line(p.call(11.5, 4.5), p.call(4.5, 11.5), color, w, true)
+
+
+static func _stroke_round(ci: CanvasItem, r: Rect2, color: Color, width: float, radius := -1.0) -> void:
+	var rad := minf(r.size.x, r.size.y) * 0.5 if radius < 0.0 else radius
+	var pts := PackedVector2Array()
+	var centers := [r.position + Vector2(rad, rad), Vector2(r.end.x - rad, r.position.y + rad), r.end - Vector2(rad, rad), Vector2(r.position.x + rad, r.end.y - rad)]
+	var starts := [PI, PI * 1.5, 0.0, PI * 0.5]
+	for k in 4:
+		for j in 7:
+			var ang: float = starts[k] + PI * 0.5 * j / 6.0
+			pts.append(centers[k] + Vector2(cos(ang), sin(ang)) * rad)
+	pts.append(pts[0])
+	ci.draw_polyline(pts, color, width, true)
 
 
 static func _stroke_rect(ci: CanvasItem, r: Rect2, color: Color, width: float) -> void:
