@@ -197,6 +197,8 @@ func close_present() -> void:
 # --- Commands and shortcuts -------------------------------------------------
 
 func run_command(command: String) -> void:
+	if active() and active().state.dev_mode and not Commands.allowed_in_dev_mode(command):
+		return
 	if active() and not command.begins_with("tool_") and not command.begins_with("zoom"):
 		active().canvas.finish_path_session()
 	match command:
@@ -260,9 +262,9 @@ func handle_shortcut(event: InputEvent) -> bool:
 		return true
 	if not k.pressed:
 		return false
-	if canvas.path_tools.key(k):
+	if not state.dev_mode and canvas.path_tools.key(k):
 		return true
-	if not k.is_command_or_control_pressed() and not k.alt_pressed:
+	if not k.is_command_or_control_pressed() and not k.alt_pressed and not state.dev_mode:
 		var dirs := {KEY_LEFT: Vector2.LEFT, KEY_RIGHT: Vector2.RIGHT, KEY_UP: Vector2.UP, KEY_DOWN: Vector2.DOWN}
 		if dirs.has(k.keycode):
 			active().nudge(dirs[k.keycode] * (10.0 if k.shift_pressed else 1.0))
@@ -376,6 +378,8 @@ func _on_files_dropped(paths: PackedStringArray) -> void:
 	if image_paths.is_empty():
 		return
 	var ws := active() if active() else new_tab()
+	if ws.state.dev_mode:
+		return
 	var entries := _import_images(ws, image_paths)
 	if not entries.is_empty():
 		ws.state.place_images(entries, ws.canvas.get_drop_point(), "Place image")

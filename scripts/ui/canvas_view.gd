@@ -146,6 +146,20 @@ var prototype_mode := false:
 	set(v):
 		prototype_mode = v
 		queue_redraw()
+## Dev Mode: clicks select the layer under the pointer without moving it,
+## no handles are shown, and hovering another layer measures the distance
+## to it from the selection (no Alt needed).
+var dev_mode := false:
+	set(v):
+		dev_mode = v
+		_hover_id = ""
+		queue_redraw()
+## Dev Mode: the auto layout frame whose padding and gaps are shaded (while
+## the pointer is over its box model in the inspect panel).
+var spacing_overlay_id := "":
+	set(v):
+		spacing_overlay_id = v
+		queue_redraw()
 ## Present mode: draw only this top-level frame (and what is in it), with
 ## no page background, overlays or editing.
 var present_root_id := ""
@@ -322,11 +336,15 @@ func _view_updated() -> void:
 # --- Input ------------------------------------------------------------------
 
 func _gui_input(event: InputEvent) -> void:
+	if dev_mode and event is InputEventMouseButton and (event as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT and _drag == Drag.NONE and event.pressed and not (_space_held or state.tool == AppState.Tool.HAND):
+		_dev_press(event)
+		accept_event()
+		return
 	if prototype_mode and _drag == Drag.NONE and prototype_overlay.handle_input(event):
 		queue_redraw()
 		accept_event()
 		return
-	if _drag == Drag.NONE and _gradient.handle_input(event):
+	if _drag == Drag.NONE and not dev_mode and _gradient.handle_input(event):
 		queue_redraw()
 		accept_event()
 		return
@@ -394,7 +412,7 @@ func _on_mouse_button(mb: InputEventMouseButton) -> void:
 			if mb.pressed and _drag == Drag.NONE:
 				grab_focus()
 				end_text_edit()
-				var hit := _pick(mb.position, mb.is_command_or_control_pressed())
+				var hit := _pick(mb.position, mb.is_command_or_control_pressed() or dev_mode)
 				if hit and not state.is_selected(hit.id):
 					state.set_selection([hit.id])
 				elif hit == null:
@@ -525,6 +543,22 @@ func _on_left_press(mb: InputEventMouseButton) -> void:
 		_marquee_base = state.selection.duplicate() if mb.shift_pressed else []
 		if not mb.shift_pressed:
 			state.clear_selection()
+
+
+## Dev Mode click: select the innermost layer under the pointer (Shift adds
+## or removes it); nothing moves.
+func _dev_press(mb: InputEventMouseButton) -> void:
+	grab_focus()
+	var hit := _pick(mb.position, true)
+	if hit == null:
+		if not mb.shift_pressed:
+			state.clear_selection()
+		return
+	if mb.shift_pressed:
+		state.toggle_selected(hit.id)
+	else:
+		state.set_selection([hit.id])
+	queue_redraw()
 
 
 func _begin_move(mb: InputEventMouseButton) -> void:
@@ -1389,7 +1423,11 @@ func _frame_label_at(screen: Vector2) -> DesignNode:
 func _update_hover(pos: Vector2) -> void:
 	_hover_pos = pos
 	var id := ""
-	if state.tool == AppState.Tool.MOVE and not _space_held and text_session == null and not state.is_editing_path():
+	if dev_mode and state.tool == AppState.Tool.MOVE and not _space_held:
+		var node := _pick(pos, true)
+		if node:
+			id = node.id
+	elif state.tool == AppState.Tool.MOVE and not _space_held and text_session == null and not state.is_editing_path():
 		var node := _pick(pos)
 		if node and not (_is_see_through_frame(node) and _frame_label_at(pos) == null):
 			id = node.id
@@ -1416,6 +1454,8 @@ func _update_cursor(pos := Vector2(-1, -1)) -> void:
 		shape = CURSOR_IBEAM
 	elif text_session and (_drag == Drag.TEXT_SELECT or _over_edited_text(pos)):
 		shape = CURSOR_IBEAM
+	elif dev_mode:
+		shape = CURSOR_ARROW
 	elif _crop_id != "" or _drag == Drag.CROP_MOVE or _drag == Drag.CROP_SCALE:
 		var corner := _crop_corner_at(pos) if _drag == Drag.NONE else (_handle if _drag == Drag.CROP_SCALE else -1)
 		match corner:
@@ -1993,7 +2033,9 @@ func _draw_overlay() -> void:
 	for node in state.get_selected_nodes():
 		if node.visible:
 			_draw_outline(node, _outline_color(node), 1.0)
-	var ids := state.get_editable_ids()
+	if dev_mode:
+		_draw_dev_overlay()
+	var ids := state.get_editable_ids() if not dev_mode else []
 	if not ids.is_empty() and _crop_id == "":
 		var bounds := state.get_selection_bounds()
 		var line := _single_line_selected()
@@ -2024,6 +2066,56 @@ func _draw_overlay() -> void:
 		_draw_crop_overlay()
 	if state.tool == AppState.Tool.IMAGE and not state.pending_images.is_empty() and _drag == Drag.NONE:
 		_draw_place_preview()
+
+
+## Dev Mode: the selection's size, and the shaded padding and gaps of the
+## frame whose box model is hovered in the inspect panel.
+func _draw_dev_overlay() -> void:
+	if not state.selection.is_empty():
+		var bounds := state.get_selection_bounds(false)
+		var frame_size: Vector2 = bounds.size
+		var nodes := state.get_selected_nodes()
+		if nodes.size() == 1:
+			frame_size = DevInspect.relative_rect(state.document, nodes[0]).size
+		_draw_size_label(bounds, "%s × %s" % [NumberField.format_number(frame_size.x, 1), NumberField.format_number(frame_size.y, 1)])
+	for r in get_spacing_overlay():
+		var sr := _bounds_to_screen(r)
+		draw_rect(sr, Color(UiTheme.SPACING, 0.25))
+		draw_rect(sr, Color(UiTheme.SPACING, 0.6), false, 1.0)
+
+
+## Document rects of the padding and gaps of `spacing_overlay_id` (empty
+## unless it is an auto layout frame).
+func get_spacing_overlay() -> Array:
+	var frame := state.document.get_node_by_id(spacing_overlay_id) if spacing_overlay_id != "" else null
+	if frame == null or not frame.has_auto_layout():
+		return []
+	var out := []
+	var r := frame.get_rect()
+	var inner := Rect2(r.position + Vector2(frame.padding_left, frame.padding_top), r.size - Vector2(frame.padding_left + frame.padding_right, frame.padding_top + frame.padding_bottom))
+	if frame.padding_top > 0.0:
+		out.append(Rect2(r.position, Vector2(r.size.x, frame.padding_top)))
+	if frame.padding_bottom > 0.0:
+		out.append(Rect2(Vector2(r.position.x, r.end.y - frame.padding_bottom), Vector2(r.size.x, frame.padding_bottom)))
+	if frame.padding_left > 0.0:
+		out.append(Rect2(Vector2(r.position.x, inner.position.y), Vector2(frame.padding_left, maxf(inner.size.y, 0.0))))
+	if frame.padding_right > 0.0:
+		out.append(Rect2(Vector2(r.end.x - frame.padding_right, inner.position.y), Vector2(frame.padding_right, maxf(inner.size.y, 0.0))))
+	var a := 0 if frame.is_horizontal_layout() else 1
+	var c := 1 - a
+	var kids := state.document.get_flow_children(frame)
+	for i in range(1, kids.size()):
+		var prev: Rect2 = kids[i - 1].get_bounds()
+		var next: Rect2 = kids[i].get_bounds()
+		if next.position[a] <= prev.end[a]:
+			continue # a new row when wrapping
+		var g := Rect2()
+		g.position[a] = prev.end[a]
+		g.size[a] = next.position[a] - prev.end[a]
+		g.position[c] = minf(prev.position[c], next.position[c])
+		g.size[c] = maxf(prev.end[c], next.end[c]) - g.position[c]
+		out.append(g)
+	return out
 
 
 ## A bar across the auto layout frame where dragged layers will land.
@@ -2064,7 +2156,7 @@ func _draw_flow_indicator() -> void:
 ## to, or else the frame the pointer is in (so distances to a parent frame's
 ## edges show anywhere inside it). Null when not measuring.
 func get_measure_target() -> DesignNode:
-	if not _alt_held or _drag != Drag.NONE or state.selection.is_empty() or state.tool != AppState.Tool.MOVE:
+	if not (_alt_held or dev_mode) or _drag != Drag.NONE or state.selection.is_empty() or state.tool != AppState.Tool.MOVE:
 		return null
 	var node: DesignNode = null
 	if _hover_id != "" and not state.is_selected(_hover_id):
@@ -2336,6 +2428,8 @@ func _can_drop_data(_at_position: Vector2, data: Variant) -> bool:
 
 
 func _drop_data(at_position: Vector2, data: Variant) -> void:
+	if dev_mode:
+		return
 	var world := screen_to_world(at_position).round()
 	var frame := state.frame_at(world)
 	state.create_instance(str(data.get("id", "")), world, frame.id if frame else "")
