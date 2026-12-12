@@ -511,31 +511,66 @@ static func _points(pts: PackedVector2Array) -> String:
 
 ## Text as glyph outlines, so it looks the same everywhere (including Godot's
 ## own SVG rasterizer, which does not draw <text>). Glyphs are placed exactly
-## where the text layout puts them on the canvas.
+## where the text layout puts them on the canvas. Each colour used in the
+## text becomes one path holding its glyphs, underlines, strike lines and
+## list markers.
 static func _text_svg(node: DesignNode) -> String:
-	if node.text == "" or node.fill.a <= 0.0:
+	if node.text == "":
 		return ""
 	var layout := node.get_text_layout()
 	var ts := TextServerManager.get_primary_interface()
-	var d := PackedStringArray()
+	## colour html -> PackedStringArray of path data, in first-use order.
+	var paths := {}
 	for line in layout.lines:
 		var t: String = line["text"]
-		if t.strip_edges() == "":
-			continue
 		var origin := node.position + Vector2(float(line["x"]), float(line["baseline"]))
 		var carets: PackedFloat32Array = line["carets"]
-		var per_char: bool = layout.letter_spacing != 0.0 or line["justify"] or t.contains("\t")
-		if not per_char:
-			_glyph_path(ts, layout.font, t, origin, layout.scale, d)
-			continue
-		for i in t.length():
-			var c := t[i]
-			if c != " " and c != "\t":
-				_glyph_path(ts, layout.font, c, origin + Vector2(carets[i], 0.0), layout.scale, d)
-	if d.is_empty():
+		for span in layout.draw_spans(line):
+			var st: Dictionary = layout.styles[span[2]]
+			var d: Variant = _color_path(paths, st["color"])
+			if d == null:
+				continue
+			var a: int = span[0]
+			var b: int = span[1]
+			if not layout.needs_per_char(line, span[2]):
+				_glyph_path(ts, st["font"], t.substr(a, b - a), origin + Vector2(carets[a], 0.0), st["scale"], d)
+				continue
+			for i in range(a, b):
+				var c := t[i]
+				if c != " " and c != "\t":
+					_glyph_path(ts, st["font"], c, origin + Vector2(carets[i], 0.0), st["scale"], d)
+		for deco in line["decorations"]:
+			var d: Variant = _color_path(paths, layout.styles[deco[1]]["color"])
+			if d != null:
+				var r: Rect2 = deco[0]
+				r.position += node.position
+				d.append("M%s %sH%sV%sH%sZ" % [_num(r.position.x), _num(r.position.y), _num(r.end.x), _num(r.end.y), _num(r.position.x)])
+		var marker: Dictionary = line["marker"]
+		if not marker.is_empty():
+			var st: Dictionary = layout.styles[marker["style"]]
+			var d: Variant = _color_path(paths, st["color"])
+			if d != null:
+				_glyph_path(ts, st["font"], marker["text"], node.position + Vector2(float(marker["x"]), float(line["baseline"])), st["scale"], d)
+	var used := paths.keys().filter(func(c): return not paths[c].is_empty())
+	if used.is_empty():
 		return ""
-	return '<path d="%s" fill="%s"%s%s%s/>' % [" ".join(d), _hex(node.fill), _opacity_attr("fill-opacity", node.fill.a),
-		_opacity_attr("opacity", node.opacity), _transform_attr(node)]
+	var els := PackedStringArray()
+	for html in used:
+		var c := Color.html(html)
+		els.append('<path d="%s" fill="%s"%s' % [" ".join(paths[html]), _hex(c), _opacity_attr("fill-opacity", c.a)])
+	if els.size() == 1:
+		return els[0] + "%s%s/>" % [_opacity_attr("opacity", node.opacity), _transform_attr(node)]
+	return "<g%s%s>\n%s\n</g>" % [_opacity_attr("opacity", node.opacity), _transform_attr(node), "/>\n".join(els) + "/>"]
+
+
+## The path data list for a colour (null for a transparent one).
+static func _color_path(paths: Dictionary, c: Color) -> Variant:
+	if c.a <= 0.0:
+		return null
+	var key := c.to_html(true)
+	if not paths.has(key):
+		paths[key] = PackedStringArray()
+	return paths[key]
 
 
 ## Appends the outlines of `text` shaped with `font` at FontLibrary.REF_SIZE,

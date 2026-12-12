@@ -1099,6 +1099,7 @@ func begin_text_edit(id: String, select_all := false, new_layer := false) -> voi
 	end_text_edit()
 	state.set_selection([id])
 	text_session = TextEditSession.new(state, id, new_layer)
+	state.text_session = text_session
 	text_session.changed.connect(_on_text_session_changed)
 	if select_all:
 		text_session.select_all()
@@ -1114,8 +1115,10 @@ func end_text_edit() -> void:
 		return
 	var session := text_session
 	text_session = null
+	state.text_session = null
 	_blink.stop()
 	session.finish()
+	state.text_edit_changed.emit()
 	if state.document.has_node_id(session.node_id):
 		state.set_selection([session.node_id])
 	_update_cursor()
@@ -1126,7 +1129,9 @@ func end_text_edit() -> void:
 func _drop_session() -> void:
 	if text_session:
 		text_session = null
+		state.text_session = null
 		_blink.stop()
+		state.text_edit_changed.emit()
 		queue_redraw()
 
 
@@ -1137,6 +1142,7 @@ func _on_selection_changed() -> void:
 
 
 func _on_text_session_changed() -> void:
+	state.text_edit_changed.emit()
 	_caret_on = true
 	if is_inside_tree():
 		_blink.start()
@@ -1542,53 +1548,152 @@ func _draw_vector(node: DesignNode, alpha: float, clip: PackedVector2Array) -> v
 ## Text is drawn in screen space at a font size close to its size on screen
 ## (FontLibrary.render_size), with a small scale making up the rest, so it is
 ## sharp at any zoom while glyphs land exactly where the layout puts them.
-## Inside a clipping frame, lines entirely outside the visible area are
-## skipped (lines that cross its edge are drawn whole for now).
+## Each run of one style is drawn with its own font, size and colour, then
+## underlines, strike lines and list markers. Inside a clipping frame, lines
+## entirely outside the visible area are skipped and lines that cross its
+## edge are cut glyph by glyph (for unrotated text in an unrotated frame;
+## otherwise they are drawn whole).
 func _draw_text(node: DesignNode, alpha: float, override := Color(0, 0, 0, 0), clip := PackedVector2Array()) -> void:
-	var color := override if override.a > 0.0 else _fade(node.fill, alpha)
-	if color.a <= 0.0 or node.text == "":
+	if node.text == "":
 		return
 	var layout := node.get_text_layout()
-	var screen_size := node.font_size * zoom
-	if screen_size < 0.5:
-		return
-	var raster := FontLibrary.render_size(screen_size)
-	# Document units -> drawing units: one doc unit is `zoom` screen pixels,
-	# and drawing units are screen pixels divided by `correction`.
-	var correction := screen_size / raster
-	var k := zoom / correction
-	# Drawing units -> screen: scale into document units, place the box,
-	# apply the layer's rotation and flips, then the view.
 	var view := Transform2D(0.0, Vector2(zoom, zoom), 0.0, pan)
-	var local := Transform2D(0.0, Vector2.ONE * (correction / zoom), 0.0, node.position)
-	draw_set_transform_matrix(view * node.get_transform() * local)
+	var to_doc := view * node.get_transform()
 	var clip_rect := Rect2()
+	var clip_known := false
 	if not clip.is_empty() and not node.is_transformed():
 		clip_rect = Rect2(clip[0], Vector2.ZERO)
 		for pt in clip:
 			clip_rect = clip_rect.expand(pt)
+		# Only an axis-aligned frame is cut exactly; a turned one is
+		# approximated by skipping lines outside its bounds.
+		clip_known = absf(_polygon_area(clip)) >= clip_rect.get_area() * 0.85
+	var raster_cache := {}
 	for line in layout.lines:
-		var t: String = line["text"]
-		if t.strip_edges() == "":
-			continue
-		if clip_rect.has_area():
-			var line_rect := Rect2(node.position + Vector2(float(line["x"]), float(line["top"])), Vector2(float(line["width"]), layout.line_height))
+		var line_rect := Rect2(node.position + Vector2(float(line["x"]) - float(line["indent"]), float(line["top"])),
+			Vector2(float(line["width"]) + float(line["indent"]), float(line["height"])))
+		var cut := Rect2()
+		if not clip.is_empty() and not node.is_transformed():
 			if not clip_rect.intersects(line_rect):
 				continue
-		var origin := Vector2(float(line["x"]), float(line["baseline"])) * k
+			if clip_known and not clip_rect.encloses(line_rect):
+				cut = clip_rect
+		var origin_y := float(line["baseline"])
 		var carets: PackedFloat32Array = line["carets"]
-		var per_char: bool = layout.letter_spacing != 0.0 or line["justify"] or t.contains("\t")
-		if not per_char:
-			draw_string(layout.font, origin, t, HORIZONTAL_ALIGNMENT_LEFT, -1, raster, color)
+		var t: String = line["text"]
+		for span in layout.draw_spans(line):
+			var st: Dictionary = layout.styles[span[2]]
+			var color := override if override.a > 0.0 else _fade(st["color"], alpha)
+			if color.a <= 0.0:
+				continue
+			var r := _text_raster(st, raster_cache)
+			if r.is_empty():
+				continue
+			var k: float = r["k"]
+			draw_set_transform_matrix(to_doc * Transform2D(0.0, Vector2.ONE / k, 0.0, node.position))
+			var dcut := Rect2((cut.position - node.position) * k, cut.size * k) if cut.has_area() else Rect2()
+			var f: Font = st["font"]
+			var a: int = span[0]
+			var b: int = span[1]
+			if not layout.needs_per_char(line, span[2]):
+				var at := Vector2(float(line["x"]) + carets[a], origin_y) * k
+				_draw_text_run(f, at, t.substr(a, b - a), r["raster"], color, dcut)
+				continue
+			for i in range(a, b):
+				var c := t[i]
+				if c != " " and c != "\t":
+					_draw_text_run(f, Vector2(float(line["x"]) + carets[i], origin_y) * k, c, r["raster"], color, dcut)
+		# Underlines, strike lines and the list marker.
+		var decorations: Array = line["decorations"]
+		var marker: Dictionary = line["marker"]
+		if decorations.is_empty() and marker.is_empty():
 			continue
-		for i in t.length():
-			var c := t[i]
-			if c != " " and c != "\t":
-				draw_char(layout.font, origin + Vector2(carets[i] * k, 0.0), c, raster, color)
+		draw_set_transform_matrix(to_doc)
+		for deco in decorations:
+			var st: Dictionary = layout.styles[deco[1]]
+			var color := override if override.a > 0.0 else _fade(st["color"], alpha)
+			var rect: Rect2 = deco[0]
+			rect.position += node.position
+			if cut.has_area():
+				rect = rect.intersection(cut)
+			if color.a > 0.0 and rect.has_area():
+				draw_rect(rect, color)
+		if not marker.is_empty():
+			var st: Dictionary = layout.styles[marker["style"]]
+			var color := override if override.a > 0.0 else _fade(st["color"], alpha)
+			var r := _text_raster(st, raster_cache)
+			if color.a > 0.0 and not r.is_empty():
+				var k: float = r["k"]
+				draw_set_transform_matrix(to_doc * Transform2D(0.0, Vector2.ONE / k, 0.0, node.position))
+				var dcut := Rect2((cut.position - node.position) * k, cut.size * k) if cut.has_area() else Rect2()
+				_draw_text_run(st["font"], Vector2(float(marker["x"]), origin_y) * k, marker["text"], r["raster"], color, dcut)
 	if outline_mode:
 		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 	else:
 		draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
+
+
+## Raster size for a text style at the current zoom, and `k`, the number of
+## drawing units per document unit. Empty when the text is too small to see.
+func _text_raster(st: Dictionary, cache: Dictionary) -> Dictionary:
+	var fs: float = st["size"]
+	if cache.has(fs):
+		return cache[fs]
+	var screen_size := fs * zoom
+	var out := {}
+	if screen_size >= 0.5:
+		var raster := FontLibrary.render_size(screen_size)
+		# Document units -> drawing units: one doc unit is `zoom` screen
+		# pixels, and drawing units are screen pixels divided by the
+		# correction (screen size / raster size).
+		out = {"raster": raster, "k": zoom / (screen_size / raster)}
+	cache[fs] = out
+	return out
+
+
+## Draws `s` with its baseline starting at `at` (drawing units). With a
+## `cut` rectangle, only the parts of glyphs inside it are drawn.
+func _draw_text_run(f: Font, at: Vector2, s: String, raster: int, color: Color, cut: Rect2) -> void:
+	if not cut.has_area():
+		draw_string(f, at, s, HORIZONTAL_ALIGNMENT_LEFT, -1, raster, color)
+		return
+	var width := f.get_string_size(s, HORIZONTAL_ALIGNMENT_LEFT, -1, raster).x
+	var box := Rect2(at.x, at.y - f.get_ascent(raster), width, f.get_height(raster))
+	if cut.encloses(box):
+		draw_string(f, at, s, HORIZONTAL_ALIGNMENT_LEFT, -1, raster, color)
+		return
+	if not cut.intersects(box):
+		return
+	var ts := TextServerManager.get_primary_interface()
+	var shaped := ts.create_shaped_text()
+	ts.shaped_text_add_string(shaped, s, f.get_rids(), raster)
+	var pen := at
+	var size := Vector2i(raster, 0)
+	for g in ts.shaped_text_get_glyphs(shaped):
+		var rid: RID = g["font_rid"]
+		var index: int = g["index"]
+		for rep in int(g.get("repeat", 1)):
+			if rid.is_valid():
+				ts.font_render_glyph(rid, size, index)
+				if ts.font_get_glyph_texture_idx(rid, size, index) >= 0:
+					var tex := ts.font_get_glyph_texture_rid(rid, size, index)
+					var uv := ts.font_get_glyph_uv_rect(rid, size, index)
+					var dest := Rect2(pen + Vector2(g["offset"]) + ts.font_get_glyph_offset(rid, size, index), ts.font_get_glyph_size(rid, size, index))
+					var part := dest.intersection(cut)
+					if part.has_area() and dest.has_area():
+						var src := Rect2(uv.position + (part.position - dest.position) / dest.size * uv.size, part.size / dest.size * uv.size)
+						RenderingServer.canvas_item_add_texture_rect_region(get_canvas_item(), part, tex, src, color)
+			pen.x += float(g["advance"])
+	ts.free_rid(shaped)
+
+
+static func _polygon_area(pts: PackedVector2Array) -> float:
+	var area := 0.0
+	for i in pts.size():
+		var a := pts[i]
+		var b := pts[(i + 1) % pts.size()]
+		area += a.x * b.y - b.x * a.y
+	return area * 0.5
 
 
 ## A line with its start and end caps (see DesignNode.get_line_geometry).
@@ -1799,7 +1904,8 @@ func _draw_text_session() -> void:
 			to_screen.call(r.end), to_screen.call(Vector2(r.position.x, r.end.y))]), TEXT_SELECTION)
 	if _caret_on and not text_session.has_selection():
 		var c := layout.caret_rect(text_session.caret)
-		var caret_color := Color(node.fill, 1.0) if node.fill.a > 0.0 else UiTheme.TEXT
+		var caret_fill: Color = layout.styles[layout.style_at_caret(text_session.caret)]["color"]
+		var caret_color := Color(caret_fill, 1.0) if caret_fill.a > 0.0 else UiTheme.TEXT
 		var top: Vector2 = to_screen.call(c.position)
 		var bottom: Vector2 = to_screen.call(c.position + Vector2(0, c.size.y))
 		if not node.is_transformed():
