@@ -32,6 +32,9 @@ func _run() -> void:
 	_test("page editing with undo", _test_page_undo)
 	_test("undo follows the page an edit was made on", _test_cross_page_undo)
 	_test("pages keep frames and groups", _test_page_hierarchy)
+	_test("path geometry", _test_path_geometry)
+	_test("vector layers", _test_vector_node)
+	_test("point editing commands", _test_point_commands)
 	_test("hierarchy in the document", _test_hierarchy_model)
 	_test("files keep the hierarchy", _test_hierarchy_files)
 	_test("group, frame and ungroup", _test_group_ungroup)
@@ -46,6 +49,7 @@ func _run() -> void:
 	await _test_ui()
 	await _test_containers_ui()
 	await _test_text_ui()
+	await _test_path_ui()
 	_test("effects model and files", _test_effects_model)
 	await _test_effects_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
@@ -545,6 +549,125 @@ func _node(type: String, x: float, y: float, w: float, h: float, parent := "") -
 	return n
 
 
+func _vec(world_pts: Array, closed := false, ins := [], outs := []) -> DesignNode:
+	var pts := PackedVector2Array(world_pts)
+	var i_arr := PackedVector2Array(ins)
+	var o_arr := PackedVector2Array(outs)
+	i_arr.resize(pts.size())
+	o_arr.resize(pts.size())
+	var n := DesignNode.create(DesignNode.TYPE_VECTOR)
+	n.apply_dict(DesignNode.path_props(pts, i_arr, o_arr, closed), false)
+	return n
+
+
+func _test_path_geometry() -> void:
+	var pts := PackedVector2Array([Vector2(0, 0), Vector2(100, 0)])
+	var none := PackedVector2Array([Vector2.ZERO, Vector2.ZERO])
+	check_eq(PathGeometry.bounds(pts, none, none, false), Rect2(0, 0, 100, 0), "straight bounds")
+	# An arch: both handles point up by 40, so the curve peaks at 30 (3/4 of 40).
+	var up := PackedVector2Array([Vector2.ZERO, Vector2(0, -40)])
+	var up_out := PackedVector2Array([Vector2(0, -40), Vector2.ZERO])
+	var b := PathGeometry.bounds(pts, up, up_out, false)
+	check(is_equal_approx(b.position.y, -30.0), "curve bounds reach the peak, not the handles (%s)" % b)
+	check(is_equal_approx(b.size.x, 100.0), "curve bounds keep the end points")
+	var seg := PathGeometry.segment(pts, up, up_out, 0)
+	var halves := PathGeometry.split(seg, 0.5)
+	check(halves[0][3].distance_to(PathGeometry.cubic_point(seg, 0.5)) < 0.001, "split point lies on the curve")
+	check(PathGeometry.cubic_point(halves[1], 0.5).distance_to(PathGeometry.cubic_point(seg, 0.75)) < 0.001, "split keeps the shape")
+	var r := PathGeometry.closest_on_segment(seg, Vector2(50, -40))
+	check(absf(r[0] - 10.0) < 0.01 and absf(r[1] - 0.5) < 0.01, "closest point on a curve (%s)" % [r])
+	var noisy := PackedVector2Array()
+	for i in 101:
+		noisy.append(Vector2(i, 0.2 * sin(i)))
+	check_eq(PathGeometry.simplify(noisy, 1.0).size(), 2, "simplify drops points within tolerance")
+	var zig := PackedVector2Array([Vector2(0, 0), Vector2(50, 50), Vector2(100, 0)])
+	check_eq(PathGeometry.simplify(zig, 1.0).size(), 3, "simplify keeps real corners")
+	var smooth := PathGeometry.smooth_handles(zig, false)
+	check_eq(smooth[0][0], Vector2.ZERO, "open path start has no incoming handle")
+	check(smooth[1][1].x > 0.0 and is_zero_approx(smooth[1][1].y), "middle handle follows the tangent")
+	check_eq(PathGeometry.flatten(zig, PackedVector2Array([Vector2.ZERO, Vector2.ZERO, Vector2.ZERO]), PackedVector2Array([Vector2.ZERO, Vector2.ZERO, Vector2.ZERO]), true).size(), 3, "closed straight path flattens to its corners")
+	check_eq(PathGeometry.mirror(Vector2(10, 0), Vector2(-5, 0), false), Vector2(-5, 0), "mirror angle keeps the other length")
+	check_eq(PathGeometry.mirror(Vector2(10, 0), Vector2(-5, 0), true), Vector2(-10, 0), "mirror length mirrors fully")
+
+
+func _test_vector_node() -> void:
+	var tri := _vec([Vector2(10, 10), Vector2(110, 10), Vector2(60, 60)], true)
+	check_eq(tri.get_bounds(), Rect2(10, 10, 100, 50), "vector bounds follow its points")
+	check_eq(tri.path_points[0], Vector2.ZERO, "points are stored relative to the layer")
+	check_eq(DesignDocument.new().next_name("vector"), "Vector 1", "vectors are named Vector")
+	check(tri.hit_test(Vector2(60, 10), 1.0), "stroke of a vector hits")
+	check(not tri.hit_test(Vector2(60, 30), 1.0), "inside of an unfilled vector misses")
+	tri.fill = Color.RED
+	check(tri.hit_test(Vector2(60, 30), 1.0), "inside of a filled closed vector hits")
+	var copy := DesignNode.from_dict(tri.to_dict())
+	check_eq(copy.to_dict(), tri.to_dict(), "vector round trip keeps points")
+	check(copy.path_closed, "closed flag survives")
+	tri.apply_dict({"width": 200.0})
+	check_eq(tri.get_path_world_points()[1], Vector2(210, 10), "resizing scales the points")
+	tri.apply_dict({"x": 0.0})
+	check_eq(tri.get_path_world_points()[0], Vector2(0, 10), "moving moves the points")
+	var snap := tri.to_dict()
+	var flat := AppState.map_props(snap, tri.get_bounds(), Rect2(0, 10, 0, 50))
+	tri.apply_dict(flat)
+	var back := AppState.map_props(snap, tri.get_bounds(), Rect2(0, 10, 200, 50))
+	back = AppState.map_props(snap, Rect2(0, 10, 200, 50), Rect2(0, 10, 200, 50))
+	tri.apply_dict(back)
+	check_eq(tri.get_path_world_points()[1], Vector2(200, 10), "squashing flat mid-drag loses nothing")
+	var straight := _vec([Vector2(0, 0), Vector2(100, 0)])
+	straight.apply_dict({"height": 50.0})
+	check_eq(straight.size.y, 0.0, "a flat path stays flat")
+	var doc := DesignDocument.new()
+	doc.add_node(tri)
+	var loaded := DesignDocument.new()
+	check_eq(loaded.load_dict(JSON.parse_string(JSON.stringify(doc.to_dict()))), OK, "document with a vector loads")
+	check_eq(loaded.to_dict(), doc.to_dict(), "vector survives JSON")
+
+
+func _test_point_commands() -> void:
+	var s := _state()
+	var v := _vec([Vector2(0, 0), Vector2(100, 0), Vector2(100, 100), Vector2(0, 100)], true)
+	s.add_new_nodes([v], "Add")
+	v = s.document.get_node_by_id(v.id) # the document holds its own copy
+	check(s.enter_path_edit(v.id, [1]), "enter point editing")
+	check_eq(s.point_selection, [1], "initial point selection")
+	s.nudge_points(Vector2(5, 0))
+	check_eq(v.get_path_world_points()[1], Vector2(105, 0), "nudge moves selected points")
+	check_eq(v.get_bounds().size.x, 105.0, "bounds follow the points")
+	s.undo_redo.undo()
+	check_eq(v.get_path_world_points()[1], Vector2(100, 0), "nudge undone")
+	s.set_point_selection([0, 1])
+	s.delete_points()
+	check_eq(v.path_points.size(), 2, "delete removes points")
+	check(not v.path_closed, "two points cannot stay closed")
+	s.undo_redo.undo()
+	v = s.document.get_node_by_id(v.id)
+	check_eq(v.path_points.size(), 4, "delete points undone")
+	s.set_point_selection([0, 1, 2])
+	s.delete_points()
+	check(not s.document.has_node_id(v.id), "deleting all but one point deletes the layer")
+	check(not s.is_editing_path(), "editing stops when the layer goes")
+	s.undo_redo.undo()
+	check(s.document.has_node_id(v.id), "layer comes back on undo")
+	s.enter_path_edit(v.id)
+	s.set_selection([])
+	check(not s.is_editing_path(), "selecting something else stops editing")
+
+	# Editing a rotated path leaves the untouched points where they are drawn.
+	var r := _vec([Vector2(0, 0), Vector2(100, 0), Vector2(50, 60)], true)
+	s.add_new_nodes([r], "Add")
+	r = s.document.get_node_by_id(r.id)
+	s.set_props([r.id], {"rotation": 30.0}, "Rotate")
+	var drawn := func(): return r.get_transform() * r.get_path_world_points()
+	var before: PackedVector2Array = drawn.call()
+	s.enter_path_edit(r.id, [1])
+	s.nudge_points(Vector2(40, 0))
+	var after: PackedVector2Array = drawn.call()
+	check(after[0].distance_to(before[0]) < 0.001 and after[2].distance_to(before[2]) < 0.001, "other points stay put on a rotated path")
+	check(after[1].distance_to(before[1] + Vector2(40, 0)) < 0.001, "nudge moves a rotated path's point along the page axes")
+	check(absf(r.rotation - 30.0) < 0.001, "rotation is kept")
+	s.free()
+
+
 func _test_hierarchy_model() -> void:
 	var doc := DesignDocument.new()
 	var frame := _node("frame", 0, 0, 200, 200)
@@ -1021,7 +1144,7 @@ func _test_rotate_containers() -> void:
 
 # --- UI smoke test ----------------------------------------------------------
 
-func _mouse(canvas: Control, pos: Vector2, pressed: bool, shift := false, double := false) -> void:
+func _mouse(canvas: Control, pos: Vector2, pressed: bool, shift := false, double := false, ctrl := false, alt := false) -> void:
 	var ev := InputEventMouseButton.new()
 	ev.button_index = MOUSE_BUTTON_LEFT
 	ev.pressed = pressed
@@ -1029,6 +1152,21 @@ func _mouse(canvas: Control, pos: Vector2, pressed: bool, shift := false, double
 	ev.position = pos
 	ev.global_position = canvas.get_global_transform() * pos
 	ev.shift_pressed = shift
+	ev.ctrl_pressed = ctrl
+	ev.command_or_control_autoremap = ctrl
+	ev.alt_pressed = alt
+	canvas._gui_input(ev)
+
+
+func _tap(canvas: Control, pos: Vector2, double := false) -> void:
+	_mouse(canvas, pos, true, false, double)
+	_mouse(canvas, pos, false)
+
+
+func _hover(canvas: Control, pos: Vector2) -> void:
+	var ev := InputEventMouseMotion.new()
+	ev.position = pos
+	ev.global_position = canvas.get_global_transform() * pos
 	canvas._gui_input(ev)
 
 
@@ -1665,6 +1803,178 @@ func _test_text_ui() -> void:
 	var right := canvas.world_to_screen(Vector2(t.get_bounds().end.x, t.get_bounds().get_center().y))
 	_drag(canvas, right, right + Vector2(-20, 0))
 	check_eq(t.text_resize, "auto_height", "dragging the side makes auto height")
+	await process_frame
+	main.queue_free()
+	await process_frame
+
+
+func _test_path_ui() -> void:
+	_current = "pen, pencil and point editing"
+	print("• pen, pencil and point editing")
+	var main: Control = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	await process_frame
+	var canvas: CanvasView = main.canvas
+	var state: AppState = main.state
+	var o := canvas.world_to_screen(Vector2.ZERO)
+
+	# Pen: two corners, one curve, Enter finishes and starts point editing.
+	check(_key(main, KEY_P), "P selects the pen")
+	check_eq(state.tool, AppState.Tool.PEN, "pen tool active")
+	_tap(canvas, o)
+	_tap(canvas, o + Vector2(100, 0))
+	_hover(canvas, o + Vector2(150, 50))
+	await process_frame # draws the preview segment
+	_drag(canvas, o + Vector2(100, 100), o + Vector2(130, 100))
+	check_eq(state.document.get_node_count(), 1, "pen draws one layer")
+	var v: DesignNode = state.document.nodes[0]
+	check_eq(v.type, DesignNode.TYPE_VECTOR, "pen makes a vector")
+	check_eq(v.path_points.size(), 3, "three points placed")
+	check_eq(v.path_out[2], Vector2(30, 0), "dragging pulls the outgoing handle")
+	check_eq(v.path_in[2], Vector2(-30, 0), "incoming handle mirrors it")
+	check(v.stroke.a > 0.0 and v.fill.a == 0.0, "pen paths get a stroke and no fill")
+	_key(main, KEY_BACKSPACE)
+	check_eq(v.path_points.size(), 2, "Backspace removes the last point while drawing")
+	_tap(canvas, o + Vector2(100, 100))
+	check(_key(main, KEY_ENTER), "Enter finishes the path")
+	check_eq(state.tool, AppState.Tool.MOVE, "back to Move after finishing")
+	check(state.is_editing_path(), "finishing leaves the path in point editing")
+	check_eq(state.editing_path_id, v.id, "editing the new path")
+	await process_frame # draws the edit overlay
+	check(_key(main, KEY_ESCAPE), "Esc stops editing")
+	check(not state.is_editing_path(), "editing stopped")
+	check_eq(state.selection, [v.id], "path stays selected")
+	state.undo_redo.undo()
+	check_eq(state.document.get_node_count(), 0, "one undo removes the whole path")
+	state.undo_redo.redo()
+	v = state.document.nodes[0]
+
+	# Closing: click the first point.
+	_key(main, KEY_P)
+	var start := o + Vector2(300, 0)
+	_tap(canvas, start)
+	_tap(canvas, start + Vector2(80, 0))
+	_tap(canvas, start + Vector2(40, 60))
+	_tap(canvas, start + Vector2(1, 1))
+	var tri: DesignNode = state.document.nodes[1]
+	check(tri.path_closed, "clicking the first point closes the path")
+	check_eq(tri.path_points.size(), 3, "closing adds no extra point")
+	check(state.is_editing_path(), "closing finishes the path")
+	_key(main, KEY_ENTER)
+
+	# A single pen click leaves nothing behind.
+	_key(main, KEY_P)
+	_tap(canvas, o + Vector2(0, 300))
+	_key(main, KEY_ESCAPE)
+	check_eq(state.document.get_node_count(), 2, "a one-point path is discarded")
+	_key(main, KEY_ESCAPE)
+	check_eq(state.tool, AppState.Tool.MOVE, "second Esc returns to Move")
+
+	# Point editing: double-click enters, drag a point, undo.
+	_tap(canvas, start + Vector2(40, 0))
+	check_eq(state.selection, [tri.id], "click selects the triangle")
+	_tap(canvas, start + Vector2(40, 0), true)
+	check(state.is_editing_path(), "double-click enters point editing")
+	var apex := canvas.world_to_screen(tri.get_path_world_points()[2])
+	_drag(canvas, apex, apex + Vector2(0, 20))
+	check_eq(tri.get_path_world_points()[2], Vector2(340, 80), "dragging a point moves it")
+	check_eq(state.point_selection, [2], "dragged point is selected")
+	check_eq(tri.get_bounds().size.y, 80.0, "bounds follow the edit")
+	_key(main, KEY_Z, true)
+	check_eq(tri.get_path_world_points()[2], Vector2(340, 60), "point drag undone")
+	check(state.is_editing_path(), "undo keeps point editing")
+
+	# Ctrl-drag bends a corner into a curve; then drag its handle.
+	_mouse(canvas, apex, true, false, false, true)
+	_move(canvas, apex + Vector2(10, 0))
+	_move(canvas, apex + Vector2(20, 0))
+	_mouse(canvas, apex + Vector2(20, 0), false)
+	check_eq(tri.path_out[2], Vector2(20, 0), "bend pulls out a handle")
+	check_eq(tri.path_in[2], Vector2(-20, 0), "bend mirrors the other handle")
+	var knob := apex + Vector2(20, 0)
+	_drag(canvas, knob, knob + Vector2(0, 10))
+	check_eq(tri.path_out[2], Vector2(20, 10), "dragging a handle moves it")
+	check_eq(tri.path_in[2], Vector2(-20, -10), "the opposite handle stays mirrored")
+	_tap(canvas, apex, true)
+	check_eq(tri.path_out[2], Vector2.ZERO, "double-click turns a smooth point into a corner")
+
+	# Double-click a segment to add a point on it.
+	_tap(canvas, start + Vector2(40, 0), true)
+	check_eq(tri.path_points.size(), 4, "double-click on a segment adds a point")
+	check_eq(tri.get_path_world_points()[1], Vector2(340, 0), "new point sits on the segment")
+	check_eq(state.point_selection, [1], "new point is selected")
+	_key(main, KEY_RIGHT, false, true)
+	check_eq(tri.get_path_world_points()[1], Vector2(350, 0), "arrow keys nudge points")
+	_key(main, KEY_DELETE)
+	check_eq(tri.path_points.size(), 3, "Delete removes the selected point")
+	check_eq(state.document.get_node_count(), 2, "and keeps the layer")
+
+	# Pen while editing continues an open path from its end.
+	_key(main, KEY_ESCAPE)
+	state.set_selection([v.id])
+	_key(main, KEY_ENTER)
+	check(state.is_editing_path(), "Enter on a selected vector edits its points")
+	_key(main, KEY_P)
+	check(state.is_editing_path(), "switching to the pen keeps point editing")
+	var end := canvas.world_to_screen(v.get_path_world_points()[2])
+	_tap(canvas, end)
+	_tap(canvas, end + Vector2(-100, 0))
+	_key(main, KEY_ENTER)
+	check_eq(v.path_points.size(), 4, "pen continues the open path")
+	_key(main, KEY_Z, true)
+	check_eq(v.path_points.size(), 3, "continuing undoes in one step")
+	_key(main, KEY_ESCAPE)
+
+	# Pencil: freehand stroke is simplified into a smooth path.
+	check(_key(main, KEY_P, false, true), "Shift+P selects the pencil")
+	check_eq(state.tool, AppState.Tool.PENCIL, "pencil tool active")
+	var p0 := o + Vector2(0, 200)
+	_mouse(canvas, p0, true)
+	for i in range(1, 61):
+		var t := i / 60.0
+		_move(canvas, p0 + Vector2(200.0 * t, 40.0 * sin(t * TAU)))
+	_mouse(canvas, p0 + Vector2(200, 0), false)
+	check_eq(state.document.get_node_count(), 3, "pencil draws a layer")
+	var pen_line: DesignNode = state.document.nodes[2]
+	check(pen_line.path_points.size() >= 3 and pen_line.path_points.size() < 30, "pencil stroke is simplified (%d points)" % pen_line.path_points.size())
+	check(pen_line.path_out.size() > 1 and pen_line.path_out[1] != Vector2.ZERO, "pencil points are smooth")
+	check(absf(pen_line.get_bounds().size.x - 200.0) < 1.0, "pencil path spans the stroke")
+	check_eq(state.tool, AppState.Tool.PENCIL, "pencil stays active")
+	_tap(canvas, o + Vector2(0, 400))
+	check_eq(state.document.get_node_count(), 3, "a pencil click draws nothing")
+	state.undo_redo.undo()
+	check_eq(state.document.get_node_count(), 2, "pencil stroke undone")
+
+	# Resizing a vector with the selection handles scales it.
+	_key(main, KEY_V)
+	state.set_selection([tri.id])
+	var br := canvas.world_to_screen(tri.get_bounds().end)
+	var old_size := tri.get_bounds().size
+	_drag(canvas, br, br + Vector2(old_size.x, 0))
+	check(absf(tri.get_bounds().size.x - old_size.x * 2.0) < 0.01, "resize scales the vector")
+
+	# A path drawn inside a frame goes into it.
+	var fr := DesignNode.create(DesignNode.TYPE_FRAME)
+	fr.position = Vector2(-400, -400)
+	fr.size = Vector2(200, 200)
+	state.add_new_nodes([fr], "Add frame")
+	_key(main, KEY_P)
+	var f0 := canvas.world_to_screen(Vector2(-380, -380))
+	_tap(canvas, f0)
+	_tap(canvas, f0 + Vector2(50, 50))
+	_key(main, KEY_ENTER)
+	_key(main, KEY_ESCAPE)
+	var inner: DesignNode = state.document.get_node_by_id(state.selection[0])
+	check(inner.is_vector() and inner.parent_id == fr.id, "pen path drawn in a frame joins it")
+
+	# Save and reopen keeps the paths.
+	var path := ProjectSettings.globalize_path("user://path_test.gdesign")
+	check_eq(state.save_file(path), OK, "save with vectors")
+	var saved := state.document.to_dict()
+	main.open_path(path)
+	check_eq(state.document.to_dict(), saved, "vectors reopen unchanged")
+	DirAccess.remove_absolute(path)
 	await process_frame
 	main.queue_free()
 	await process_frame

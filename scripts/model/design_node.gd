@@ -1,6 +1,7 @@
 class_name DesignNode
 extends RefCounted
-## One layer in a design document: a rectangle, ellipse, line, text, frame or group.
+## One layer in a design document: a rectangle, ellipse, line, vector path,
+## text, frame or group.
 ##
 ## Holds plain data plus geometry helpers (bounds, outline, hit testing).
 ## Rendering lives in CanvasView and persistence goes through to_dict() and
@@ -20,6 +21,12 @@ extends RefCounted
 ## and fixed text keeps both. The box is refitted whenever a property that
 ## changes the text's layout is applied.
 ##
+## Vector layers keep their bezier vertices in `path_points`, relative to
+## `position`, with handles as offsets from each vertex (see PathGeometry).
+## `position` and `size` always match the exact bounds of the curve, so moving
+## and resizing work like any other layer: changing the size without new
+## points scales the path.
+##
 ## Frames and groups are containers: other layers point at them through
 ## `parent_id`. Every layer keeps absolute document coordinates, so moving a
 ## container means moving its descendants too (AppState does that). A group's
@@ -31,10 +38,11 @@ extends RefCounted
 const TYPE_RECT := "rect"
 const TYPE_ELLIPSE := "ellipse"
 const TYPE_LINE := "line"
+const TYPE_VECTOR := "vector"
 const TYPE_TEXT := "text"
 const TYPE_FRAME := "frame"
 const TYPE_GROUP := "group"
-const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_TEXT, TYPE_FRAME, TYPE_GROUP]
+const TYPES := [TYPE_RECT, TYPE_ELLIPSE, TYPE_LINE, TYPE_VECTOR, TYPE_TEXT, TYPE_FRAME, TYPE_GROUP]
 const CONTAINER_TYPES := [TYPE_FRAME, TYPE_GROUP]
 
 const RESIZE_AUTO_WIDTH := "auto_width"
@@ -73,6 +81,11 @@ var stroke_width := 1.0
 var opacity := 1.0
 var visible := true
 var locked := false
+## Vector layers only: vertices relative to `position`, and handle offsets.
+var path_points := PackedVector2Array()
+var path_in := PackedVector2Array()
+var path_out := PackedVector2Array()
+var path_closed := false
 var rotation := 0.0
 var flip_x := false
 var flip_y := false
@@ -112,6 +125,11 @@ static func create(node_type: String) -> DesignNode:
 		node.stroke = Color.BLACK
 		node.stroke_width = 1.0
 		node.size = Vector2(100, 0)
+	elif node_type == TYPE_VECTOR:
+		node.fill = Color(0, 0, 0, 0)
+		node.stroke = Color.BLACK
+		node.stroke_width = 1.0
+		node.size = Vector2.ZERO
 	elif node_type == TYPE_TEXT:
 		node.fill = DEFAULT_TEXT_COLOR
 		node.size = Vector2.ZERO
@@ -135,6 +153,8 @@ static func type_label(node_type: String) -> String:
 			return "Ellipse"
 		TYPE_LINE:
 			return "Line"
+		TYPE_VECTOR:
+			return "Vector"
 		TYPE_TEXT:
 			return "Text"
 		TYPE_FRAME:
@@ -169,6 +189,109 @@ func get_rect() -> Rect2:
 	return Rect2(position, size).abs()
 
 
+# --- Vector paths -----------------------------------------------------------
+
+func is_vector() -> bool:
+	return type == TYPE_VECTOR
+
+
+## Vertices in document coordinates.
+func get_path_world_points() -> PackedVector2Array:
+	var out := PackedVector2Array()
+	for p in path_points:
+		out.append(p + position)
+	return out
+
+
+## The flattened curve in document coordinates.
+func get_path_polyline() -> PackedVector2Array:
+	return PathGeometry.flatten(get_path_world_points(), path_in, path_out, path_closed)
+
+
+## Properties for a vector layer whose vertices are given in document
+## coordinates. Works out the position and size from the curve bounds and
+## stores vertices relative to it. Use with DesignDocument.set_node_props().
+static func path_props(world_points: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool) -> Dictionary:
+	var b := PathGeometry.bounds(world_points, ins, outs, closed)
+	var local := []
+	for i in world_points.size():
+		var p := world_points[i] - b.position
+		var h_in: Vector2 = ins[i] if i < ins.size() else Vector2.ZERO
+		var h_out: Vector2 = outs[i] if i < outs.size() else Vector2.ZERO
+		local.append([p.x, p.y, h_in.x, h_in.y, h_out.x, h_out.y])
+	return {
+		"x": b.position.x,
+		"y": b.position.y,
+		"width": b.size.x,
+		"height": b.size.y,
+		"points": local,
+		"closed": closed,
+	}
+
+
+## Like path_props(), for new vertices of this layer given in its unrotated
+## frame as it was when `ref_rect` was its box. For a rotated or flipped
+## layer the box moves so that vertices that did not change stay where they
+## are drawn, even though the box (and so its pivot) changed.
+func path_props_keep(world_points: PackedVector2Array, ins: PackedVector2Array, outs: PackedVector2Array, closed: bool, ref_rect := Rect2()) -> Dictionary:
+	var props := path_props(world_points, ins, outs, closed)
+	if not is_transformed():
+		return props
+	if ref_rect == Rect2():
+		ref_rect = get_rect()
+	var linear := get_transform()
+	linear.origin = Vector2.ZERO
+	var shift: Vector2 = Rect2(props["x"], props["y"], props["width"], props["height"]).get_center() - ref_rect.get_center()
+	var d := linear * shift - shift
+	props["x"] += d.x
+	props["y"] += d.y
+	return props
+
+
+## Converts a document point to this layer's unrotated frame.
+func to_local_frame(p: Vector2) -> Vector2:
+	return get_transform().affine_inverse() * p if is_transformed() else p
+
+
+func _path_to_array() -> Array:
+	var out := []
+	for i in path_points.size():
+		var p := path_points[i]
+		out.append([p.x, p.y, path_in[i].x, path_in[i].y, path_out[i].x, path_out[i].y])
+	return out
+
+
+func _path_from_array(raw: Variant) -> void:
+	path_points = PackedVector2Array()
+	path_in = PackedVector2Array()
+	path_out = PackedVector2Array()
+	if not (raw is Array):
+		return
+	for item in raw:
+		if not (item is Array) or item.size() < 2:
+			continue
+		var v := []
+		for k in 6:
+			v.append(float(item[k]) if k < item.size() else 0.0)
+		path_points.append(Vector2(v[0], v[1]))
+		path_in.append(Vector2(v[2], v[3]))
+		path_out.append(Vector2(v[4], v[5]))
+
+
+## Scales the path when the layer was resized without new points. An axis
+## with no extent cannot be scaled, so it stays flat.
+func _scale_path(old_size: Vector2) -> void:
+	var factor := Vector2(
+		size.x / old_size.x if old_size.x > 0.0 else 1.0,
+		size.y / old_size.y if old_size.y > 0.0 else 1.0)
+	if old_size.x <= 0.0:
+		size.x = 0.0
+	if old_size.y <= 0.0:
+		size.y = 0.0
+	for i in path_points.size():
+		path_points[i] *= factor
+		path_in[i] *= factor
+		path_out[i] *= factor
 func get_center() -> Vector2:
 	return position + size * 0.5
 
@@ -236,6 +359,8 @@ func get_local_outline() -> PackedVector2Array:
 	var pts := PackedVector2Array()
 	var b := get_rect()
 	match type:
+		TYPE_VECTOR:
+			return get_path_polyline()
 		TYPE_LINE:
 			pts.append(position)
 			pts.append(get_end())
@@ -275,6 +400,19 @@ func hit_test(point: Vector2, tolerance: float) -> bool:
 	if is_transformed():
 		point = get_transform().affine_inverse() * point
 	match type:
+		TYPE_VECTOR:
+			if not get_rect().grow(tolerance + stroke_width * 0.5).has_point(point):
+				return false
+			var pts := get_path_polyline()
+			if pts.size() == 1:
+				return pts[0].distance_to(point) <= tolerance
+			var reach := tolerance + maxf(stroke_width * 0.5, 0.0)
+			var count := pts.size() if path_closed else pts.size() - 1
+			for i in count:
+				var q := Geometry2D.get_closest_point_to_segment(point, pts[i], pts[(i + 1) % pts.size()])
+				if q.distance_to(point) <= reach:
+					return true
+			return fill.a > 0.0 and pts.size() > 2 and Geometry2D.is_point_in_polygon(point, pts)
 		TYPE_LINE:
 			var closest := Geometry2D.get_closest_point_to_segment(point, position, get_end())
 			return closest.distance_to(point) <= tolerance + stroke_width * 0.5
@@ -389,6 +527,9 @@ func to_dict() -> Dictionary:
 		"clip_content": clip_content,
 		"effects": DesignEffect.copy_list(effects),
 	}
+	if type == TYPE_VECTOR:
+		d["points"] = _path_to_array()
+		d["closed"] = path_closed
 	if type == TYPE_TEXT:
 		d.merge({
 			"text": text,
@@ -409,6 +550,7 @@ func to_dict() -> Dictionary:
 
 ## Applies any subset of the keys produced by to_dict().
 func apply_dict(data: Dictionary, include_id := true) -> void:
+	var old_size := size
 	if include_id and data.has("id"):
 		id = str(data["id"])
 	if data.has("type"):
@@ -437,6 +579,8 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		visible = bool(data["visible"])
 	if data.has("locked"):
 		locked = bool(data["locked"])
+	if data.has("closed"):
+		path_closed = bool(data["closed"])
 	if data.has("text"):
 		text = str(data["text"])
 	if data.has("font_family"):
@@ -479,6 +623,11 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		flip_y = false
 	if type != TYPE_LINE:
 		size = size.max(Vector2.ZERO)
+	if type == TYPE_VECTOR:
+		if data.has("points"):
+			_path_from_array(data["points"])
+		elif size != old_size:
+			_scale_path(old_size)
 	if type == TYPE_TEXT:
 		if auto_name and data.has("text"):
 			name = name_for_text(text)

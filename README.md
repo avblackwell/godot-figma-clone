@@ -17,6 +17,8 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 
 - **Infinite canvas** with scroll to pan, Ctrl/Cmd+scroll or pinch to zoom around the pointer, Space-drag, middle-drag or the Hand tool to pan, and a pixel grid from 800% zoom.
 - **Shapes:** rectangles (with corner radius), ellipses and lines. Drag to draw, click to place a default size, Shift to constrain, Alt to draw from the centre. The tool returns to Move after drawing.
+- **Pen and pencil:** the pen (P) draws bezier paths: click for corner points, drag for curves (Alt moves only the outgoing handle, Shift snaps to 45°), click the first point to close, and Enter or Esc to finish; Backspace removes the last point while drawing. The pencil (Shift+P) draws freehand and smooths the stroke into a bezier path.
+- **Point editing:** Enter or double-click a vector layer to edit its points. Click, Shift-click or drag a marquee to select points; drag points, segments or handles (handles stay mirrored unless you hold Alt); Ctrl/Cmd-drag a point to bend out handles; double-click a point to switch corner and smooth; double-click a segment to add a point; arrow keys nudge; Delete removes points. With the pen active, click a segment to add a point or an open end to keep drawing. Enter or Esc stops editing.
 - **Frames:** draw with the Frame tool (F or A); a frame drawn around layers takes them in, and shapes drawn inside a frame go into it. Frames clip their contents (toggle **Clip content** in the design panel), show their name above the canvas (click or drag it to grab the frame), and can nest. Dragging a layer onto a frame moves it in; dragging it off moves it out. Resizing a frame keeps its children's size and their offset from its top-left corner.
 - **Groups:** Ctrl+G groups the selection, Ctrl+Alt+G wraps it in a frame, Ctrl+Shift+G ungroups (or removes a frame, keeping its contents). A group always fits its children, scales them when resized, and disappears when its last child leaves.
 - **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label. A click picks a whole group or nested frame, while top-level frames let clicks through to their children. Double-click goes one level in, Ctrl-click picks the innermost layer, Enter selects children, Shift+Enter or Esc selects the parent, and a marquee started inside a top-level frame selects within it.
@@ -40,6 +42,8 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Move / Hand tool | V / H |
 | Frame | F or A |
 | Rectangle / Ellipse / Line | R / O / L |
+| Pen / Pencil | P / Shift + P |
+| Edit points / stop editing | Enter / Enter or Esc |
 | Text tool / edit selected text | T / Enter |
 | Bold / Italic | Ctrl + B / Ctrl + I |
 | Font size up / down | Ctrl + Shift + . / Ctrl + Shift + , |
@@ -71,11 +75,12 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 
 ```
 scripts/model/      DesignNode (a layer), DesignPage (one page's layer tree), DesignDocument
-                    (pages, file format), TextLayout (line wrapping, carets), FontLibrary (fonts)
+                    (pages, file format), TextLayout (line wrapping, carets), FontLibrary (fonts),
+                    PathGeometry (bezier math)
 scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state;
                     TextEditSession: editing a text layer on the canvas
 assets/fonts/       Inter, bundled under the SIL Open Font License
-scripts/ui/         CanvasView, PagesPanel, LayersPanel, PropertiesPanel, EffectsSection, NumberField, theme and icons
+scripts/ui/         CanvasView, PathTools (pen, pencil, point editing), PagesPanel, LayersPanel, PropertiesPanel, EffectsSection, NumberField, theme and icons
 scripts/ui/effects_renderer.gd  Draws shadows and blurs through SubViewport shader passes
 shaders/            The effect passes (spread, Gaussian blur, composite)
 scripts/main.gd     Window layout, menus, shortcuts, dialogs
@@ -97,4 +102,4 @@ The same commands run in GitHub Actions on every pull request.
 
 ## Not built yet
 
-Auto layout and constraints, vector path editing and boolean operations, mixed styles inside one text layer, text decoration and case, images, components, export, and real-time collaboration.
+Auto layout and constraints, boolean operations, mixed styles inside one text layer, text decoration and case, images, components, export, and real-time collaboration.
