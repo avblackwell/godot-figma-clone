@@ -77,6 +77,7 @@ func _run() -> void:
 	_current = "components UI"
 	print("• components UI")
 	await load("res://tests/component_tests.gd").new(self).run_ui()
+	await load("res://tests/paint_tests.gd").new(self).run()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
 
@@ -1112,6 +1113,9 @@ func _test_image_store() -> void:
 	check(not doc2.nodes[0].has_image_fill(), "old layers have solid fills")
 	check(doc2.images.is_empty(), "opening a file replaces the image store")
 	var bad := _rect(0, 0, 1, 1).to_dict()
+	# A layer as saved before paint stacks: one image fill on the layer.
+	bad.erase("fills")
+	bad["fill_image"] = "abc"
 	bad["image_mode"] = "stretch"
 	bad["image_rotation"] = 100
 	var parsed := DesignNode.from_dict(bad)
@@ -1618,7 +1622,7 @@ func _test_ui() -> void:
 	x.text = "10*2+5"
 	x._commit_text()
 	check_eq(rect.position.x, 25.0, "fields accept expressions")
-	props._on_paint_toggle("stroke")
+	props._stroke_section.add_paint()
 	check(rect.stroke.a > 0.0, "adding a stroke")
 
 	# Save and reopen through the app state.
@@ -1712,17 +1716,17 @@ func _test_ui() -> void:
 	# Design panel: scale modes from the fill popover.
 	state.set_selection([rect.id])
 	await process_frame
-	check(props._fill_image_label.visible, "fill row shows Image")
-	props._open_fill_popover()
-	check_eq(props._fill_popover.get_kind(), PaintPopover.KIND_IMAGE, "popover opens on the image page")
+	check_eq(props._fill_section._row_controls[0].kind.text, "Image", "fill row shows Image")
+	props._fill_section.picker_requested.emit(props._fill_section, rect.image_paint_index(), Vector2(800, 100))
+	check(props._picker._image_page.visible, "picker opens on the image page")
 	props._on_image_mode_selected(ImagePaint.MODE_FIT)
 	check_eq(rect.image_mode, ImagePaint.MODE_FIT, "mode changed to fit")
 	props._on_image_rotate()
 	check_eq(rect.image_rotation, 90, "image rotated")
-	props._fill_popover.hide()
+	props._picker.hide()
 	_key(main, KEY_Z, true)
 	check_eq(rect.image_rotation, 0, "rotation undone")
-	props._on_paint_toggle("fill")
+	props._fill_section.remove_paint(rect.image_paint_index())
 	check(not rect.has_fill(), "removing the fill clears the image")
 	_key(main, KEY_Z, true)
 	check(rect.has_image_fill(), "fill removal undone")
@@ -2629,15 +2633,16 @@ func _test_rich_text_ui() -> void:
 	check_eq(t.text_style_values("text_decoration", 0, 5), ["underline"], "Ctrl+U underlines the selection")
 	_key(main, KEY_B, true)
 	check_eq(t.text_style_values("font_weight", 0, 5), [700], "Ctrl+B bolds the selection")
-	props._fill_hex.text = "FF0000"
-	props._on_hex_committed(props._fill_hex, "fill")
+	var fill_row: PaintSection.PaintRow = props._fill_section._row_controls[0]
+	fill_row.hex.text = "FF0000"
+	fill_row._commit_hex()
 	check_eq(t.text_style_values("fill", 0, 5), ["ff0000ff"], "fill colour for the selection")
 	check_eq(t.fill, Color.BLACK, "layer fill unchanged")
 	canvas.text_session.select_range(3, 8)
 	await process_frame
 	check(fs.text.to_lower().contains("mixed"), "mixed sizes show Mixed (%s)" % fs.text)
 	check_eq(props._style_button.text, "Mixed", "mixed styles show Mixed")
-	check_eq(props._fill_hex.text, "Mixed", "mixed colours show Mixed")
+	check_eq(props._fill_section._row_controls[0].hex.text, "Mixed", "mixed colours show Mixed")
 	_canvas_key(canvas, KEY_ESCAPE)
 	check(not canvas.is_editing_text(), "editing ended")
 
@@ -2926,9 +2931,13 @@ func _test_export_render() -> void:
 	check_eq(_render_png(doc, r, "2x").get_size(), Vector2i(80, 60), "2x PNG size")
 	check_eq(_render_png(doc, r, "20w").get_size(), Vector2i(20, 15), "width-constrained PNG size")
 
-	# Strokes are centred, so they grow the exported area.
+	# Inside strokes stay in the shape; centred ones grow the exported area.
 	r.stroke = Color("#0000ff")
 	r.stroke_width = 4
+	check_eq(DesignExporter.layer_target(doc, r)["bounds"], Rect2(10, 20, 40, 30), "inside stroke keeps the bounds")
+	r.stroke_align = Paint.STROKE_OUTSIDE
+	check_eq(DesignExporter.layer_target(doc, r)["bounds"], Rect2(6, 16, 48, 38), "outside stroke grows the bounds by its weight")
+	r.stroke_align = Paint.STROKE_CENTER
 	check_eq(DesignExporter.layer_target(doc, r)["bounds"], Rect2(8, 18, 44, 34), "stroke grows the bounds")
 	img = _render_png(doc, r)
 	check_eq(img.get_size(), Vector2i(44, 34), "stroked PNG size")
@@ -3035,7 +3044,7 @@ func _test_export_layer_types() -> void:
 	vec.apply_dict(DesignNode.path_props(PackedVector2Array([Vector2(0, 0), Vector2(40, 0)]), PackedVector2Array([Vector2.ZERO, Vector2(-10, 20)]), PackedVector2Array([Vector2(10, 20), Vector2.ZERO]), false))
 	var vdoc := _export_doc([vec])
 	var vsvg := _render_svg(vdoc, vec)
-	check(vsvg.contains(" C") and vsvg.contains('stroke-linecap="round"'), "SVG path has the curve (%s)" % vsvg)
+	check(vsvg.contains(" C") and vsvg.contains('stroke-width="4"'), "SVG path has the curve (%s)" % vsvg)
 	check(_dark_pixels(_render_png(vdoc, vec)) > 20, "vector stroke rasterizes")
 
 	# Text goes out as outlines.

@@ -101,6 +101,38 @@ static func draw(ci: CanvasItem, icon: String, rect: Rect2, color: Color) -> voi
 			ci.draw_line(p.call(3.5, 8), p.call(12.5, 8), color, w, true)
 		"minus":
 			ci.draw_line(p.call(3.5, 8), p.call(12.5, 8), color, w, true)
+		"blend":
+			# A drop, half filled.
+			var drop := PackedVector2Array()
+			for i in 25:
+				var a := PI * 0.75 + (PI * 1.5) * i / 24.0
+				drop.append(p.call(8, 9.5) + Vector2(cos(a), sin(a)) * 4.2 * s)
+			drop.insert(0, p.call(8, 2.5))
+			drop.append(p.call(8, 2.5))
+			ci.draw_polyline(drop, color, w, true)
+			var half := PackedVector2Array([p.call(8, 9.5)])
+			for i in 13:
+				var a := PI * 0.75 + (PI * 0.75) * i / 12.0
+				half.append(p.call(8, 9.5) + Vector2(cos(a), sin(a)) * 4.2 * s)
+			ci.draw_colored_polygon(half, color)
+		"paint_solid":
+			ci.draw_rect(Rect2(p.call(3, 3), Vector2(10, 10) * s), color)
+		"paint_gradient":
+			_stroke_rect(ci, Rect2(p.call(3, 3), Vector2(10, 10) * s), color, w)
+			for i in 4:
+				ci.draw_rect(Rect2(p.call(3, 3 + i * 2.5), Vector2(10, 2.5) * s), Color(color, 0.85 - i * 0.25))
+		"flip":
+			ci.draw_line(p.call(2.5, 6), p.call(13.5, 6), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(11, 3.5), p.call(13.5, 6), p.call(11, 8.5)]), color, w, true)
+			ci.draw_line(p.call(2.5, 10.5), p.call(13.5, 10.5), color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(5, 8), p.call(2.5, 10.5), p.call(5, 13)]), color, w, true)
+		"rotate":
+			ci.draw_arc(p.call(8, 8.5), 4.8 * s, -PI * 0.35, PI * 1.35, 24, color, w, true)
+			ci.draw_polyline(PackedVector2Array([p.call(9.6, 2.3), p.call(12.3, 4.3), p.call(10.2, 6.8)]), color, w, true)
+		"grip":
+			for gx in [6.0, 10.0]:
+				for gy in [4.5, 8.0, 11.5]:
+					ci.draw_circle(p.call(gx, gy), 1.0 * s, color)
 		"eye", "eye_off":
 			var upper := PackedVector2Array()
 			var lower := PackedVector2Array()

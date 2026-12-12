@@ -28,16 +28,6 @@ func _draw() -> void:
 	for node in document.nodes:
 		if node.is_group() or not document.is_effectively_visible(node):
 			continue
-		var c := Color(node.fill, node.fill.a * node.opacity)
-		if node.type == DesignNode.TYPE_LINE:
-			draw_line(node.position, node.get_end(), Color(node.stroke, node.stroke.a * node.opacity), maxf(node.stroke_width, 1.0 / scale_factor), true)
-			continue
-		var pts := node.get_outline()
-		if pts.size() >= 3 and node.get_bounds().has_area():
-			if c.a > 0.0:
-				draw_colored_polygon(pts, c)
-			if node.stroke.a > 0.0 and node.stroke_width > 0.0:
-				var closed := pts.duplicate()
-				closed.append(pts[0])
-				draw_polyline(closed, Color(node.stroke, node.stroke.a * node.opacity), maxf(node.stroke_width, 1.0 / scale_factor), true)
+		# Blend modes and frame clipping are left out at thumbnail size.
+		PaintRenderer.draw_node(self, node, scale_factor, document)
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)

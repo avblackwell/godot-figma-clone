@@ -219,7 +219,7 @@ func _test_overrides() -> void:
 	var label_copy := _copy_in(s, inst, label)
 
 	s.set_props([bg_copy.id], {"fill": Color.YELLOW.to_html(true)}, "Fill")
-	check_eq(bg_copy.overrides, ["fill"], "fill override recorded")
+	check_eq(bg_copy.overrides, ["fills"], "fill override recorded")
 	check(s.has_overrides(inst.id), "instance reports overrides")
 	s.set_props([bg.id], {"fill": Color.GREEN.to_html(true), "stroke": Color.BLACK.to_html(true)}, "Paint")
 	check_eq(bg_copy.fill, Color.YELLOW, "overridden fill kept when the main changes")
@@ -228,7 +228,7 @@ func _test_overrides() -> void:
 	s.set_props([bg_copy.id], {"fill": Color.GREEN.to_html(true)}, "Fill")
 	check(bg_copy.overrides.is_empty(), "matching the main clears the override")
 	s.undo_redo.undo()
-	check_eq(bg_copy.overrides, ["fill"], "undo brings the override back")
+	check_eq(bg_copy.overrides, ["fills"], "undo brings the override back")
 	check_eq(bg_copy.fill, Color.YELLOW, "and its value")
 
 	# Text and visibility overrides.

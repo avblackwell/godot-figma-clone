@@ -43,7 +43,6 @@ extends RefCounted
 ## need nothing special. Children of ordinary frames carry constraints
 ## (`constraint_h`, `constraint_v`) that say how they follow the frame when it
 ## is resized.
-
 ##
 ## Components and instances are frames with a `component_role`. A main
 ## component is an ordinary frame that instances copy. An instance points at
@@ -52,10 +51,15 @@ extends RefCounted
 ## keeps instances in step with their main component; the property keys an
 ## instance layer changed itself are listed in `overrides` and survive syncs.
 ##
-## A layer's fill is either a solid colour or an image. With an image fill,
-## `fill_image` holds the image's hash in the document's image store and the
-## alpha of `fill` is the image's opacity (its colour is kept for switching
-## back to solid).
+## Paint lives in two stacks, `fills` and `strokes` (see Paint), painted
+## bottom to top: solid colours, gradients and images (fills only; the image
+## bytes live in the document's image store under the paint's hash).
+## `fill` and `stroke` are shorthands for a single colour: reading gives the
+## top visible paint's colour (white for an image) with its opacity as alpha,
+## writing replaces the stack with one solid paint (or empties it for a
+## transparent colour). `fill_image` and the `image_*` properties read and
+## write the top image paint in `fills`. Files from before the stacks existed
+## only have those single-paint keys, and apply_dict() still reads them.
 
 const TYPE_RECT := "rect"
 const TYPE_ELLIPSE := "ellipse"
@@ -152,15 +156,62 @@ var name: String = ""
 var position := Vector2.ZERO
 var size := Vector2(100, 100)
 var corner_radius := 0.0
-var fill := DEFAULT_FILL
-var stroke := Color(0, 0, 0, 0)
+var fills: Array = [Paint.solid(DEFAULT_FILL)]
+var strokes: Array = []
 var stroke_width := 1.0
-var fill_image := ""
-var image_mode := ImagePaint.MODE_FILL
-var image_rotation := 0
-var image_scale := 1.0
+var stroke_align := Paint.STROKE_INSIDE
+var blend_mode := Paint.BLEND_NORMAL
+var fill: Color:
+	get:
+		return _top_color(fills)
+	set(v):
+		fills = _set_top_color(fills, v)
+var stroke: Color:
+	get:
+		return _top_color(strokes)
+	set(v):
+		strokes = _set_top_color(strokes, v)
+## Hash of the top image fill, or "". Setting "" removes that image fill;
+## setting a hash changes it, or adds an image fill on top.
+var fill_image: String:
+	get:
+		var i := image_paint_index()
+		return str(fills[i]["image"]) if i >= 0 else ""
+	set(v):
+		var i := image_paint_index()
+		if v == "":
+			if i >= 0:
+				fills = fills.duplicate()
+				fills.remove_at(i)
+		elif i >= 0:
+			_set_image_key("image", v)
+		else:
+			fills = fills + [Paint.image(v)]
+var image_mode: String:
+	get:
+		var i := image_paint_index()
+		return str(fills[i]["mode"]) if i >= 0 else ImagePaint.MODE_FILL
+	set(v):
+		_set_image_key("mode", v if ImagePaint.MODES.has(v) else ImagePaint.MODE_FILL)
+var image_rotation: int:
+	get:
+		var i := image_paint_index()
+		return int(fills[i]["rotation"]) if i >= 0 else 0
+	set(v):
+		_set_image_key("rotation", posmod(snappedi(v, 90), 360))
+var image_scale: float:
+	get:
+		var i := image_paint_index()
+		return float(fills[i]["scale"]) if i >= 0 else 1.0
+	set(v):
+		_set_image_key("scale", maxf(ImagePaint.MIN_TILE_SCALE, v))
 ## Visible part of the image in crop mode, in image units (0..1).
-var image_crop := Rect2(0, 0, 1, 1)
+var image_crop: Rect2:
+	get:
+		var i := image_paint_index()
+		return Paint.get_crop(fills[i]) if i >= 0 else Rect2(0, 0, 1, 1)
+	set(v):
+		_set_image_key("crop", [v.position.x, v.position.y, v.size.x, v.size.y])
 ## Polygons: number of corners. Stars: number of points.
 var point_count := DEFAULT_POLYGON_POINTS
 ## Stars: inner radius as a fraction of the outer radius (0..1).
@@ -267,6 +318,7 @@ static func create(node_type: String) -> DesignNode:
 		node.fill = Color(0, 0, 0, 0)
 		node.stroke = Color.BLACK
 		node.stroke_width = 1.0
+		node.stroke_align = Paint.STROKE_CENTER
 		node.size = Vector2(100, 0)
 	elif node_type == TYPE_STAR:
 		node.point_count = DEFAULT_STAR_POINTS
@@ -274,6 +326,7 @@ static func create(node_type: String) -> DesignNode:
 		node.fill = Color(0, 0, 0, 0)
 		node.stroke = Color.BLACK
 		node.stroke_width = 1.0
+		node.stroke_align = Paint.STROKE_CENTER
 		node.size = Vector2.ZERO
 	elif node_type == TYPE_TEXT:
 		node.fill = DEFAULT_TEXT_COLOR
@@ -281,9 +334,53 @@ static func create(node_type: String) -> DesignNode:
 		node.name = "Text"
 	elif node_type == TYPE_FRAME:
 		node.fill = DEFAULT_FRAME_FILL
+		node.blend_mode = Paint.BLEND_PASS_THROUGH
 	elif node_type == TYPE_GROUP:
 		node.fill = Color(0, 0, 0, 0)
+		node.blend_mode = Paint.BLEND_PASS_THROUGH
 	return node
+
+
+static func _top_color(stack: Array) -> Color:
+	for i in range(stack.size() - 1, -1, -1):
+		var p: Dictionary = stack[i]
+		if Paint.is_visible(p):
+			var c := Paint.first_color(p)
+			c.a *= float(p.get("opacity", 1.0))
+			return c
+	return Color(0, 0, 0, 0)
+
+
+static func _set_top_color(stack: Array, c: Color) -> Array:
+	if c.a <= 0.0:
+		return []
+	if stack.size() == 1 and stack[0].get("type") == Paint.SOLID:
+		var p: Dictionary = stack[0].duplicate()
+		p["color"] = c.to_html(false)
+		p["opacity"] = c.a
+		return [p]
+	return [Paint.solid(c)]
+
+
+## Index of the top image paint in `fills`, or -1.
+func image_paint_index() -> int:
+	for i in range(fills.size() - 1, -1, -1):
+		if Paint.is_image(fills[i]):
+			return i
+	return -1
+
+
+func _set_image_key(key: String, value: Variant) -> void:
+	var i := image_paint_index()
+	if i < 0:
+		return
+	fills = fills.duplicate()
+	fills[i] = fills[i].duplicate()
+	fills[i][key] = value
+
+
+func has_visible_stroke() -> bool:
+	return stroke_width > 0.0 and strokes.any(func(p): return Paint.is_visible(p) and float(p["opacity"]) > 0.0)
 
 
 ## A line with a line-arrow end cap, as the Arrow tool draws it.
@@ -412,6 +509,16 @@ func is_instance() -> bool:
 ## True when `key` may differ from the main component on this layer. An
 ## instance's own position and transform are always its own (not overrides);
 ## its size is an override.
+## The to_dict() key a property is stored under: the single-paint
+## shorthands live in the "fills" and "strokes" stacks.
+static func stored_key(key: String) -> String:
+	if key == "fill" or key == "fill_image" or key.begins_with("image_"):
+		return "fills"
+	if key == "stroke":
+		return "strokes"
+	return key
+
+
 func is_overridable(key: String) -> bool:
 	if is_instance() and source_id == "" and (key == "width" or key == "height"):
 		return true
@@ -419,11 +526,11 @@ func is_overridable(key: String) -> bool:
 
 
 func has_fill() -> bool:
-	return type != TYPE_LINE and (fill_image != "" or fill.a > 0.0)
+	return type != TYPE_LINE and fills.any(func(p): return Paint.is_visible(p) and float(p["opacity"]) > 0.0)
 
 
 func has_image_fill() -> bool:
-	return accepts_image_fill() and fill_image != ""
+	return accepts_image_fill() and fills.any(func(p): return Paint.is_image(p) and Paint.is_visible(p) and str(p["image"]) != "")
 
 
 ## Text and lines have no area for an image (groups have no fill at all).
@@ -848,14 +955,11 @@ func to_dict() -> Dictionary:
 		"width": size.x,
 		"height": size.y,
 		"corner_radius": corner_radius,
-		"fill": fill.to_html(true),
-		"fill_image": fill_image,
-		"image_mode": image_mode,
-		"image_rotation": image_rotation,
-		"image_scale": image_scale,
-		"image_crop": [image_crop.position.x, image_crop.position.y, image_crop.size.x, image_crop.size.y],
-		"stroke": stroke.to_html(true),
+		"fills": fills.duplicate(true),
+		"strokes": strokes.duplicate(true),
 		"stroke_width": stroke_width,
+		"stroke_align": stroke_align,
+		"blend_mode": blend_mode,
 		"point_count": point_count,
 		"star_ratio": star_ratio,
 		"start_cap": start_cap,
@@ -939,23 +1043,20 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		size.y = float(data["height"])
 	if data.has("corner_radius"):
 		corner_radius = maxf(0.0, float(data["corner_radius"]))
-	if data.has("fill"):
-		fill = parse_color(data["fill"], fill)
-	if data.has("fill_image"):
-		fill_image = str(data["fill_image"]) if data["fill_image"] != null else ""
-	if data.has("image_mode"):
-		var mode := str(data["image_mode"])
-		image_mode = mode if ImagePaint.MODES.has(mode) else ImagePaint.MODE_FILL
-	if data.has("image_rotation"):
-		image_rotation = posmod(snappedi(int(data["image_rotation"]), 90), 360)
-	if data.has("image_scale"):
-		image_scale = maxf(ImagePaint.MIN_TILE_SCALE, float(data["image_scale"]))
-	if data.has("image_crop"):
-		image_crop = _parse_crop(data["image_crop"])
-	if data.has("stroke"):
+	if data.has("fills"):
+		fills = Paint.normalize_list(data["fills"])
+	else:
+		_apply_single_fill(data)
+	if data.has("strokes"):
+		strokes = Paint.normalize_list(data["strokes"])
+	elif data.has("stroke"):
 		stroke = parse_color(data["stroke"], stroke)
 	if data.has("stroke_width"):
 		stroke_width = maxf(0.0, float(data["stroke_width"]))
+	if data.has("stroke_align"):
+		stroke_align = Paint.normalize_stroke_align(data["stroke_align"])
+	if data.has("blend_mode"):
+		blend_mode = Paint.normalize_blend(data["blend_mode"], true)
 	if data.has("point_count"):
 		point_count = clampi(int(data["point_count"]), MIN_POINTS, MAX_POINTS)
 	if data.has("star_ratio"):
@@ -1259,6 +1360,9 @@ static func from_dict(data: Dictionary) -> DesignNode:
 	if not TYPES.has(node_type):
 		return null
 	var node := DesignNode.create(node_type)
+	if not data.has("stroke_align"):
+		# Files from before stroke position drew every stroke centred.
+		node.stroke_align = Paint.STROKE_CENTER
 	node.apply_dict(data)
 	if node.id == "":
 		node.id = generate_id()
@@ -1269,6 +1373,33 @@ func clone_with_new_id() -> DesignNode:
 	var copy := DesignNode.from_dict(to_dict())
 	copy.id = generate_id()
 	return copy
+
+
+## Reads the single-paint keys of files from before paint stacks: "fill"
+## (a colour) and "fill_image" with its "image_*" settings, where the fill
+## colour's alpha was the image's opacity.
+func _apply_single_fill(data: Dictionary) -> void:
+	if not (data.has("fill") or data.has("fill_image")):
+		for key in ["image_mode", "image_rotation", "image_scale", "image_crop"]:
+			if data.has(key):
+				var setting: Variant = data[key]
+				match key:
+					"image_mode": image_mode = str(setting)
+					"image_rotation": image_rotation = int(setting)
+					"image_scale": image_scale = float(setting)
+					"image_crop": image_crop = _parse_crop(setting)
+		return
+	var color := parse_color(data.get("fill", fill.to_html(true)), fill)
+	var hash := str(data.get("fill_image", "")) if data.get("fill_image") != null else ""
+	if hash == "":
+		fill = color
+		return
+	var paint := Paint.image(hash, str(data.get("image_mode", ImagePaint.MODE_FILL)), color.a)
+	paint["rotation"] = int(data.get("image_rotation", 0))
+	paint["scale"] = float(data.get("image_scale", 1.0))
+	var crop := _parse_crop(data.get("image_crop", null))
+	paint["crop"] = [crop.position.x, crop.position.y, crop.size.x, crop.size.y]
+	fills = [Paint.normalize(paint)]
 
 
 static func _parse_crop(value: Variant) -> Rect2:

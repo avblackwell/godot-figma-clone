@@ -10,12 +10,14 @@ extends VBoxContainer
 ## corner ended up and W/H its unrotated size. Number fields scrub live and
 ## commit one undo step. Moving, resizing or rotating a frame or group carries
 ## its children along (see AppState.transform_subtrees).
-## The fill swatch opens a PaintPopover for solid colours and image fills.
+## Fill and Stroke are PaintSections; their swatches open the one
+## PaintPicker this panel owns (solid, gradient and image paints), and the
+## canvas shows the open gradient's handles through AppState.paint_focus.
 ##
-## Typography and the fill of text follow the characters they act on: while
-## a text layer is edited on the canvas they show and change the selected
-## characters (or what the caret will type next); otherwise they act on whole
-## layers, and a property whose characters differ shows as Mixed.
+## Typography and the fill colour of text follow the characters they act on:
+## while a text layer is edited on the canvas they show and change the
+## selected characters (or what the caret will type next); otherwise they act
+## on whole layers, and a property whose characters differ shows as Mixed.
 
 ## Asks the canvas to start cropping a layer's image fill.
 signal crop_requested(id: String)
@@ -45,18 +47,15 @@ var _end_cap: OptionButton
 var _clip_check: CheckBox
 var _auto_layout: AutoLayoutControls
 var _constraints: ConstraintsControls
-var _stroke_section: VBoxContainer
-var _fill_section: VBoxContainer
-var _fill_row: HBoxContainer
-var _fill_swatch: PaintSwatch
-var _fill_popover: PaintPopover
-var _fill_hex: LineEdit
-var _fill_image_label: Label
-var _fill_toggle: ToolbarButton
-var _stroke_rows: VBoxContainer
-var _stroke_swatch: ColorPickerButton
-var _stroke_hex: LineEdit
-var _stroke_toggle: ToolbarButton
+var _fill_section: PaintSection
+var _stroke_section: PaintSection
+var _picker: PaintPicker
+var _picker_merge := false
+## Text layers before a whole-layer text colour scrub (see _on_char_edited).
+var _char_before := {}
+var _blend_button: ToolbarButton
+var _blend_menu: BlendMenu
+var _blend_before := {}
 var _resize_row: Control
 var _typography_box: VBoxContainer
 var _family_button: DropdownField
@@ -75,7 +74,6 @@ var _visibility_button: ToolbarButton
 var _updating := false
 var _refresh_queued := false
 var _scrub_before := {}
-var _color_before := {}
 var _background_before := Color()
 ## The Export section at the bottom of the panel (always shown).
 var export_section: ExportSection
@@ -105,6 +103,7 @@ func setup(p_state: AppState) -> void:
 
 	state.selection_changed.connect(_queue_refresh)
 	state.document.changed.connect(_queue_refresh)
+	state.paint_focus_changed.connect(_on_paint_focus_changed)
 	state.text_edit_changed.connect(_queue_refresh)
 	_refresh()
 
@@ -158,32 +157,6 @@ func _number(key: String, label: String, icon := "", min_value := -1.0e7, suffix
 	f.value_committed.connect(_on_field_committed.bind(key))
 	_fields[key] = f
 	return f
-
-
-func _paint_row(swatch: Button, hex: LineEdit, opacity_key: String, key: String) -> HBoxContainer:
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 6)
-	swatch.custom_minimum_size = Vector2(24, 24)
-	swatch.focus_mode = FOCUS_NONE
-	swatch.flat = true
-	if swatch is ColorPickerButton:
-		swatch.edit_alpha = false
-		swatch.pressed.connect(_on_color_opened)
-		swatch.color_changed.connect(_on_color_live.bind(key))
-		swatch.popup_closed.connect(_on_color_closed.bind(key))
-	row.add_child(swatch)
-	hex.size_flags_horizontal = SIZE_EXPAND_FILL
-	hex.custom_minimum_size = Vector2(0, 26)
-	hex.select_all_on_focus = true
-	hex.text_submitted.connect(func(_t): _on_hex_committed(hex, key); hex.release_focus())
-	hex.focus_exited.connect(func(): _on_hex_committed(hex, key))
-	row.add_child(hex)
-	var opacity := _number(opacity_key, "", "opacity", 0.0, "%")
-	opacity.max_value = 100.0
-	opacity.custom_minimum_size = Vector2(70, 26)
-	opacity.size_flags_horizontal = SIZE_SHRINK_END
-	row.add_child(opacity)
-	return row
 
 
 func _build_page_section() -> void:
@@ -261,7 +234,19 @@ func _build_selection_section() -> void:
 
 	_visibility_button = ToolbarButton.new("eye", "Show/Hide selection", Vector2(24, 24))
 	_visibility_button.pressed.connect(func(): state.toggle_visible_selected())
-	var appearance_box := _section(_selection_section, "Appearance", _visibility_button)
+	_blend_button = ToolbarButton.new("blend", "Blend mode", Vector2(24, 24))
+	_blend_button.soft_active = true
+	_blend_button.pressed.connect(_open_blend_menu)
+	_blend_menu = BlendMenu.new(true)
+	_blend_menu.blend_previewed.connect(_preview_blend)
+	_blend_menu.preview_ended.connect(_end_blend_preview)
+	_blend_menu.blend_chosen.connect(_choose_blend)
+	add_child(_blend_menu)
+	var appearance_buttons := HBoxContainer.new()
+	appearance_buttons.add_theme_constant_override("separation", 0)
+	appearance_buttons.add_child(_blend_button)
+	appearance_buttons.add_child(_visibility_button)
+	var appearance_box := _section(_selection_section, "Appearance", appearance_buttons)
 	var opacity := _number("opacity", "", "opacity", 0.0, "%")
 	opacity.max_value = 100.0
 	_radius_field = _number("corner_radius", "", "radius", 0.0)
@@ -290,39 +275,20 @@ func _build_selection_section() -> void:
 
 	_build_typography_section()
 
-	_fill_toggle = ToolbarButton.new("plus", "Add fill", Vector2(24, 24))
-	_fill_toggle.pressed.connect(_on_paint_toggle.bind("fill"))
-	_fill_section = _section(_selection_section, "Fill", _fill_toggle)
-	_fill_swatch = PaintSwatch.new()
-	_fill_hex = LineEdit.new()
-	_fill_row = _paint_row(_fill_swatch, _fill_hex, "fill_opacity", "fill")
-	_fill_image_label = Label.new()
-	_fill_image_label.text = "Image"
-	_fill_image_label.size_flags_horizontal = SIZE_EXPAND_FILL
-	_fill_image_label.mouse_filter = MOUSE_FILTER_STOP
-	_fill_image_label.gui_input.connect(func(e):
-		if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
-			_open_fill_popover())
-	_fill_row.add_child(_fill_image_label)
-	_fill_row.move_child(_fill_image_label, 1)
-	_fill_section.add_child(_fill_row)
-	_build_fill_popover()
-
-	_stroke_toggle = ToolbarButton.new("plus", "Add stroke", Vector2(24, 24))
-	_stroke_toggle.pressed.connect(_on_paint_toggle.bind("stroke"))
-	var stroke_box := _section(_selection_section, "Stroke", _stroke_toggle)
-	_stroke_section = stroke_box
-	_stroke_rows = VBoxContainer.new()
-	_stroke_rows.add_theme_constant_override("separation", 8)
-	stroke_box.add_child(_stroke_rows)
-	_stroke_swatch = ColorPickerButton.new()
-	_stroke_hex = LineEdit.new()
-	_stroke_rows.add_child(_paint_row(_stroke_swatch, _stroke_hex, "stroke_opacity", "stroke"))
-	var weight := _number("stroke_width", "", "stroke_width", 0.0, "", 0.5)
-	weight.tooltip_text = "Stroke weight"
-	var spacer := Control.new()
-	spacer.size_flags_horizontal = SIZE_EXPAND_FILL
-	_stroke_rows.add_child(_pair(weight, spacer))
+	_fill_section = _paint_section("fills", "Fill")
+	_stroke_section = _paint_section("strokes", "Stroke")
+	_picker = PaintPicker.new()
+	_picker.paint_changed.connect(_on_picker_paint)
+	_picker.stop_focused.connect(_on_picker_stop)
+	_picker.image_mode_selected.connect(_on_image_mode_selected)
+	_picker.image_rotate_requested.connect(_on_image_rotate)
+	_picker.image_scale_committed.connect(_on_image_scale)
+	_picker.image_choose_requested.connect(_choose_fill_image)
+	_picker.image_crop_requested.connect(_on_crop_requested)
+	_picker.visibility_changed.connect(func():
+		if not _picker.visible:
+			state.set_paint_focus({}))
+	add_child(_picker)
 	# Lines: start and end point caps, with a button to swap them.
 	_start_cap = _cap_menu("start_cap", "Start point")
 	_end_cap = _cap_menu("end_cap", "End point")
@@ -333,11 +299,48 @@ func _build_selection_section() -> void:
 	_caps_row.add_child(_start_cap)
 	_caps_row.add_child(swap)
 	_caps_row.add_child(_end_cap)
-	_stroke_rows.add_child(_caps_row)
+	_stroke_section.add_child(_caps_row)
 
 	effects_section = EffectsSection.new()
 	_selection_section.add_child(effects_section)
 	effects_section.setup(state)
+
+
+## A Fill or Stroke section, in a margin with a separator under it like the
+## sections made by _section().
+func _paint_section(key: String, title: String) -> PaintSection:
+	var section := PaintSection.new(state, key, title)
+	var margin := MarginContainer.new()
+	_margins(margin, 16, 8, 12, 10)
+	margin.add_child(section)
+	_selection_section.add_child(margin)
+	_selection_section.add_child(HSeparator.new())
+	section.picker_requested.connect(_open_picker)
+	section.char_edited.connect(_on_char_edited)
+	return section
+
+
+## Changes the colour of text characters with fn (Color -> Color): the
+## edited characters while editing text, otherwise every character of the
+## selected text layers, keeping each range's own value as its start.
+## Picker drags merge into one step.
+func _on_char_edited(fn: Callable, kind: String, merge: bool) -> void:
+	var map := func(c): return fn.call(DesignNode.parse_color(c, Color.BLACK)).to_html(true)
+	var session := _session()
+	if session:
+		session.map_style("fill", map, "scrub" if merge else kind)
+		_queue_refresh()
+		return
+	if _char_before.is_empty():
+		var ids := state.get_selected_nodes().filter(func(n): return not n.locked and n.type == DesignNode.TYPE_TEXT).map(func(n): return n.id)
+		_char_before = state.snapshot(ids)
+	for id in _char_before:
+		state.document.set_node_props(id, _map_data(_char_before[id], "fill", map))
+	if kind == "scrub":
+		return
+	var before := _char_before
+	_char_before = {}
+	state.commit_props("Change fill", before, state.snapshot(before.keys()), true, merge)
 
 
 func _cap_menu(key: String, tooltip: String) -> OptionButton:
@@ -700,7 +703,6 @@ func _refresh() -> void:
 	_auto_layout.refresh(nodes)
 	_constraints.refresh(nodes)
 
-	var has_fill := nodes.any(func(n): return n.has_fill())
 	var lines_only := nodes.all(func(n): return n.type == DesignNode.TYPE_LINE)
 	# Groups have no paint of their own.
 	var groups_only := nodes.all(func(n): return n.is_group())
@@ -708,52 +710,20 @@ func _refresh() -> void:
 	# Text has no stroke yet.
 	var text_only := nodes.all(func(n): return n.type == DesignNode.TYPE_TEXT)
 	_set_section_visible(_stroke_section, not groups_only and not text_only)
-	_fill_row.visible = has_fill
-	_fill_toggle.icon_name = "minus" if has_fill else "plus"
-	_fill_toggle.tooltip_text = "Remove fill" if has_fill else "Add fill"
-	_fill_toggle.queue_redraw()
-	if has_fill:
-		var filled: DesignNode = nodes.filter(func(n): return n.has_fill())[0]
-		var c: Color = filled.fill
-		var is_image := filled.has_image_fill()
-		# Text colours come from its characters (the edited ones while
-		# editing); shapes in the selection add their own.
-		var colors := []
-		for n in nodes:
-			if n.type != DesignNode.TYPE_TEXT and n.has_fill():
-				colors.append(n.fill)
-		if nodes.any(func(n): return n.type == DesignNode.TYPE_TEXT):
-			for v in _char_values("fill"):
-				colors.append(DesignNode.parse_color(v, Color.BLACK))
-		if not is_image and not colors.is_empty():
-			c = colors[0]
-		var same_color := colors.all(func(o: Color): return Color(o, 1.0).is_equal_approx(Color(colors[0], 1.0)))
-		_fill_swatch.color = Color(c, 1.0)
-		_fill_swatch.texture = state.document.get_image_thumbnail(filled.fill_image) if is_image else null
-		_fill_hex.visible = not is_image
-		_fill_image_label.visible = is_image
-		if not _fill_hex.has_focus():
-			_fill_hex.text = _hex(c) if same_color else "Mixed"
-		_set_values("fill_opacity", colors.map(func(o: Color): return o.a * 100.0) if not colors.is_empty() else [c.a * 100.0])
-	if _fill_popover.visible:
-		if has_fill:
-			_sync_fill_popover()
-		else:
-			_fill_popover.hide()
-
-	# Text has no stroke yet.
-	var has_stroke := nodes.any(func(n): return n.stroke.a > 0.0)
-	_stroke_rows.visible = has_stroke
-	_stroke_toggle.icon_name = "minus" if has_stroke else "plus"
-	_stroke_toggle.tooltip_text = "Remove stroke" if has_stroke else "Add stroke"
-	_stroke_toggle.queue_redraw()
-	if has_stroke:
-		var c: Color = nodes.filter(func(n): return n.stroke.a > 0.0)[0].stroke
-		_stroke_swatch.color = Color(c, 1.0)
-		if not _stroke_hex.has_focus():
-			_stroke_hex.text = _hex(c)
-		_set_field("stroke_opacity", nodes, func(n): return n.stroke.a * 100.0)
-		_set_field("stroke_width", nodes, func(n): return n.stroke_width)
+	# Text whose characters have their own colours, or text being edited,
+	# shows and changes the colours of its characters.
+	var char_colors := []
+	if text_only and (_session() or nodes.any(func(n): return n.text_style_values("fill").size() > 1)):
+		char_colors = _char_values("fill").map(func(v): return DesignNode.parse_color(v, Color.BLACK))
+	_fill_section.char_colors = char_colors
+	_fill_section.refresh(nodes.filter(func(n): return n.type != DesignNode.TYPE_LINE and not n.is_group()))
+	_stroke_section.refresh(nodes.filter(func(n): return not n.is_group() and n.type != DesignNode.TYPE_TEXT))
+	var blend: String = first.blend_mode
+	var same_blend := nodes.all(func(n): return n.blend_mode == blend)
+	_blend_button.tooltip_text = "Blend mode: " + (Paint.BLEND_LABELS[blend] if same_blend else "Mixed")
+	_blend_button.active = same_blend and Paint.needs_blending(blend)
+	_blend_button.queue_redraw()
+	_sync_picker()
 	_caps_row.visible = lines_only
 	if lines_only:
 		_set_cap_menu(_start_cap, nodes, "start_cap")
@@ -868,7 +838,7 @@ func _on_scrub_started() -> void:
 
 
 ## Number fields that act on the edited characters while editing text.
-const SESSION_FIELDS := ["font_size", "letter_spacing", "line_height", "fill_opacity"]
+const SESSION_FIELDS := ["font_size", "letter_spacing", "line_height"]
 
 
 ## Applies a character field to the text being edited. False when the
@@ -881,8 +851,6 @@ func _session_field(value: float, key: String, kind: String) -> bool:
 	match key:
 		"line_height":
 			session.apply_style({"line_height": value, "line_height_unit": _line_height_field.unit}, kind)
-		"fill_opacity":
-			session.map_style("fill", func(c): return Color(DesignNode.parse_color(c, Color.BLACK), clampf(value / 100.0, 0.0, 1.0)).to_html(true), kind)
 		_:
 			session.apply_style({key: value}, kind)
 	return true
@@ -957,7 +925,7 @@ func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 		match key:
 			"opacity":
 				d["opacity"] = value / 100.0
-			"corner_radius", "stroke_width":
+			"corner_radius":
 				d[key] = value
 			"point_count":
 				d[key] = clampi(roundi(value), DesignNode.MIN_POINTS, DesignNode.MAX_POINTS)
@@ -972,14 +940,6 @@ func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 			"line_height":
 				if d.get("type") == DesignNode.TYPE_TEXT:
 					d = DesignNode.whole_text_style_data(d, {"line_height": value, "line_height_unit": _line_height_field.unit})
-			"fill_opacity" when d.get("type") == DesignNode.TYPE_TEXT:
-				d.merge(_map_data(d, "fill", func(c): return Color(DesignNode.parse_color(c, Color.BLACK), clampf(value / 100.0, 0.0, 1.0)).to_html(true)), true)
-			"fill_opacity", "stroke_opacity":
-				var paint := "fill" if key == "fill_opacity" else "stroke"
-				var c := DesignNode.parse_color(d[paint], Color.BLACK)
-				if c.a > 0.0 or (paint == "fill" and str(d.get("fill_image", "")) != ""):
-					c.a = clampf(value / 100.0, 0.0, 1.0)
-					d[paint] = c.to_html(true)
 		after[id] = d
 	return after
 
@@ -1072,92 +1032,6 @@ func _on_turn_button(command: String) -> void:
 			state.flip_selected(false)
 
 
-func _on_paint_toggle(key: String) -> void:
-	var nodes := state.get_selected_nodes().filter(func(n): return not n.locked)
-	if nodes.is_empty():
-		return
-	var has_paint := nodes.any(func(n): return n.has_fill() if key == "fill" else n.stroke.a > 0.0)
-	var ids := nodes.map(func(n): return n.id)
-	var props := {}
-	if has_paint:
-		props = {key: Color(0, 0, 0, 0).to_html(true)}
-		if key == "fill":
-			props["fill_image"] = ""
-	else:
-		var color := DesignNode.DEFAULT_FILL if key == "fill" else Color.BLACK
-		if key == "fill" and nodes.all(func(n): return n.type == DesignNode.TYPE_TEXT):
-			color = DesignNode.DEFAULT_TEXT_COLOR
-		props = {key: color.to_html(true)}
-	# Text loses the colours of its ranges along with its fill.
-	var before := state.snapshot(ids)
-	var after := {}
-	for id in before:
-		after[id] = DesignNode.whole_text_style_data(before[id], props) if key == "fill" else _merged(before[id], props)
-	state.commit_props(("Remove " if has_paint else "Add ") + key, before, after)
-
-
-static func _merged(d: Dictionary, props: Dictionary) -> Dictionary:
-	var out := d.duplicate()
-	out.merge(props, true)
-	return out
-
-
-func _on_color_opened() -> void:
-	_color_before = {} if _session() else state.snapshot(state.get_editable_ids())
-
-
-## Colour `color` keeping the opacity of `old` (html), as a fill value.
-static func _recolor(old: Variant, color: Color) -> String:
-	var c := DesignNode.parse_color(old, Color.BLACK)
-	return Color(color, c.a if c.a > 0.0 else 1.0).to_html(true)
-
-
-func _on_color_live(color: Color, key: String) -> void:
-	if key == "fill" and _session():
-		_session().map_style("fill", _recolor.bind(color), "scrub")
-		return
-	for id in _color_before:
-		var d: Dictionary = _color_before[id]
-		if key == "fill" and d.get("type") == DesignNode.TYPE_TEXT:
-			# Every range takes the colour, keeping its own opacity.
-			state.document.set_node_props(id, _map_data(d, "fill", _recolor.bind(color)))
-			continue
-		state.document.set_node_props(id, {key: _recolor(d[key], color)})
-
-
-func _on_color_closed(key: String) -> void:
-	if _color_before.is_empty():
-		return
-	var before := _color_before
-	_color_before = {}
-	state.commit_props("Change " + key, before, state.snapshot(before.keys()), true)
-
-
-func _on_hex_committed(hex: LineEdit, key: String) -> void:
-	if _updating:
-		return
-	var text := hex.text.strip_edges().trim_prefix("#")
-	if not Color.html_is_valid(text):
-		_queue_refresh()
-		return
-	var picked := Color.html(text)
-	if key == "fill" and _session():
-		_session().map_style("fill", _recolor.bind(picked))
-		_queue_refresh()
-		return
-	var before := state.snapshot(state.get_editable_ids())
-	var after := {}
-	for id in before:
-		var d: Dictionary = before[id].duplicate()
-		if key == "fill" and d.get("type") == DesignNode.TYPE_TEXT:
-			d.merge(_map_data(d, "fill", _recolor.bind(picked)), true)
-		else:
-			d[key] = _recolor(d[key], picked)
-		after[id] = d
-	state.commit_props("Change " + key, before, after)
-	_queue_refresh()
-
-
 func _on_background_hex() -> void:
 	if _updating:
 		return
@@ -1167,126 +1041,218 @@ func _on_background_hex() -> void:
 	_queue_refresh()
 
 
-# --- Fill popover -----------------------------------------------------------
+# --- Paint picker -----------------------------------------------------------
 
-func _build_fill_popover() -> void:
-	_fill_popover = PaintPopover.new()
-	add_child(_fill_popover)
-	_fill_swatch.pressed.connect(_open_fill_popover)
-	_fill_popover.color_changed.connect(_on_color_live.bind("fill"))
-	_fill_popover.popup_hide.connect(_on_color_closed.bind("fill"))
-	_fill_popover.type_selected.connect(_on_fill_type_selected)
-	_fill_popover.mode_selected.connect(_on_image_mode_selected)
-	_fill_popover.tile_scale_committed.connect(func(percent):
-		state.set_props(state.get_editable_ids(), {"image_scale": percent / 100.0}, "Change tile scale"))
-	_fill_popover.rotate_requested.connect(_on_image_rotate)
-	_fill_popover.choose_requested.connect(_choose_fill_image)
-	_fill_popover.crop_requested.connect(func():
-		var ids := _image_fill_ids()
-		if ids.size() == 1:
-			_fill_popover.hide()
-			crop_requested.emit(ids[0]))
+func _section_for(key: String) -> PaintSection:
+	return _fill_section if key == "fills" else _stroke_section
 
 
-func _open_fill_popover() -> void:
-	if state.get_editable_ids().is_empty():
+func _open_picker(section: PaintSection, index: int, anchor: Vector2) -> void:
+	var stack := section.get_stack()
+	if index >= stack.size() or state.get_editable_ids().is_empty():
 		return
-	_on_color_opened()
-	_sync_fill_popover()
-	_fill_popover.reset_size()
-	var pos := _fill_swatch.get_screen_position()
-	var popup_size := _fill_popover.get_contents_minimum_size()
-	# Open to the left of the design panel, like a floating inspector.
-	pos.x -= popup_size.x + 24.0
-	pos.y = clampf(pos.y - 40.0, 8.0, maxf(8.0, get_viewport_rect().size.y - popup_size.y - 16.0))
-	_fill_popover.popup(Rect2i(Vector2i(pos), Vector2i.ZERO))
+	_picker_merge = false
+	state.set_paint_focus({"key": section.key, "index": index, "stop": 0})
+	_picker.allow_image = section.key == "fills" and state.get_selected_nodes().all(func(n): return n.accepts_image_fill())
+	_picker.open(stack[index], 0, get_viewport().get_screen_transform() * anchor, _image_info(stack[index]))
 
 
-func _sync_fill_popover() -> void:
-	var nodes := state.get_selected_nodes().filter(func(n): return n.has_fill())
-	if nodes.is_empty():
-		_fill_popover.show_solid(DesignNode.DEFAULT_FILL)
+## The paint the picker edits, or {} if it no longer exists.
+func _focused_paint() -> Dictionary:
+	var f := state.paint_focus
+	if f.is_empty() or state.get_selected_nodes().is_empty():
+		return {}
+	var stack := _section_for(f["key"]).get_stack()
+	return stack[f["index"]] if f["index"] < stack.size() else {}
+
+
+## {"texture", "mixed_mode"} for the image page of the picker.
+func _image_info(paint: Dictionary) -> Dictionary:
+	if not Paint.is_image(paint):
+		return {}
+	var hash := str(paint.get("image", ""))
+	return {"texture": state.document.get_image_thumbnail(hash) if hash != "" else null}
+
+
+func _on_picker_paint(paint: Dictionary) -> void:
+	var f := state.paint_focus
+	if f.is_empty():
 		return
-	var first: DesignNode = nodes[0]
-	if not first.has_image_fill() and _fill_popover.visible and _fill_popover.get_kind() == PaintPopover.KIND_IMAGE:
-		# The Image tab was picked but no image chosen yet: stay on it.
-		_fill_popover.show_image(null, ImagePaint.MODE_FILL, 1.0)
-	elif first.has_image_fill():
-		var mixed := nodes.any(func(n): return n.image_mode != first.image_mode)
-		_fill_popover.show_image(state.document.get_image_thumbnail(first.fill_image), first.image_mode, first.image_scale, mixed)
+	var section := _section_for(f["key"])
+	var old := _focused_paint()
+	# Switching to an image paint needs an image: ask for one first.
+	if Paint.is_image(paint) and str(paint.get("image", "")) == "" and not Paint.is_image(old):
+		var last := ""
+		for node in state.get_selected_nodes():
+			if node.fill_image != "":
+				last = node.fill_image
+		if last != "":
+			paint["image"] = last
+		else:
+			_choose_fill_image()
+			return
+	section.set_paint(f["index"], paint, "Edit " + section.title.to_lower(), _picker_merge and Paint.is_image(paint) == Paint.is_image(old))
+	_picker_merge = true
+
+
+func _on_picker_stop(index: int) -> void:
+	if state.paint_focus.is_empty():
+		return
+	var f := state.paint_focus.duplicate()
+	f["stop"] = index
+	state.set_paint_focus(f)
+
+
+func _on_paint_focus_changed() -> void:
+	if state.paint_focus.is_empty():
+		if _picker.visible:
+			_picker.hide()
 	else:
-		_fill_popover.show_solid(Color(_fill_swatch.color, first.fill.a))
+		_sync_picker()
+
+
+## Keeps an open picker in step with the document (undo, canvas handles).
+func _sync_picker() -> void:
+	if not _picker.visible:
+		return
+	var paint := _focused_paint()
+	if paint.is_empty():
+		_picker.hide()
+		return
+	var stop: int = state.paint_focus.get("stop", 0)
+	if paint != _picker.paint or stop != _picker.stop:
+		_picker.show_paint(paint, stop, _image_info(paint))
+
+
+## Ids and image paint index for image edits: the paint open in the picker,
+## or each layer's top image fill.
+func _image_targets() -> Dictionary:
+	var out := {}
+	var f := state.paint_focus
+	for node in state.get_selected_nodes():
+		if node.locked:
+			continue
+		var i: int = node.image_paint_index()
+		if not f.is_empty() and f["key"] == "fills" and f["index"] < node.fills.size() and Paint.is_image(node.fills[f["index"]]):
+			i = f["index"]
+		if i >= 0:
+			out[node.id] = i
+	return out
+
+
+## Applies fn(paint, node) -> paint to the image paint of each target layer
+## as one undo step.
+func _edit_image_paints(fn: Callable, action: String) -> void:
+	var targets := _image_targets()
+	var before := state.snapshot(targets.keys())
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		var node := state.document.get_node_by_id(id)
+		var stack: Array = d["fills"].duplicate(true)
+		stack[targets[id]] = fn.call(stack[targets[id]], node)
+		d["fills"] = stack
+		after[id] = d
+	_picker_merge = false
+	state.commit_props(action, before, after)
 
 
 func _image_fill_ids() -> Array:
-	return state.get_selected_nodes().filter(func(n): return not n.locked and n.has_image_fill()).map(func(n): return n.id)
-
-
-func _on_fill_type_selected(kind: String) -> void:
-	var ids := state.get_editable_ids()
-	if kind == PaintPopover.KIND_SOLID:
-		_commit_fill_popover_edits()
-		state.set_props(_image_fill_ids(), {"fill_image": ""}, "Change fill to solid")
-		_on_color_opened()
-		_sync_fill_popover()
-	elif _image_fill_ids().is_empty():
-		# No image yet: show the empty image page and ask for one.
-		_fill_popover.show_image(null, ImagePaint.MODE_FILL, 1.0)
-		if not ids.is_empty():
-			_choose_fill_image()
+	return _image_targets().keys()
 
 
 func _choose_fill_image() -> void:
 	if not image_chooser.is_valid():
 		return
+	var f := state.paint_focus.duplicate()
 	var ids := state.get_editable_ids()
 	image_chooser.call(func(entries: Array):
 		if entries.is_empty():
 			return
-		_commit_fill_popover_edits()
-		state.set_image_fill(ids, entries[0]["hash"])
-		_on_color_opened()
-		if _fill_popover.visible:
-			_sync_fill_popover())
+		var key: String = entries[0]["hash"]
+		if not f.is_empty() and f["key"] == "fills":
+			# Put the image into the paint open in the picker.
+			var before := state.snapshot(ids)
+			var after := {}
+			for id in before:
+				var d: Dictionary = before[id].duplicate()
+				var stack: Array = d["fills"].duplicate(true)
+				if f["index"] < stack.size():
+					var p: Dictionary = stack[f["index"]]
+					stack[f["index"]] = Paint.convert_to(p, Paint.IMAGE, key) if not Paint.is_image(p) else p
+					stack[f["index"]]["image"] = key
+					stack[f["index"]]["crop"] = [0.0, 0.0, 1.0, 1.0]
+				d["fills"] = stack
+				after[id] = d
+			_picker_merge = false
+			state.commit_props("Set image fill", before, after)
+		else:
+			state.set_image_fill(ids, key))
 
 
 ## Image fills switch scale mode; going to crop keeps what is visible now.
 func _on_image_mode_selected(mode: String) -> void:
-	var before := state.snapshot(_image_fill_ids())
-	var after := {}
-	for id in before:
-		var node := state.document.get_node_by_id(id)
-		var d: Dictionary = before[id].duplicate()
-		d["image_mode"] = mode
-		if mode == ImagePaint.MODE_CROP and node.image_mode != ImagePaint.MODE_CROP:
-			var shown := ImagePaint.image_rect(node.get_rect(), state.document.get_image_size(node.fill_image), node.image_mode, node.image_rotation, node.image_scale, node.image_crop)
-			var crop := ImagePaint.crop_for(node.get_rect(), shown)
-			d["image_crop"] = [crop.position.x, crop.position.y, crop.size.x, crop.size.y]
-		after[id] = d
-	_commit_fill_popover_edits()
-	state.commit_props("Change image mode", before, after)
-	_on_color_opened()
+	var doc := state.document
+	var fn := func(paint: Dictionary, node: DesignNode) -> Dictionary:
+		if mode == ImagePaint.MODE_CROP and paint["mode"] != ImagePaint.MODE_CROP:
+			var crop := ImagePaint.crop_for(node.get_rect(), PaintRenderer.image_rect(paint, node, doc))
+			paint["crop"] = [crop.position.x, crop.position.y, crop.size.x, crop.size.y]
+		paint["mode"] = mode
+		return paint
+	_edit_image_paints(fn, "Change image mode")
 
 
 func _on_image_rotate() -> void:
-	var before := state.snapshot(_image_fill_ids())
-	var after := {}
-	for id in before:
-		var d: Dictionary = before[id].duplicate()
-		d["image_rotation"] = posmod(int(d["image_rotation"]) + 90, 360)
-		if d["image_mode"] == ImagePaint.MODE_CROP:
+	var doc := state.document
+	var fn := func(paint: Dictionary, node: DesignNode) -> Dictionary:
+		paint["rotation"] = posmod(int(paint["rotation"]) + 90, 360)
+		if paint["mode"] == ImagePaint.MODE_CROP:
 			# Restart the crop from a centred fill of the rotated image.
-			var node := state.document.get_node_by_id(id)
-			var shown := ImagePaint.image_rect(node.get_rect(), state.document.get_image_size(node.fill_image), ImagePaint.MODE_FILL, d["image_rotation"], 1.0, Rect2())
-			var crop := ImagePaint.crop_for(node.get_rect(), shown)
-			d["image_crop"] = [crop.position.x, crop.position.y, crop.size.x, crop.size.y]
-		after[id] = d
-	_commit_fill_popover_edits()
-	state.commit_props("Rotate image", before, after)
-	_on_color_opened()
+			var fill := paint.duplicate()
+			fill["mode"] = ImagePaint.MODE_FILL
+			fill["scale"] = 1.0
+			var crop := ImagePaint.crop_for(node.get_rect(), PaintRenderer.image_rect(fill, node, doc))
+			paint["crop"] = [crop.position.x, crop.position.y, crop.size.x, crop.size.y]
+		return paint
+	_edit_image_paints(fn, "Rotate image")
 
 
-## Records colour picked so far as its own undo step, so a following
-## discrete edit in the popover does not swallow it.
-func _commit_fill_popover_edits() -> void:
-	_on_color_closed("fill")
+func _on_image_scale(percent: float) -> void:
+	var fn := func(paint: Dictionary, _node: DesignNode) -> Dictionary:
+		paint["scale"] = maxf(ImagePaint.MIN_TILE_SCALE, percent / 100.0)
+		return paint
+	_edit_image_paints(fn, "Change tile scale")
+
+
+func _on_crop_requested() -> void:
+	var ids := _image_fill_ids()
+	if ids.size() == 1:
+		_picker.hide()
+		crop_requested.emit(ids[0])
+
+
+# --- Layer blend mode -------------------------------------------------------
+
+func _open_blend_menu() -> void:
+	var nodes := state.get_selected_nodes()
+	if nodes.is_empty():
+		return
+	_blend_before = state.snapshot(state.get_editable_ids())
+	var r := _blend_button.get_global_rect()
+	_blend_menu.open(nodes[0].blend_mode, get_viewport().get_screen_transform() * Vector2(r.position.x, r.end.y))
+
+
+func _preview_blend(blend: String) -> void:
+	for id in _blend_before:
+		state.document.set_node_props(id, {"blend_mode": blend})
+
+
+func _end_blend_preview() -> void:
+	for id in _blend_before:
+		state.document.set_node_props(id, {"blend_mode": _blend_before[id]["blend_mode"]})
+	_blend_before = {}
+
+
+func _choose_blend(blend: String) -> void:
+	_end_blend_preview()
+	state.set_props(state.get_editable_ids(), {"blend_mode": blend}, "Change blend mode")

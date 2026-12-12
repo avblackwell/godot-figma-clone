@@ -59,8 +59,9 @@ func clear() -> void:
 		_free_entry(id)
 
 
-## Draws `node` with its effects. Called from CanvasView._draw_tree while the
-## canvas transform is the document transform.
+## Draws `node` with its effects onto the canvas's current drawing target
+## (a CanvasContent surface, or a proxy canvas), whose transform is the
+## document transform.
 func draw_layer(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
 	var effects := DesignEffect.active(node.effects)
 	var entry := _prepare(node, child_map, effects)
@@ -95,7 +96,7 @@ func _blit(tex: Texture2D, rect: Rect2, modulate: Color, clip: PackedVector2Arra
 	if tex == null:
 		return
 	if clip.is_empty():
-		canvas.draw_texture_rect(tex, rect, false, modulate)
+		canvas._ci.draw_texture_rect(tex, rect, false, modulate)
 		return
 	var box := PackedVector2Array([rect.position, Vector2(rect.end.x, rect.position.y), rect.end, Vector2(rect.position.x, rect.end.y)])
 	for poly in Geometry2D.intersect_polygons(box, clip):
@@ -104,7 +105,7 @@ func _blit(tex: Texture2D, rect: Rect2, modulate: Color, clip: PackedVector2Arra
 		var uvs := PackedVector2Array()
 		for p in poly:
 			uvs.append((p - rect.position) / rect.size)
-		canvas.draw_colored_polygon(poly, modulate, uvs, tex)
+		canvas._ci.draw_colored_polygon(poly, modulate, uvs, tex)
 
 
 # --- Chains -----------------------------------------------------------------

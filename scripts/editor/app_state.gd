@@ -15,6 +15,8 @@ signal selection_changed
 signal tool_changed(tool: int)
 ## The file path or the unsaved-changes flag changed.
 signal file_state_changed
+## The paint being edited in the paint picker changed (see paint_focus).
+signal paint_focus_changed
 ## Point editing of a vector layer started, ended, or its selected points changed.
 signal path_edit_changed
 ## Text editing on the canvas started or ended, or its caret, selection or
@@ -42,6 +44,9 @@ var file_path := ""
 ## {"hash": String, "name": String}.
 var pending_images: Array = []
 var _saved_version := 0
+## The paint open in the paint picker, whose gradient handles the canvas
+## shows: {"key": "fills" | "strokes", "index": int, "stop": int}, or {}.
+var paint_focus := {}
 var _clipboard := ""
 ## The vector layer whose points are being edited, or "".
 var editing_path_id := ""
@@ -305,6 +310,7 @@ func set_selection(ids: Array) -> void:
 	if clean == selection:
 		return
 	selection = clean
+	set_paint_focus({})
 	if editing_path_id != "" and selection != [editing_path_id]:
 		exit_path_edit()
 	selection_changed.emit()
@@ -687,8 +693,45 @@ func set_props(ids: Array, props: Dictionary, action: String, merge := false) ->
 	for id in before:
 		var data: Dictionary = before[id].duplicate()
 		data.merge(props, true)
+		# Single-paint keys ("fill", "fill_image", "image_mode"... and
+		# "stroke") act on the paint stacks, which would otherwise win.
+		if not props.has("fills") and ["fill", "fill_image", "image_mode", "image_rotation", "image_scale", "image_crop"].any(func(k): return props.has(k)):
+			data.erase("fills")
+		if props.has("stroke") and not props.has("strokes"):
+			data.erase("strokes")
 		after[id] = data
 	commit_props(action, before, after, false, merge)
+
+
+## Replaces the "fills" or "strokes" stack of every editable selected layer
+## with fn(stack) (fn gets a deep copy and returns the new stack) as one undo
+## step. With merge, consecutive edits under the same action name fold into
+## one step, which is how a colour drag in the paint picker stays one undo.
+func edit_paints(key: String, fn: Callable, action: String, merge := false) -> void:
+	var before := snapshot(get_editable_ids())
+	var after := {}
+	for id in before:
+		var data: Dictionary = before[id].duplicate()
+		var stack: Array = data.get(key, []).duplicate(true)
+		var result: Variant = fn.call(stack)
+		after[id] = with_paints(data, key, result if result is Array else stack)
+	commit_props(action, before, after, false, merge)
+
+
+## `data` (a layer snapshot) with paint stack `key` set to `stack`. Text
+## characters lose their own colours when the whole layer gets new fills.
+static func with_paints(data: Dictionary, key: String, stack: Array) -> Dictionary:
+	data[key] = stack
+	if key == "fills" and data.get("type") == DesignNode.TYPE_TEXT and data.has("styles"):
+		data["styles"] = TextStyles.without_keys(data["styles"], str(data.get("text", "")).length(), ["fill"])
+	return data
+
+
+func set_paint_focus(focus: Dictionary) -> void:
+	if focus == paint_focus:
+		return
+	paint_focus = focus
+	paint_focus_changed.emit()
 
 
 ## Layers inside an instance take their place and shape from the main
@@ -1673,8 +1716,7 @@ func make_image_node(entry: Dictionary, center: Vector2) -> DesignNode:
 	node.name = label if label != "" else document.next_name(DesignNode.TYPE_RECT, "Image")
 	node.size = document.get_image_size(key).max(Vector2.ONE)
 	node.position = (center - node.size * 0.5).round()
-	node.fill = Color(DesignNode.DEFAULT_FILL, 1.0)
-	node.fill_image = key
+	node.fills = [Paint.image(key)]
 	return node
 
 
@@ -1694,20 +1736,26 @@ func place_images(entries: Array, center: Vector2, action := "Place image") -> v
 	add_new_nodes(new_nodes, action)
 
 
-## Gives layers an image fill (keeping each layer's fill opacity).
+## Gives layers an image fill: a layer that has an image fill gets the new
+## image in it, any other layer's fills are replaced by the image (keeping
+## the top fill's opacity).
 func set_image_fill(ids: Array, key: String, action := "Set image fill") -> void:
 	var before := snapshot(ids)
 	var after := {}
 	for id in before:
 		var d: Dictionary = before[id].duplicate()
-		if not DesignNode.from_dict(d).accepts_image_fill():
+		var node := DesignNode.from_dict(d)
+		if not node.accepts_image_fill():
 			continue
-		var c := DesignNode.parse_color(d["fill"], DesignNode.DEFAULT_FILL)
-		if c.a <= 0.0 and str(d["fill_image"]) == "":
-			c = Color(DesignNode.DEFAULT_FILL, 1.0)
-		d["fill"] = c.to_html(true)
-		d["fill_image"] = key
-		d["image_crop"] = [0.0, 0.0, 1.0, 1.0]
+		var i := node.image_paint_index()
+		var stack: Array = node.fills.duplicate(true)
+		if i >= 0:
+			stack[i]["image"] = key
+			stack[i]["crop"] = [0.0, 0.0, 1.0, 1.0]
+		else:
+			var alpha := node.fill.a
+			stack = [Paint.image(key, ImagePaint.MODE_FILL, alpha if alpha > 0.0 else 1.0)]
+		d["fills"] = stack
 		after[id] = d
 	var kept := {}
 	for id in after:

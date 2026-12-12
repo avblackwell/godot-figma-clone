@@ -111,7 +111,6 @@ var effects: EffectsRenderer
 ## with: {"id": layer} draws one layer and its children, {"stop_id": layer}
 ## draws the page up to that layer (for background blur).
 var proxy := {}
-var _proxy_stopped := false
 var _centered := false
 var _snapper: Snapping
 ## Selection bounds on the page when a resize started (_start_bounds is the
@@ -132,11 +131,19 @@ var _last_double_click := -10000
 var _mouse_screen := Vector2(-1, -1)
 ## Layer whose image fill is being cropped on the canvas, or "".
 var _crop_id := ""
+## Where layer drawing goes: a CanvasContent surface while it draws the
+## document, this control otherwise (overlays).
+var _ci: CanvasItem = self
+var _content: CanvasContent
+var _gradient: GradientHandles
 var _crop_shown := Rect2()
 
 
 func setup(p_state: AppState) -> void:
 	state = p_state
+	_content = CanvasContent.new(self)
+	_gradient = GradientHandles.new(self)
+	state.paint_focus_changed.connect(queue_redraw)
 	effects = EffectsRenderer.new()
 	effects.name = "Effects"
 	add_child(effects)
@@ -301,6 +308,10 @@ func _view_updated() -> void:
 # --- Input ------------------------------------------------------------------
 
 func _gui_input(event: InputEvent) -> void:
+	if _drag == Drag.NONE and _gradient.handle_input(event):
+		queue_redraw()
+		accept_event()
+		return
 	if event is InputEventMouseButton:
 		_on_mouse_button(event)
 		accept_event()
@@ -1412,48 +1423,75 @@ func _draw() -> void:
 	if not proxy.is_empty():
 		_draw_proxy()
 		return
-	draw_rect(Rect2(Vector2.ZERO, size), state.document.background)
-	var child_map := state.document.get_child_map()
-	if outline_mode:
-		for node in state.document.nodes:
-			if node.is_group() or not state.document.is_effectively_visible(node):
-				continue
-			if node.type == DesignNode.TYPE_TEXT:
-				# Text stays readable in outline mode, in plain black.
-				_draw_text(node, 1.0, Color(0, 0, 0, 0.85))
-			else:
-				_draw_outline(node, Color(0, 0, 0, 0.85), 1.0)
-	else:
-		draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
-		effects.begin_frame()
-		for node in child_map[""]:
-			_draw_tree(node, child_map, 1.0, PackedVector2Array())
-		if _crop_id != "":
-			_draw_crop_ghost()
-		effects.end_frame()
-		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-	_draw_frame_labels(child_map[""])
+	# The background and layers are drawn by CanvasContent's surfaces, which
+	# sit behind this control; everything drawn here is overlay.
+	_content.update()
+	_draw_frame_labels(state.document.get_child_map()[""])
 	if show_pixel_grid and zoom >= PIXEL_GRID_MIN_ZOOM:
 		_draw_pixel_grid()
 	_draw_overlay()
+	_gradient.draw()
 	if show_rulers:
 		_draw_rulers()
 
 
+## A proxy draws one layer without its effects ("id"), or everything
+## painted before a layer ("stop_id", the backdrop of a background blur).
+## Proxies draw blend modes as Normal.
 func _draw_proxy() -> void:
 	var child_map := state.document.get_child_map()
 	draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
 	if proxy.has("stop_id"):
 		draw_rect(Rect2(screen_to_world(Vector2.ZERO), size / zoom), state.document.background)
-		_proxy_stopped = false
-		for node in child_map[""]:
-			_draw_tree(node, child_map, 1.0, PackedVector2Array())
-		_proxy_stopped = false
+		var stop_id := str(proxy["stop_id"])
+		for op in CanvasContent.collect(state.document, false, effects):
+			if _is_within(op["node"], stop_id):
+				break
+			_draw_op(op)
 	else:
 		var node := state.document.get_node_by_id(str(proxy.get("id", "")))
 		if node and node.visible:
 			_draw_tree_content(node, child_map, 1.0, PackedVector2Array())
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+## True if `node` is the layer `id` or inside it.
+func _is_within(node: DesignNode, id: String) -> bool:
+	var n := node
+	while n:
+		if n.id == id:
+			return true
+		n = state.document.get_node_by_id(n.parent_id) if n.parent_id != "" else null
+	return false
+
+
+## Draws a layer and its children right away onto the current target,
+## with effects. Used by EffectsRenderer and proxies.
+func _draw_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
+	var ops := []
+	CanvasContent.collect_tree(node, child_map, alpha, clip, Paint.BLEND_NORMAL, ops, effects)
+	for op in ops:
+		_draw_op(op)
+
+
+## Draws a layer and its children without the layer's own effects.
+func _draw_tree_content(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
+	var ops := []
+	CanvasContent.collect_tree(node, child_map, alpha, clip, Paint.BLEND_NORMAL, ops, effects, false)
+	for op in ops:
+		_draw_op(op)
+
+
+func _draw_op(op: Dictionary) -> void:
+	match op["part"]:
+		"fills":
+			_draw_fill(op["node"], op["alpha"], op["clip"], op["index"])
+		"strokes":
+			_draw_stroke(op["node"], op["alpha"], op["clip"])
+		"text":
+			_draw_text(op["node"], op["alpha"], Color(0, 0, 0, 0), op["clip"])
+		"effects":
+			effects.draw_layer(op["node"], op["child_map"], op["alpha"], op["clip"])
 
 
 func _draw_pixel_grid() -> void:
@@ -1467,99 +1505,129 @@ func _draw_pixel_grid() -> void:
 		draw_line(Vector2(0, sy), Vector2(size.x, sy), GRID_COLOR, 1.0)
 
 
-## Draws a layer and its children. `alpha` is the opacity inherited from
-## containers; `clip` (empty for none) is the area that clipping frames
-## around this layer leave visible.
-func _draw_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
-	if not node.visible or _proxy_stopped:
-		return
-	if proxy.get("stop_id", "") == node.id:
-		_proxy_stopped = true
-		return
-	if effects and effects.handles(node):
-		effects.draw_layer(node, child_map, alpha, clip)
-		return
-	_draw_tree_content(node, child_map, alpha, clip)
+## Draws operations made by CanvasContent.collect() onto `ci` (a content
+## surface). `last` is true for the topmost surface, which also shows the
+## crop ghost while an image is being cropped.
+func draw_ops(ci: CanvasItem, ops: Array, last: bool) -> void:
+	_ci = ci
+	if outline_mode:
+		for op in ops:
+			var node: DesignNode = op["node"]
+			if node.type == DesignNode.TYPE_TEXT:
+				# Text stays readable in outline mode, in plain black.
+				_draw_text(node, 1.0, Color(0, 0, 0, 0.85))
+			else:
+				_draw_outline(node, Color(0, 0, 0, 0.85), 1.0)
+	else:
+		ci.draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
+		for op in ops:
+			_draw_op(op)
+		if last and _crop_id != "":
+			_draw_crop_ghost()
+		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	_ci = self
 
 
-## Draws a layer and its children without effects.
-func _draw_tree_content(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array) -> void:
-	var a := alpha * clampf(node.opacity, 0.0, 1.0)
-	if node.is_group():
-		for child in child_map.get(node.id, []):
-			_draw_tree(child, child_map, a, clip)
-		return
+## The polygons a layer's fills cover, clipped to `clip` (empty for none).
+## Open and self-crossing vector paths fill as design tools fill them.
+func _fill_polygons(node: DesignNode, clip: PackedVector2Array) -> Array:
+	var out := []
 	if node.is_vector():
-		_draw_vector(node, a, clip)
-	if node.type == DesignNode.TYPE_TEXT:
-		_draw_text(node, a, Color(0, 0, 0, 0), clip)
-		return
-	if not node.is_frame():
-		_draw_fill(node, a, clip)
-		_draw_stroke(node, a, clip)
-		return
-	_draw_fill(node, a, clip)
-	var inner := clip
-	if node.clip_content:
-		var outline := node.get_outline()
-		if clip.is_empty():
-			inner = outline
-		else:
-			var parts := Geometry2D.intersect_polygons(outline, clip)
-			if parts.is_empty():
-				inner = PackedVector2Array()
-				_draw_stroke(node, a, clip)
-				return
-			inner = parts[0]
-	for child in child_map.get(node.id, []):
-		_draw_tree(child, child_map, a, inner)
-	# Frame strokes sit on top of the frame's contents.
-	_draw_stroke(node, a, clip)
-
-
-func _draw_fill(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
-	if node.type == DesignNode.TYPE_LINE or not node.has_fill():
-		return
+		var pts := node.get_transform() * node.get_path_polyline()
+		if pts.size() < 3:
+			return out
+		# Clipping a self-intersecting outline against nothing splits it into
+		# simple polygons that can be triangulated; ones inside another are
+		# holes.
+		var polys: Array = [pts]
+		if Geometry2D.triangulate_polygon(pts).is_empty():
+			polys = Geometry2D.merge_polygons(pts, PackedVector2Array())
+		for poly: PackedVector2Array in polys:
+			var is_hole := false
+			for other: PackedVector2Array in polys:
+				if other != poly and Geometry2D.is_point_in_polygon(poly[0], other):
+					is_hole = true
+			if is_hole:
+				continue
+			var parts: Array = [poly] if clip.is_empty() else Geometry2D.intersect_polygons(poly, clip)
+			for part: PackedVector2Array in parts:
+				if part.size() >= 3 and not Geometry2D.triangulate_polygon(part).is_empty():
+					out.append(part)
+		return out
 	var b := node.get_rect()
 	if b.size.x <= 0.0 or b.size.y <= 0.0:
-		return
-	var pts := node.get_outline()
-	if pts.size() < 3:
-		return
-	var fill_color := _fade(node.fill, alpha)
-	var has_stroke := node.stroke.a > 0.0 and node.stroke_width > 0.0
-	var polys: Array = [pts] if clip.is_empty() else Geometry2D.intersect_polygons(pts, clip)
-	for poly in polys:
-		if poly.size() < 3 or Geometry2D.is_polygon_clockwise(poly) != Geometry2D.is_polygon_clockwise(pts):
-			continue
-		if node.has_image_fill():
-			_draw_image_fill(node, poly, alpha)
-			continue
-		draw_colored_polygon(poly, fill_color)
-		if not has_stroke and fill_color.a >= 0.99:
-			# Polygons are not antialiased; a hairline of the fill smooths the edge.
-			draw_polyline(_closed(poly), fill_color, 1.0 / zoom, true)
+		return out
+	var outline := node.get_outline()
+	if outline.size() < 3:
+		return out
+	var polys: Array = [outline] if clip.is_empty() else Geometry2D.intersect_polygons(outline, clip)
+	for poly: PackedVector2Array in polys:
+		if poly.size() >= 3 and Geometry2D.is_polygon_clockwise(poly) == Geometry2D.is_polygon_clockwise(outline):
+			out.append(poly)
+	return out
 
 
+## Draws a layer's fills (or only fill `index`), bottom to top.
+func _draw_fill(node: DesignNode, alpha: float, clip: PackedVector2Array, index := -1) -> void:
+	if node.type == DesignNode.TYPE_LINE or node.type == DesignNode.TYPE_TEXT or not node.has_fill():
+		return
+	var polys := _fill_polygons(node, clip)
+	if polys.is_empty():
+		return
+	var u2w := Paint.unit_to_world(node)
+	var smooth := not node.has_visible_stroke()
+	for i in node.fills.size():
+		if index >= 0 and i != index:
+			continue
+		var paint: Dictionary = node.fills[i]
+		if not Paint.is_visible(paint):
+			continue
+		# Polygons are not antialiased; a hairline of the top fill smooths the edge.
+		var hairline := 1.0 / zoom if smooth and i == node.fills.size() - 1 else 0.0
+		for poly in polys:
+			if Paint.is_image(paint):
+				PaintRenderer.draw_image(_ci, paint, poly, node, state.document, alpha)
+			else:
+				PaintRenderer.draw_fill(_ci, paint, poly, u2w, alpha, hairline)
+
+
+## Draws a layer's strokes at its stroke position. Lines draw their caps
+## with the stroke paints too.
 func _draw_stroke(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
-	if node.stroke.a <= 0.0 or node.stroke_width <= 0.0:
+	if not node.has_visible_stroke():
 		return
-	var color := _fade(node.stroke, alpha)
+	var u2w := Paint.unit_to_world(node)
+	var w := node.stroke_width
+	var bands := []
+	var cap_fills := []
 	if node.type == DesignNode.TYPE_LINE:
-		_draw_line_node(node, color, clip)
-		return
-	var b := node.get_bounds()
-	if b.size.x <= 0.0 or b.size.y <= 0.0:
-		return
-	var pts := node.get_outline()
-	if pts.size() < 3:
-		return
-	var line := _closed(pts)
-	# Strokes are centred on the outline.
-	var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
-	for piece in pieces:
-		if piece.size() >= 2:
-			draw_polyline(piece, color, node.stroke_width, true)
+		var geo := node.get_line_geometry()
+		for line: PackedVector2Array in [geo["shaft"]] + geo["strokes"]:
+			bands.append([PaintRenderer.stroke_band(line, false, Paint.STROKE_CENTER, w), false])
+		cap_fills = geo["fills"]
+	elif node.is_vector():
+		var pts := node.get_transform() * node.get_path_polyline()
+		if pts.size() < 2:
+			return
+		bands.append([PaintRenderer.stroke_band(pts, node.path_closed, node.stroke_align, w), node.path_closed])
+	else:
+		var b := node.get_rect()
+		if b.size.x <= 0.0 or b.size.y <= 0.0:
+			return
+		var pts := node.get_outline()
+		if pts.size() < 3:
+			return
+		bands.append([PaintRenderer.stroke_band(pts, true, node.stroke_align, w), true])
+	for paint in node.strokes:
+		if not Paint.is_visible(paint):
+			continue
+		for band in bands:
+			PaintRenderer.draw_band(_ci, paint, band[0], band[1], u2w, alpha, 1.0 / zoom, clip)
+		for pts: PackedVector2Array in cap_fills:
+			var parts: Array = [pts] if clip.is_empty() else Geometry2D.intersect_polygons(pts, clip)
+			for part: PackedVector2Array in parts:
+				if part.size() >= 3:
+					PaintRenderer.draw_fill(_ci, paint, part, u2w, alpha, 1.0 / zoom)
 
 
 func _draw_frame_labels(roots: Array) -> void:
@@ -1577,44 +1645,6 @@ func _draw_frame_labels(roots: Array) -> void:
 		draw_string(font, r.position + Vector2(icon_w, font.get_ascent(FRAME_LABEL_SIZE)), node.name, HORIZONTAL_ALIGNMENT_LEFT, maxf(r.size.x - icon_w, 1.0), FRAME_LABEL_SIZE, color, TextServer.JUSTIFICATION_NONE)
 
 
-func _draw_vector(node: DesignNode, alpha: float, clip: PackedVector2Array) -> void:
-	var xf := node.get_transform()
-	var pts := xf * node.get_path_polyline()
-	if pts.size() < 2:
-		return
-	if node.has_fill() and pts.size() >= 3:
-		# Open paths fill as if closed, like other design tools. Clipping a
-		# self-intersecting outline against nothing splits it into simple
-		# polygons that can be triangulated; ones inside another are holes.
-		var fill_color := _fade(node.fill, alpha)
-		var polys: Array = [pts]
-		if Geometry2D.triangulate_polygon(pts).is_empty():
-			polys = Geometry2D.merge_polygons(pts, PackedVector2Array())
-		for poly: PackedVector2Array in polys:
-			var is_hole := false
-			for other: PackedVector2Array in polys:
-				if other != poly and Geometry2D.is_point_in_polygon(poly[0], other):
-					is_hole = true
-			if is_hole:
-				continue
-			var parts: Array = [poly] if clip.is_empty() else Geometry2D.intersect_polygons(poly, clip)
-			for part: PackedVector2Array in parts:
-				if part.size() >= 3 and not Geometry2D.triangulate_polygon(part).is_empty():
-					if node.has_image_fill():
-						_draw_image_fill(node, part, alpha)
-					else:
-						draw_colored_polygon(part, fill_color)
-	if node.stroke.a > 0.0 and node.stroke_width > 0.0:
-		var color := _fade(node.stroke, alpha)
-		var line := _closed(pts) if node.path_closed else pts
-		var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
-		for piece: PackedVector2Array in pieces:
-			if piece.size() >= 2:
-				draw_polyline(piece, color, node.stroke_width, true)
-		if clip.is_empty() and node.stroke_width * zoom > 2.0:
-			# Round joins at vertices and round caps at the ends.
-			for p in xf * node.get_path_world_points():
-				draw_circle(p, node.stroke_width * 0.5, color, true, -1.0, true)
 ## Text is drawn in screen space at a font size close to its size on screen
 ## (FontLibrary.render_size), with a small scale making up the rest, so it is
 ## sharp at any zoom while glyphs land exactly where the layout puts them.
@@ -1660,7 +1690,7 @@ func _draw_text(node: DesignNode, alpha: float, override := Color(0, 0, 0, 0), c
 			if r.is_empty():
 				continue
 			var k: float = r["k"]
-			draw_set_transform_matrix(to_doc * Transform2D(0.0, Vector2.ONE / k, 0.0, node.position))
+			_ci.draw_set_transform_matrix(to_doc * Transform2D(0.0, Vector2.ONE / k, 0.0, node.position))
 			var dcut := Rect2((cut.position - node.position) * k, cut.size * k) if cut.has_area() else Rect2()
 			var f: Font = st["font"]
 			var a: int = span[0]
@@ -1678,7 +1708,7 @@ func _draw_text(node: DesignNode, alpha: float, override := Color(0, 0, 0, 0), c
 		var marker: Dictionary = line["marker"]
 		if decorations.is_empty() and marker.is_empty():
 			continue
-		draw_set_transform_matrix(to_doc)
+		_ci.draw_set_transform_matrix(to_doc)
 		for deco in decorations:
 			var st: Dictionary = layout.styles[deco[1]]
 			var color := override if override.a > 0.0 else _fade(st["color"], alpha)
@@ -1687,20 +1717,20 @@ func _draw_text(node: DesignNode, alpha: float, override := Color(0, 0, 0, 0), c
 			if cut.has_area():
 				rect = rect.intersection(cut)
 			if color.a > 0.0 and rect.has_area():
-				draw_rect(rect, color)
+				_ci.draw_rect(rect, color)
 		if not marker.is_empty():
 			var st: Dictionary = layout.styles[marker["style"]]
 			var color := override if override.a > 0.0 else _fade(st["color"], alpha)
 			var r := _text_raster(st, raster_cache)
 			if color.a > 0.0 and not r.is_empty():
 				var k: float = r["k"]
-				draw_set_transform_matrix(to_doc * Transform2D(0.0, Vector2.ONE / k, 0.0, node.position))
+				_ci.draw_set_transform_matrix(to_doc * Transform2D(0.0, Vector2.ONE / k, 0.0, node.position))
 				var dcut := Rect2((cut.position - node.position) * k, cut.size * k) if cut.has_area() else Rect2()
 				_draw_text_run(st["font"], Vector2(float(marker["x"]), origin_y) * k, marker["text"], r["raster"], color, dcut)
 	if outline_mode:
-		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+		_ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 	else:
-		draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
+		_ci.draw_set_transform(pan, 0.0, Vector2(zoom, zoom))
 
 
 ## Raster size for a text style at the current zoom, and `k`, the number of
@@ -1725,12 +1755,12 @@ func _text_raster(st: Dictionary, cache: Dictionary) -> Dictionary:
 ## `cut` rectangle, only the parts of glyphs inside it are drawn.
 func _draw_text_run(f: Font, at: Vector2, s: String, raster: int, color: Color, cut: Rect2) -> void:
 	if not cut.has_area():
-		draw_string(f, at, s, HORIZONTAL_ALIGNMENT_LEFT, -1, raster, color)
+		_ci.draw_string(f, at, s, HORIZONTAL_ALIGNMENT_LEFT, -1, raster, color)
 		return
 	var width := f.get_string_size(s, HORIZONTAL_ALIGNMENT_LEFT, -1, raster).x
 	var box := Rect2(at.x, at.y - f.get_ascent(raster), width, f.get_height(raster))
 	if cut.encloses(box):
-		draw_string(f, at, s, HORIZONTAL_ALIGNMENT_LEFT, -1, raster, color)
+		_ci.draw_string(f, at, s, HORIZONTAL_ALIGNMENT_LEFT, -1, raster, color)
 		return
 	if not cut.intersects(box):
 		return
@@ -1752,7 +1782,7 @@ func _draw_text_run(f: Font, at: Vector2, s: String, raster: int, color: Color, 
 					var part := dest.intersection(cut)
 					if part.has_area() and dest.has_area():
 						var src := Rect2(uv.position + (part.position - dest.position) / dest.size * uv.size, part.size / dest.size * uv.size)
-						RenderingServer.canvas_item_add_texture_rect_region(get_canvas_item(), part, tex, src, color)
+						RenderingServer.canvas_item_add_texture_rect_region(_ci.get_canvas_item(), part, tex, src, color)
 			pen.x += float(g["advance"])
 	ts.free_rid(shaped)
 
@@ -1765,22 +1795,6 @@ static func _polygon_area(pts: PackedVector2Array) -> float:
 		area += a.x * b.y - b.x * a.y
 	return area * 0.5
 
-
-## A line with its start and end caps (see DesignNode.get_line_geometry).
-func _draw_line_node(node: DesignNode, color: Color, clip: PackedVector2Array) -> void:
-	var geo := node.get_line_geometry()
-	var lines: Array = [geo["shaft"]] + geo["strokes"]
-	for line: PackedVector2Array in lines:
-		var pieces: Array = [line] if clip.is_empty() else Geometry2D.intersect_polyline_with_polygon(line, clip)
-		for piece: PackedVector2Array in pieces:
-			if piece.size() >= 2:
-				draw_polyline(piece, color, node.stroke_width, true)
-	for pts: PackedVector2Array in geo["fills"]:
-		var parts: Array = [pts] if clip.is_empty() else Geometry2D.intersect_polygons(pts, clip)
-		for part: PackedVector2Array in parts:
-			if part.size() >= 3:
-				draw_colored_polygon(part, color)
-				draw_polyline(_closed(part), color, 1.0 / zoom, true)
 
 
 static func _fade(c: Color, alpha: float) -> Color:
@@ -2020,10 +2034,10 @@ func _draw_text_session() -> void:
 
 func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
 	if node.is_container():
-		draw_rect(_bounds_to_screen(node.get_bounds()), color, false, width)
+		_ci.draw_rect(_bounds_to_screen(node.get_bounds()), color, false, width)
 		return
 	if node.type == DesignNode.TYPE_LINE:
-		draw_line(world_to_screen(node.position), world_to_screen(node.get_end()), color, width, true)
+		_ci.draw_line(world_to_screen(node.position), world_to_screen(node.get_end()), color, width, true)
 		return
 	var pts := node.get_outline()
 	if pts.size() < 2:
@@ -2033,7 +2047,7 @@ func _draw_outline(node: DesignNode, color: Color, width: float) -> void:
 		screen_pts.append(world_to_screen(p))
 	if not (node.is_vector() and not node.path_closed):
 		screen_pts.append(screen_pts[0])
-	draw_polyline(screen_pts, color, width, true)
+	_ci.draw_polyline(screen_pts, color, width, true)
 
 
 func _rotation_text() -> String:
@@ -2115,26 +2129,6 @@ func _draw_rulers() -> void:
 
 # --- Images -----------------------------------------------------------------
 
-func _draw_image_fill(node: DesignNode, outline: PackedVector2Array, alpha: float) -> void:
-	var doc := state.document
-	var tile := node.image_mode == ImagePaint.MODE_TILE
-	var tex := doc.get_image_texture(node.fill_image, tile)
-	var paint_alpha := node.fill.a * alpha
-	if tex == null:
-		# Missing image: a neutral placeholder so the layer stays visible.
-		draw_colored_polygon(outline, Color(0.85, 0.85, 0.85, paint_alpha))
-		return
-	# The image is laid out in the layer's own unrotated box, then turned and
-	# flipped with the layer.
-	var xf := node.get_transform()
-	var local := xf.affine_inverse() * outline
-	var shown := _image_shown_rect(node)
-	var colors := PackedColorArray([Color(1, 1, 1, paint_alpha)])
-	for part in ImagePaint.fill_polygons(local, shown, node.image_mode, node.image_rotation):
-		draw_polygon(xf * part[0], colors, part[1], tex)
-
-
-## Where the node's whole image sits, in the layer's unrotated box space.
 func _image_shown_rect(node: DesignNode) -> Rect2:
 	var isz := state.document.get_image_size(node.fill_image)
 	return ImagePaint.image_rect(node.get_rect(), isz, node.image_mode, node.image_rotation, node.image_scale, node.image_crop)
@@ -2368,7 +2362,7 @@ func _draw_crop_ghost() -> void:
 	var uvs := PackedVector2Array()
 	for p in quad:
 		uvs.append(ImagePaint.uv_at(p, r, node.image_rotation))
-	draw_polygon(node.get_transform() * quad, PackedColorArray([Color(1, 1, 1, CROP_GHOST_ALPHA)]), uvs, tex)
+	_ci.draw_polygon(node.get_transform() * quad, PackedColorArray([Color(1, 1, 1, CROP_GHOST_ALPHA)]), uvs, tex)
 	var a := clampf(node.opacity, 0.0, 1.0)
 	_draw_fill(node, a, PackedVector2Array())
 	_draw_stroke(node, a, PackedVector2Array())

@@ -302,6 +302,9 @@ func _entry() -> Dictionary:
 	var props := node.base_text_style() if node else {}
 	props["text"] = get_text()
 	props["styles"] = node.style_runs.duplicate(true) if node else []
+	# The whole fill stack, so undo keeps gradients and extra fills.
+	if node:
+		props["fills"] = node.fills.duplicate(true)
 	return {"props": props, "caret": caret, "anchor": anchor}
 
 

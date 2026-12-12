@@ -818,8 +818,9 @@ func get_all_nodes() -> Array:
 static func used_image_hashes(list: Array) -> Array:
 	var out := []
 	for node in list:
-		if node.fill_image != "" and not out.has(node.fill_image):
-			out.append(node.fill_image)
+		for paint in node.fills:
+			if Paint.is_image(paint) and str(paint["image"]) != "" and not out.has(paint["image"]):
+				out.append(paint["image"])
 	return out
 
 
@@ -1149,7 +1150,12 @@ func get_source_data(node: DesignNode) -> Dictionary:
 ## Updates `node.overrides` for the keys in `props` that changed: a key is
 ## overridden while its value differs from the main component's.
 func _track_overrides(node: DesignNode, props: Dictionary, old_data: Dictionary) -> void:
-	var keys := props.keys().filter(func(k): return node.is_overridable(str(k)))
+	var keys := []
+	for k in props.keys():
+		# Single-paint shorthands are stored in the paint stacks.
+		var stored := DesignNode.stored_key(str(k))
+		if node.is_overridable(stored) and not keys.has(stored):
+			keys.append(stored)
 	if node.type == DesignNode.TYPE_TEXT and props.has("text") and node.auto_name:
 		keys.append("name")
 	if keys.is_empty():
