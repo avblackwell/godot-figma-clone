@@ -845,7 +845,7 @@ static func transform_subtrees(before: Dictionary, root_after: Dictionary, use_c
 			var from := rect_of(parent_before)
 			var to := rect_of(after[parent_id])
 			if str(parent_before["type"]) in [DesignNode.TYPE_GROUP, DesignNode.TYPE_BOOLEAN]:
-				d.merge(map_props(before[id], from, to), true)
+				d.merge(map_in_group(before[id], parent_before, after[parent_id]), true)
 			elif str(parent_before["type"]) == DesignNode.TYPE_SECTION and not from.size.is_equal_approx(to.size):
 				# Resizing a section leaves what is inside it where it is.
 				pass
@@ -863,6 +863,29 @@ static func transform_subtrees(before: Dictionary, root_after: Dictionary, use_c
 				d["y"] = float(d["y"]) + to.position.y - from.position.y
 		after[id] = d
 	return after
+
+
+## A group child's data (`child`) mapped as its group goes from
+## `group_before` to `group_after`. A turned group scales its children in
+## its own frame, so layers that turn with it stay true rectangles.
+static func map_in_group(child: Dictionary, group_before: Dictionary, group_after: Dictionary) -> Dictionary:
+	var from := rect_of(group_before)
+	var to := rect_of(group_after)
+	var a0 := float(group_before.get("rotation", 0.0))
+	var a1 := float(group_after.get("rotation", a0))
+	if is_zero_approx(a0) and is_zero_approx(a1):
+		return map_props(child, from, to)
+	var node := DesignNode.from_dict(child)
+	if node == null:
+		return map_props(child, from, to)
+	node.rotate_about(from.get_center(), -a0)
+	var local: Dictionary = child.duplicate()
+	local.merge(node.to_dict(), true)
+	local.merge(map_props(local, from, to), true)
+	var placed := DesignNode.from_dict(local)
+	placed.rotate_about(to.get_center(), a1)
+	local.merge(placed.to_dict(), true)
+	return local
 
 
 ## True when a child (as snapshot data) follows its constraints as its parent

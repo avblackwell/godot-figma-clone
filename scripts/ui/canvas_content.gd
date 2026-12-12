@@ -159,7 +159,9 @@ static func collect_children(list: Array, child_map: Dictionary, alpha: float, c
 ## The outline a mask clips to, inside `clip` (empty when nothing shows).
 static func mask_clip(mask: DesignNode, clip: PackedVector2Array) -> PackedVector2Array:
 	var outline := mask.get_outline()
-	if mask.is_group() or mask.type == DesignNode.TYPE_TEXT or mask.type == DesignNode.TYPE_LINE or outline.size() < 3:
+	if mask.is_group():
+		outline = mask.get_corners()
+	elif mask.type == DesignNode.TYPE_TEXT or mask.type == DesignNode.TYPE_LINE or outline.size() < 3:
 		var b := mask.get_bounds()
 		outline = PackedVector2Array([b.position, Vector2(b.end.x, b.position.y), b.end, Vector2(b.position.x, b.end.y)])
 	elif mask.is_vector():

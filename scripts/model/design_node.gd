@@ -29,8 +29,8 @@ extends RefCounted
 ##
 ## Boolean groups are containers too: they combine their children's shapes
 ## with `boolean_op` (PathBoolean.OPS) and paint the result with their own
-## fill and stroke, while the children stay editable. Like a group, a boolean
-## group stores no rotation and DesignDocument fits its box to the result.
+## fill and stroke, while the children stay editable. A boolean group stores
+## no rotation, and DesignDocument fits its box to the result.
 ##
 ## A vector layer can hold several sub-paths (after flattening or a boolean
 ## result): `path_subpaths` lists [vertex count, closed] for each, in order,
@@ -41,8 +41,10 @@ extends RefCounted
 ## `parent_id`. Every layer keeps absolute document coordinates, so moving a
 ## container means moving its descendants too (AppState does that). A group's
 ## position and size always fit its children; DesignDocument keeps them in
-## sync, so like a line a group stores no rotation of its own: turning it turns
-## its children. A frame has its own geometry, fill, stroke and rotation, and
+## sync. A group keeps the angle it was turned by in `rotation` (it never
+## flips): its box fits its children in its own turned frame, so the box and
+## the rotation field turn with it, while turning it also turns its
+## children. A frame has its own geometry, fill, stroke and rotation, and
 ## can clip its children.
 ##
 ## A frame can use auto layout (`layout_mode` horizontal or vertical): its
@@ -1194,10 +1196,17 @@ func intersects_rect(rect: Rect2) -> bool:
 
 # --- Rotation and flipping --------------------------------------------------
 
-## True for layers whose own box can be turned or flipped. Lines turn their
-## end points instead, and groups turn their children.
+## True for layers whose own box can be turned. Lines turn their end points
+## instead. A group keeps an angle too, but its box always fits its children
+## (see DesignDocument), and it never flips (see can_flip()).
 func has_own_rotation() -> bool:
-	return type != TYPE_LINE and type != TYPE_GROUP and type != TYPE_SECTION and type != TYPE_SLICE and type != TYPE_BOOLEAN
+	return type != TYPE_LINE and type != TYPE_SECTION and type != TYPE_SLICE and type != TYPE_BOOLEAN
+
+
+## True for layers whose own box can be mirrored. Flipping a group mirrors
+## its children and turns its angle the other way.
+func can_flip() -> bool:
+	return has_own_rotation() and type != TYPE_GROUP
 
 
 ## Turns the layer about `pivot` by `degrees` (positive is counter-clockwise).
@@ -1235,6 +1244,8 @@ func flip_about(pivot: Vector2, horizontal: bool) -> void:
 	# Mirroring a turned box equals turning the other way with the box's own
 	# axis flipped.
 	rotation = normalize_degrees(-rotation)
+	if not can_flip():
+		return
 	if horizontal:
 		flip_x = not flip_x
 	else:
@@ -1555,6 +1566,7 @@ func apply_dict(data: Dictionary, include_id := true) -> void:
 		prop_values = {}
 	if not has_own_rotation():
 		rotation = 0.0
+	if not can_flip():
 		flip_x = false
 		flip_y = false
 	if type != TYPE_LINE:
