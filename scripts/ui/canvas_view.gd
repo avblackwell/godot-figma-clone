@@ -40,7 +40,7 @@ const SECTION_LABEL_INSET := 8.0
 const SNAP_DISTANCE := 5.0
 const GUIDE_COLOR := Color("#f2493a")
 
-enum Drag { NONE, PAN, MOVE, RESIZE, ROTATE, MARQUEE, CREATE, CREATE_TEXT, TEXT_SELECT, PATH, PLACE, CROP_MOVE, CROP_SCALE }
+enum Drag { NONE, PAN, MOVE, RESIZE, ROTATE, MARQUEE, CREATE, CREATE_TEXT, TEXT_SELECT, PATH, PLACE, CROP_MOVE, CROP_SCALE, GUIDE }
 
 const CARET_BLINK := 0.53
 const TEXT_SELECTION := Color(0.17, 0.55, 0.95, 0.28)
@@ -63,6 +63,13 @@ var outline_mode := false:
 	set(v):
 		outline_mode = v
 		_view_updated()
+## Layout grids on frames (Shift+G).
+var show_layout_grids := true:
+	set(v):
+		show_layout_grids = v
+		queue_redraw()
+## Layout grids and ruler guides.
+var guide_overlay: GuideOverlay
 var show_pixel_grid := true:
 	set(v):
 		show_pixel_grid = v
@@ -157,6 +164,7 @@ func setup(p_state: AppState) -> void:
 	_content = CanvasContent.new(self)
 	_gradient = GradientHandles.new(self)
 	prototype_overlay = PrototypeOverlay.new(self)
+	guide_overlay = GuideOverlay.new(self)
 	state.paint_focus_changed.connect(queue_redraw)
 	effects = EffectsRenderer.new()
 	effects.name = "Effects"
@@ -376,6 +384,10 @@ func _on_mouse_button(mb: InputEventMouseButton) -> void:
 				grab_focus()
 				if _drag != Drag.NONE:
 					return
+				if guide_overlay.ruler_axis_at(mb.position) != -1 and guide_overlay.press(mb.position, mb.alt_pressed):
+					end_text_edit()
+					_begin(Drag.GUIDE, mb.position)
+					return
 				if _space_held or state.tool == AppState.Tool.HAND:
 					_begin(Drag.PAN, mb.position)
 				elif text_session and _text_press(mb):
@@ -488,6 +500,9 @@ func _on_left_press(mb: InputEventMouseButton) -> void:
 	if _rotate_corner_at(mb.position) != -1:
 		_begin_rotate(mb.position)
 		return
+	if not mb.double_click and _crop_id == "" and not state.is_editing_path() and guide_overlay.press(mb.position, mb.alt_pressed):
+		_begin(Drag.GUIDE, mb.position)
+		return
 	if mb.double_click and not mb.shift_pressed:
 		# Double-click goes one level into the selected frame or group.
 		var child := state.pick_child_at(screen_to_world(mb.position), HIT_TOLERANCE / zoom)
@@ -560,6 +575,7 @@ func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 		queue_redraw()
 	if _drag == Drag.NONE:
 		path_tools.hover(pos)
+		guide_overlay.update_hover(pos)
 		_update_hover(pos)
 		return
 	if _drag == Drag.PATH:
@@ -607,6 +623,8 @@ func _on_mouse_motion(mm: InputEventMouseMotion) -> void:
 			_drag_place(world, mm.alt_pressed)
 		Drag.CROP_MOVE, Drag.CROP_SCALE:
 			_drag_crop(world, mm.alt_pressed)
+		Drag.GUIDE:
+			guide_overlay.motion(pos, snap)
 	_last_screen = pos
 	queue_redraw()
 
@@ -643,6 +661,8 @@ func _finish_drag() -> void:
 		Drag.CROP_MOVE, Drag.CROP_SCALE:
 			if was_active:
 				state.commit_props("Crop image", _before, state.snapshot(_before.keys()), true)
+		Drag.GUIDE:
+			guide_overlay.release(_last_screen)
 	_before = {}
 	_roots = []
 	_structure_before = {}
@@ -687,7 +707,42 @@ func _make_snapper(exclude: Array) -> Snapping:
 		var b := node.get_bounds()
 		if view.intersects(b, true):
 			targets.append(b)
-	return Snapping.new(targets, margin, 0.5 if snap_to_pixel_grid else 0.01)
+	var snapper := Snapping.new(targets, margin, 0.5 if snap_to_pixel_grid else 0.01)
+	_add_guide_snaps(snapper, exclude)
+	return snapper
+
+
+## Adds ruler guides and layout grid lines to `snapper`: the page's guides,
+## and the guides and grids of the frames the edited layers sit in (or the
+## frames under the point where the drag started).
+func _add_guide_snaps(snapper: Snapping, exclude: Array) -> void:
+	var frames := {}
+	for id in exclude:
+		for a in state.document.get_ancestors(id):
+			if not exclude.has(a.id):
+				frames[a.id] = a
+	var skip := {}
+	for id in exclude:
+		skip[id] = true
+	var under := state.frame_at(_press_world, skip)
+	if under:
+		frames[under.id] = under
+		for a in state.document.get_ancestors(under.id):
+			frames[a.id] = a
+	if guides_visible():
+		for g in state.document.current_page.guides:
+			snapper.add_lines(int(g["axis"]), [float(g["offset"])])
+	for id in frames:
+		var f: DesignNode = frames[id]
+		if not f.is_frame() or f.is_transformed():
+			continue
+		if guides_visible():
+			for g in f.guides:
+				snapper.add_lines(int(g["axis"]), [f.position[int(g["axis"])] + float(g["offset"])])
+		if show_layout_grids and not f.layout_grids.is_empty():
+			var lines := LayoutGrid.snap_lines(f.layout_grids, f.size)
+			for axis in 2:
+				snapper.add_lines(axis, lines[axis].map(func(v): return f.position[axis] + v))
 
 
 ## A snapper for single points (the pen and point editing): the usual layer
@@ -700,7 +755,10 @@ func make_point_snapper(exclude: Array, points: PackedVector2Array) -> Snapping:
 	var targets := base.targets.duplicate()
 	for p in points:
 		targets.append(Rect2(p, Vector2.ZERO))
-	return Snapping.new(targets, base.threshold, base.epsilon)
+	var snapper := Snapping.new(targets, base.threshold, base.epsilon)
+	for axis in 2:
+		snapper.add_lines(axis, base.lines[axis])
+	return snapper
 
 
 func _px(p: Vector2) -> Vector2:
@@ -716,6 +774,11 @@ func _snap_point(world: Vector2, snap: bool, snap_x := true, snap_y := true) -> 
 func _show_point_guides(p: Vector2, snap: bool) -> void:
 	_guides = _snapper.guides_for_point(p) if snap and _snapper else []
 	_spacing = []
+
+
+## Ruler guides show while the rulers do.
+func guides_visible() -> bool:
+	return show_rulers and present_root_id == ""
 
 
 func get_guides() -> Array:
@@ -1408,7 +1471,10 @@ func _update_cursor(pos := Vector2(-1, -1)) -> void:
 	if pos == Vector2(-1, -1):
 		pos = get_local_mouse_position()
 	var shape := CURSOR_ARROW
-	if _drag == Drag.PAN or _space_held or (state and state.tool == AppState.Tool.HAND):
+	var guide_cursor := guide_overlay.cursor_at(pos) if state and guide_overlay and (_drag == Drag.NONE or _drag == Drag.GUIDE) else -1
+	if _drag == Drag.GUIDE or (guide_cursor != -1 and guide_overlay.ruler_axis_at(pos) != -1):
+		shape = guide_cursor as CursorShape
+	elif _drag == Drag.PAN or _space_held or (state and state.tool == AppState.Tool.HAND):
 		shape = CURSOR_DRAG
 	elif state and (AppState.is_shape_tool(state.tool) or state.tool == AppState.Tool.IMAGE or path_tools.wants_crosshair()):
 		shape = CURSOR_CROSS
@@ -1435,6 +1501,8 @@ func _update_cursor(pos := Vector2(-1, -1)) -> void:
 		elif _drag == Drag.ROTATE or (_drag == Drag.NONE and _rotate_corner_at(pos) != -1):
 			var angle := (pos - world_to_screen(_rotate_pivot)).angle() if _drag == Drag.ROTATE else _rotate_zone_angle(_rotate_corner_at(pos))
 			shape = _use_rotate_cursor(angle)
+		elif guide_cursor != -1 and state.tool == AppState.Tool.MOVE:
+			shape = guide_cursor as CursorShape
 	mouse_default_cursor_shape = shape
 
 
@@ -1484,6 +1552,8 @@ func _draw() -> void:
 	_content.update()
 	if present_root_id != "":
 		return
+	if show_layout_grids:
+		guide_overlay.draw_layout_grids()
 	_draw_frame_labels(state.document.get_child_map()[""])
 	_draw_frame_labels(_labelled_nodes())
 	if not outline_mode:
@@ -1491,12 +1561,14 @@ func _draw() -> void:
 	_draw_component_sets()
 	if show_pixel_grid and zoom >= PIXEL_GRID_MIN_ZOOM:
 		_draw_pixel_grid()
+	guide_overlay.draw_guides()
 	_draw_overlay()
 	_gradient.draw()
 	if prototype_mode:
 		prototype_overlay.draw()
 	if show_rulers:
 		_draw_rulers()
+		guide_overlay.draw_ruler_labels()
 
 
 ## A proxy draws one layer without its effects ("id"), or everything

@@ -41,6 +41,9 @@ static func table() -> Dictionary:
 			"zoom_200": ["Zoom to 200%", 0],
 			"toggle_rulers": ["Rulers", s | KEY_R],
 			"toggle_outlines": ["Outlines", c | KEY_Y],
+			"toggle_layout_grids": ["Layout guides", s | KEY_G],
+			"toggle_lock_guides": ["Lock guides", 0],
+			"remove_all_guides": ["Remove all guides", 0],
 			"toggle_pixel_grid": ["Pixel grid", s | KEY_APOSTROPHE],
 			"toggle_snap_pixel": ["Snap to pixel grid", c | s | KEY_APOSTROPHE],
 			"toggle_snap_objects": ["Snap to objects", 0],
@@ -283,6 +286,8 @@ static func for_event(k: InputEventKey) -> String:
 			return "flip_horizontal" if shift else "tool_hand"
 		KEY_R:
 			return "toggle_rulers" if shift else "tool_rect"
+		KEY_G:
+			return "toggle_layout_grids" if shift else ""
 		KEY_O:
 			return "tool_ellipse"
 		KEY_L:

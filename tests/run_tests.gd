@@ -67,6 +67,7 @@ func _run() -> void:
 	load("res://tests/library_tests.gd").new(self).run_unit()
 	_test("variants and component properties", func(): load("res://tests/variant_tests.gd").new(self).run())
 	_test("masks, sections and slices", func(): load("res://tests/region_tests.gd").new(self).run())
+	_test("layout grids and ruler guides", func(): load("res://tests/guide_tests.gd").new(self).run())
 	_boolean_tests = load("res://tests/boolean_tests.gd").new(self)
 	_boolean_tests.run_unit()
 	await _test_ui()
@@ -96,6 +97,9 @@ func _run() -> void:
 	print("• masks, sections and slices UI")
 	await load("res://tests/region_tests.gd").new(self).run_ui()
 	await _boolean_tests.run_ui()
+	_current = "layout grids and guides UI"
+	print("• layout grids and guides UI")
+	await load("res://tests/guide_tests.gd").new(self).run_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
 

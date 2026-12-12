@@ -25,6 +25,9 @@ var max_value := 1.0e7
 var suffix := ""
 var decimals := 2
 var mixed := false
+## When not "", a value of 0 shows as this word (such as "Auto"), and typing
+## the word sets 0.
+var zero_text := ""
 ## Layer property this field can bind a variable to ("" when it cannot).
 ## Such fields show a variable button on hover.
 var variable_key := "":
@@ -99,6 +102,9 @@ func set_mixed() -> void:
 func _refresh_text() -> void:
 	if bound_name != "":
 		text = bound_name
+		return
+	if zero_text != "" and not mixed and value == 0.0:
+		text = zero_text
 		return
 	text = "Mixed" if mixed else format_number(value, decimals) + suffix
 
@@ -176,6 +182,8 @@ func _commit_text() -> void:
 	if source == "" or source == "Mixed" or (bound_name != "" and text == bound_name):
 		_refresh_text()
 		return
+	if zero_text != "" and source.to_lower() == zero_text.to_lower():
+		source = "0"
 	var expr := Expression.new()
 	if expr.parse(source) != OK:
 		_refresh_text()

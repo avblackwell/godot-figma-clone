@@ -31,6 +31,7 @@ var component_props_section: ComponentPropsSection
 ## (see AppState.import_image_file). Set by the window.
 var image_chooser: Callable
 var effects_section: EffectsSection
+var layout_grid_section: LayoutGridSection
 var _title: Label
 ## Selection actions next to the title: the boolean operation button (shows
 ## the last one used, or the selected boolean group's) and its menu.
@@ -419,6 +420,9 @@ func _build_selection_section() -> void:
 	effects_section.setup(state)
 	effects_section.style_requested.connect(func(anchor): _open_style_picker("effect_style_id", anchor))
 	effects_section.style_edit_requested.connect(func(id, anchor): style_editor.open(id, anchor))
+	layout_grid_section = LayoutGridSection.new()
+	_selection_section.add_child(layout_grid_section)
+	layout_grid_section.setup(state)
 
 
 ## A Fill or Stroke section, in a margin with a separator under it like the
@@ -861,6 +865,7 @@ func _refresh() -> void:
 	_turn_row.visible = not regions
 	_set_section_visible(_appearance_box, not regions)
 	effects_section.visible = not regions
+	layout_grid_section.visible = nodes.all(func(n): return n.is_frame())
 	var masks_only := nodes.all(func(n): return n.is_mask)
 	_mask_row.visible = masks_only
 	if masks_only:
