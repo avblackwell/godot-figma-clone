@@ -15,6 +15,8 @@ func _initialize() -> void:
 
 func _run() -> void:
 	_test("node geometry and hit testing", _test_node_geometry)
+	_test("polygon and star geometry", _test_polygon_star)
+	_test("line caps and arrows", _test_line_caps)
 	_test("node serialization", _test_node_serialization)
 	_test("document add, remove, order", _test_document_basics)
 	_test("document save and load", _test_document_files)
@@ -111,6 +113,81 @@ func _test_node_geometry() -> void:
 	check_eq(l.get_bounds(), Rect2(0, 100, 100, 0), "line bounds are normalised")
 
 
+func _test_polygon_star() -> void:
+	var poly := DesignNode.create(DesignNode.TYPE_POLYGON)
+	poly.size = Vector2(100, 100)
+	check_eq(poly.point_count, 3, "polygons start as triangles")
+	var v := poly.get_vertices()
+	check_eq(v.size(), 3, "triangle has 3 corners")
+	check(v[0].is_equal_approx(Vector2(50, 0)), "triangle apex at top centre (%s)" % v[0])
+	check(v[1].is_equal_approx(Vector2(100, 100)) and v[2].is_equal_approx(Vector2(0, 100)), "triangle base fills the bottom edge")
+	check(poly.hit_test(Vector2(50, 60), 0), "point inside triangle hits")
+	check(not poly.hit_test(Vector2(5, 5), 0), "top-left corner of the box misses the triangle")
+	poly.point_count = 6
+	var hex_bounds := Rect2(poly.get_vertices()[0], Vector2.ZERO)
+	for p in poly.get_vertices():
+		hex_bounds = hex_bounds.expand(p)
+	check(hex_bounds.is_equal_approx(poly.get_bounds()), "polygon corners touch every side of its box")
+
+	var star := DesignNode.create(DesignNode.TYPE_STAR)
+	star.size = Vector2(100, 100)
+	check_eq(star.point_count, 5, "stars start with 5 points")
+	check(is_equal_approx(star.star_ratio, 0.382), "stars start at a 38.2% ratio")
+	check_eq(star.get_vertices().size(), 10, "5-point star has 10 corners")
+	check(star.hit_test(Vector2(50, 55), 0), "star centre hits")
+	check(not star.hit_test(Vector2(50, 95), 0), "gap between the bottom points misses")
+	var unit := DesignNode.regular_vertices(true, 5, 0.5)
+	check(is_equal_approx(unit[1].length(), 0.5), "inner corners sit at the ratio")
+	check(Geometry2D.triangulate_polygon(star.get_outline()).size() > 0, "star triangulates")
+
+	star.corner_radius = 8
+	var rounded := star.get_outline()
+	check(rounded.size() > 10, "rounded star has arc points")
+	check(Geometry2D.triangulate_polygon(rounded).size() > 0, "rounded star triangulates")
+	var sharp_tip := star.get_vertices()[0]
+	var min_y := 1.0e9
+	for p in rounded:
+		min_y = minf(min_y, p.y)
+	check(min_y > sharp_tip.y + 0.5, "rounding pulls the top point in")
+	star.corner_radius = 10000
+	check(Geometry2D.triangulate_polygon(star.get_outline()).size() > 0, "huge radius still triangulates")
+
+
+func _test_line_caps() -> void:
+	var arrow := DesignNode.create_arrow()
+	check_eq(arrow.type, DesignNode.TYPE_LINE, "arrows are lines")
+	check_eq(arrow.end_cap, DesignNode.CAP_LINE_ARROW, "arrow tool adds a line arrow at the end")
+	check_eq(arrow.start_cap, DesignNode.CAP_NONE, "arrow start is plain")
+	check(arrow.is_arrow(), "arrow is recognised")
+	check_eq(arrow.get_icon(), "arrow", "arrow gets its own layer icon")
+	arrow.position = Vector2(0, 0)
+	arrow.size = Vector2(100, 0)
+	var geo := arrow.get_line_geometry()
+	check_eq(geo["strokes"].size(), 1, "line arrow is one stroked chevron")
+	var chevron: PackedVector2Array = geo["strokes"][0]
+	check_eq(chevron[1], Vector2(100, 0), "chevron tip sits on the end point")
+	check(chevron[0].x < 100 and chevron[2].x < 100, "chevron points back along the line")
+
+	arrow.end_cap = DesignNode.CAP_TRIANGLE_ARROW
+	arrow.start_cap = DesignNode.CAP_CIRCLE_ARROW
+	geo = arrow.get_line_geometry()
+	check_eq(geo["fills"].size(), 2, "triangle and circle caps are filled")
+	var shaft: PackedVector2Array = geo["shaft"]
+	check(shaft[1].x < 100, "shaft stops short of a triangle tip")
+	check_eq(shaft[0], Vector2(0, 0), "shaft runs into the circle")
+	arrow.start_cap = DesignNode.CAP_SQUARE
+	arrow.end_cap = DesignNode.CAP_NONE
+	shaft = arrow.get_line_geometry()["shaft"]
+	check(shaft[0].x < 0, "square cap extends the line")
+	check(not arrow.is_arrow(), "a square cap alone is not an arrow")
+
+	var short := DesignNode.create_arrow()
+	short.end_cap = DesignNode.CAP_TRIANGLE_ARROW
+	short.size = Vector2(4, 0)
+	shaft = short.get_line_geometry()["shaft"]
+	check(shaft[1].x >= shaft[0].x, "short arrows never invert their shaft")
+
+
 func _test_node_serialization() -> void:
 	var r := _rect(1.5, 2, 30, 40)
 	r.name = "Card"
@@ -123,6 +200,19 @@ func _test_node_serialization() -> void:
 	var copy := DesignNode.from_dict(r.to_dict())
 	check_eq(copy.to_dict(), r.to_dict(), "round trip keeps every property")
 	check(DesignNode.from_dict({"type": "triangle"}) == null, "unknown type is rejected")
+	var star := DesignNode.create(DesignNode.TYPE_STAR)
+	star.point_count = 7
+	star.star_ratio = 0.6
+	check_eq(DesignNode.from_dict(star.to_dict()).to_dict(), star.to_dict(), "star round trip")
+	var arrow := DesignNode.create_arrow()
+	arrow.start_cap = DesignNode.CAP_DIAMOND_ARROW
+	check_eq(DesignNode.from_dict(arrow.to_dict()).to_dict(), arrow.to_dict(), "arrow round trip")
+	var clamped := DesignNode.from_dict({"type": "polygon", "point_count": 1, "star_ratio": 5, "end_cap": "bogus"})
+	check_eq(clamped.point_count, 3, "point count is at least 3")
+	check_eq(clamped.star_ratio, 1.0, "ratio is at most 100%")
+	check_eq(clamped.end_cap, DesignNode.CAP_NONE, "unknown caps fall back to none")
+	var old := DesignNode.from_dict({"type": "star"})
+	check_eq(old.point_count, 5, "stars without a count get 5 points")
 	var partial := DesignNode.from_dict({"type": "ellipse", "x": 5})
 	check_eq(partial.position, Vector2(5, 0), "partial dict uses defaults")
 	check(partial.id != "", "missing id gets generated")
@@ -1370,6 +1460,70 @@ func _test_ui() -> void:
 	check(ws.layers.get_row(rect.id).visible and not ws.layers.get_row(ellipse.id).visible, "find filters layers by name")
 	ws.layers.show_search(false)
 	check(ws.layers.get_row(ellipse.id).visible, "closing find shows all layers")
+
+	# Shape tools: arrow, polygon and star.
+	state.clear_selection()
+	check(_key(main, KEY_L, false, true), "Shift+L selects the arrow tool")
+	check_eq(state.tool, AppState.Tool.ARROW, "arrow tool active")
+	check_eq(ws._shape_button.icon_name, "arrow", "shape button shows the arrow")
+	origin = canvas.world_to_screen(Vector2.ZERO)
+	_drag(canvas, origin + Vector2(600, -100), origin + Vector2(680, -100))
+	var arrow: DesignNode = state.get_selected_nodes()[0]
+	check_eq(arrow.name, "Arrow 1", "arrow named")
+	check_eq(arrow.end_cap, DesignNode.CAP_LINE_ARROW, "drawn arrow has an end cap")
+	check_eq(arrow.size, Vector2(80, 0), "arrow follows the drag")
+	check_eq(state.undo_redo.get_current_action_name(), "Add arrow", "undo names the arrow")
+	await process_frame
+	check(props._caps_row.visible, "line selection shows start and end points")
+	check_eq(props._end_cap.get_item_metadata(props._end_cap.selected), DesignNode.CAP_LINE_ARROW, "end point menu shows the cap")
+	props._end_cap.select(DesignNode.CAPS.find(DesignNode.CAP_TRIANGLE_ARROW))
+	props._on_cap_selected(props._end_cap.selected, props._end_cap, "end_cap")
+	check_eq(arrow.end_cap, DesignNode.CAP_TRIANGLE_ARROW, "end point menu changes the cap")
+	props._on_swap_caps()
+	check(arrow.start_cap == DesignNode.CAP_TRIANGLE_ARROW and arrow.end_cap == DesignNode.CAP_NONE, "swap moves the cap to the start")
+	_key(main, KEY_Z, true)
+	check_eq(arrow.end_cap, DesignNode.CAP_TRIANGLE_ARROW, "swap undone")
+
+	main.run_command("tool_polygon")
+	check_eq(ws._shape_button.icon_name, "polygon", "shape button shows the polygon")
+	_mouse(canvas, origin + Vector2(600, 100), true)
+	_mouse(canvas, origin + Vector2(600, 100), false)
+	var poly: DesignNode = state.get_selected_nodes()[0]
+	check_eq(poly.type, DesignNode.TYPE_POLYGON, "click places a polygon")
+	check_eq(poly.size, Vector2(100, 100), "polygon has the default size")
+	check_eq(poly.name, "Polygon 1", "polygon named")
+	await process_frame
+	check(props._shape_row.visible and not props._ratio_field.visible, "polygon shows count but not ratio")
+	check(props._radius_field.visible, "polygon shows corner radius")
+	var count: NumberField = props._fields["point_count"]
+	check_eq(count.value, 3.0, "count field shows 3")
+	count.text = "8"
+	count._commit_text()
+	check_eq(poly.point_count, 8, "typing a count changes the polygon")
+	_key(main, KEY_Z, true)
+	check_eq(poly.point_count, 3, "count change undone")
+
+	main.run_command("tool_star")
+	_drag(canvas, origin + Vector2(800, 100), origin + Vector2(860, 130), true)
+	var star: DesignNode = state.get_selected_nodes()[0]
+	check_eq(star.type, DesignNode.TYPE_STAR, "drag draws a star")
+	check_eq(star.size, Vector2(60, 60), "shift keeps the star square")
+	await process_frame
+	check(props._ratio_field.visible, "star shows the ratio")
+	var ratio: NumberField = props._fields["star_ratio"]
+	check(is_equal_approx(ratio.value, 38.2), "ratio field shows 38.2%")
+	ratio.text = "50"
+	ratio._commit_text()
+	check(is_equal_approx(star.star_ratio, 0.5), "typing a ratio changes the star")
+	state.set_selection([poly.id, star.id])
+	await process_frame
+	check(props._shape_row.visible and not props._ratio_field.visible, "mixed polygon and star hide the ratio")
+	check(props._fields["point_count"].mixed, "count shows Mixed for 3 and 5")
+	var snap := state.document.to_dict()
+	var reopened := DesignDocument.new()
+	check_eq(reopened.load_dict(JSON.parse_string(JSON.stringify(snap))), OK, "document with new shapes loads")
+	check_eq(reopened.to_dict(), snap, "new shapes survive a JSON round trip")
+	state.delete_nodes([arrow.id, poly.id, star.id])
 
 	# Zoom commands.
 	_key(main, KEY_0, false, true)

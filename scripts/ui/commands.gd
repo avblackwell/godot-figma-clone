@@ -68,6 +68,9 @@ static func table() -> Dictionary:
 			"tool_rect": ["Rectangle", KEY_R],
 			"tool_ellipse": ["Ellipse", KEY_O],
 			"tool_line": ["Line", KEY_L],
+			"tool_arrow": ["Arrow", s | KEY_L],
+			"tool_polygon": ["Polygon", 0],
+			"tool_star": ["Star", 0],
 			"tool_pen": ["Pen", KEY_P],
 			"tool_pencil": ["Pencil", s | KEY_P],
 			"tool_frame": ["Frame", KEY_F],
@@ -217,7 +220,7 @@ static func for_event(k: InputEventKey) -> String:
 		KEY_O:
 			return "tool_ellipse"
 		KEY_L:
-			return "tool_line"
+			return "tool_arrow" if shift else "tool_line"
 		KEY_P:
 			return "tool_pencil" if shift else "tool_pen"
 		KEY_T:
