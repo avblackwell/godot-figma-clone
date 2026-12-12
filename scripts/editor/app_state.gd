@@ -18,7 +18,10 @@ signal file_state_changed
 ## Point editing of a vector layer started, ended, or its selected points changed.
 signal path_edit_changed
 
-enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL, IMAGE }
+enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME, TEXT, PEN, PENCIL, ARROW, POLYGON, STAR, IMAGE }
+
+## Shape tools in the order the toolbar's shape menu lists them.
+const SHAPE_TOOLS := [Tool.RECT, Tool.LINE, Tool.ARROW, Tool.ELLIPSE, Tool.POLYGON, Tool.STAR]
 
 const CLIPBOARD_FORMAT := "godot-design-clipboard"
 
@@ -61,11 +64,44 @@ static func node_type_for_tool(t: int) -> String:
 			return DesignNode.TYPE_RECT
 		Tool.ELLIPSE:
 			return DesignNode.TYPE_ELLIPSE
-		Tool.LINE:
+		Tool.LINE, Tool.ARROW:
 			return DesignNode.TYPE_LINE
+		Tool.POLYGON:
+			return DesignNode.TYPE_POLYGON
+		Tool.STAR:
+			return DesignNode.TYPE_STAR
 		Tool.FRAME:
 			return DesignNode.TYPE_FRAME
 	return ""
+
+
+## A new, unnamed layer of the kind `t` draws.
+static func create_node_for_tool(t: int) -> DesignNode:
+	if t == Tool.ARROW:
+		return DesignNode.create_arrow()
+	return DesignNode.create(node_type_for_tool(t))
+
+
+static func tool_label(t: int) -> String:
+	match t:
+		Tool.MOVE:
+			return "Move"
+		Tool.HAND:
+			return "Hand tool"
+		Tool.ARROW:
+			return "Arrow"
+	return DesignNode.type_label(node_type_for_tool(t))
+
+
+static func tool_icon(t: int) -> String:
+	match t:
+		Tool.MOVE:
+			return "move"
+		Tool.HAND:
+			return "hand"
+		Tool.ARROW:
+			return "arrow"
+	return node_type_for_tool(t)
 
 
 static func is_shape_tool(t: int) -> bool:
@@ -236,7 +272,7 @@ func _on_version_changed() -> void:
 func set_tool(t: int) -> void:
 	if t != Tool.IMAGE:
 		pending_images = []
-	if t in [Tool.RECT, Tool.ELLIPSE, Tool.LINE]:
+	if t in SHAPE_TOOLS:
 		last_shape_tool = t
 	if tool == t:
 		return
@@ -1268,7 +1304,7 @@ func make_image_node(entry: Dictionary, center: Vector2) -> DesignNode:
 	var node := DesignNode.create(DesignNode.TYPE_RECT)
 	var key: String = entry["hash"]
 	var label := str(entry.get("name", ""))
-	node.name = label if label != "" else document.next_name_for("Image")
+	node.name = label if label != "" else document.next_name(DesignNode.TYPE_RECT, "Image")
 	node.size = document.get_image_size(key).max(Vector2.ONE)
 	node.position = (center - node.size * 0.5).round()
 	node.fill = Color(DesignNode.DEFAULT_FILL, 1.0)

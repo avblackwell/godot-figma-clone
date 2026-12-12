@@ -40,6 +40,7 @@ var _subtitle_label: Label
 var _zoom_button: Button
 var _move_button: ToolbarButton
 var _shape_button: ToolbarButton
+var _shape_menu: PopupMenu
 var _pen_button: ToolbarButton
 ## The drawing tool the toolbar's pen button shows (last one used).
 var _last_pen_tool: int = AppState.Tool.PEN
@@ -207,6 +208,12 @@ func run_command(command: String) -> void:
 			state.set_tool(AppState.Tool.ELLIPSE)
 		"tool_line":
 			state.set_tool(AppState.Tool.LINE)
+		"tool_arrow":
+			state.set_tool(AppState.Tool.ARROW)
+		"tool_polygon":
+			state.set_tool(AppState.Tool.POLYGON)
+		"tool_star":
+			state.set_tool(AppState.Tool.STAR)
 		"tool_pen":
 			state.set_tool(AppState.Tool.PEN)
 		"tool_pencil":
@@ -527,7 +534,14 @@ func _build_toolbar() -> PanelContainer:
 	var shape_more := ToolbarButton.new("chevron_down", "Shape tools", Vector2(16, 32))
 	shape_more.icon_size = 12
 	row.add_child(shape_more)
-	var shape_menu := Commands.make_menu(["tool_rect", "tool_line", "tool_ellipse", "-", "tool_image"], _send)
+	_shape_menu = Commands.make_menu(["tool_rect", "tool_line", "tool_arrow", "tool_ellipse", "tool_polygon", "tool_star"], _send)
+	# The menu marks the shape the button currently shows.
+	for i in _shape_menu.item_count:
+		_shape_menu.set_item_as_radio_checkable(i, true)
+	_shape_menu.add_separator()
+	_shape_menu.add_item(Commands.label("tool_image"), -1, Commands.accel("tool_image"))
+	_shape_menu.set_item_metadata(_shape_menu.item_count - 1, "tool_image")
+	var shape_menu := _shape_menu
 	shape_more.add_child(shape_menu)
 	shape_more.pressed.connect(func(): _popup_above(shape_menu, _shape_button))
 
@@ -659,16 +673,19 @@ func _update_tool_buttons() -> void:
 	_move_button.tooltip_text = "Hand tool (H)" if t == AppState.Tool.HAND else "Move (V)"
 	_move_button.active = t == AppState.Tool.MOVE or t == AppState.Tool.HAND
 	var shape := state.last_shape_tool
-	_shape_button.icon_name = AppState.node_type_for_tool(shape)
-	_shape_button.tooltip_text = {AppState.Tool.RECT: "Rectangle (R)", AppState.Tool.ELLIPSE: "Ellipse (O)", AppState.Tool.LINE: "Line (L)"}[shape]
-	_shape_button.active = AppState.is_shape_tool(t)
+	var shape_command := "tool_" + AppState.tool_icon(shape)
+	_shape_button.icon_name = AppState.tool_icon(shape)
+	var keys := Commands.shortcut_text(shape_command)
+	_shape_button.tooltip_text = Commands.label(shape_command) + (" (%s)" % keys if keys != "" else "")
+	for i in _shape_menu.item_count:
+		_shape_menu.set_item_checked(i, _shape_menu.get_item_metadata(i) == shape_command)
 	if t == AppState.Tool.PEN or t == AppState.Tool.PENCIL:
 		_last_pen_tool = t
 	var pencil := _last_pen_tool == AppState.Tool.PENCIL
 	_pen_button.icon_name = "pencil" if pencil else "pen"
 	_pen_button.tooltip_text = "Pencil (Shift+P)" if pencil else "Pen (P)"
 	_pen_button.active = t == AppState.Tool.PEN or t == AppState.Tool.PENCIL
-	_shape_button.active = t in [AppState.Tool.RECT, AppState.Tool.ELLIPSE, AppState.Tool.LINE, AppState.Tool.IMAGE]
+	_shape_button.active = t in AppState.SHAPE_TOOLS or t == AppState.Tool.IMAGE
 	_frame_button.active = t == AppState.Tool.FRAME
 	_text_button.active = t == AppState.Tool.TEXT
 

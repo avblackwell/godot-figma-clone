@@ -65,7 +65,7 @@ func _draw() -> void:
 	var x := _indent()
 	if has_children:
 		Icons.draw(self, "chevron_down" if panel.is_expanded(node_id) else "chevron_right", _arrow_rect(), UiTheme.TEXT_SECONDARY)
-	Icons.draw(self, "image" if node.has_image_fill() else node.type, Rect2(Vector2(x + 18, (size.y - 14) * 0.5), Vector2(14, 14)), icon_color)
+	Icons.draw(self, node.get_icon(), Rect2(Vector2(x + 18, (size.y - 14) * 0.5), Vector2(14, 14)), icon_color)
 	if _rename_edit == null:
 		var font := get_theme_font("font", "Label")
 		var fs := get_theme_font_size("font_size", "Label")
