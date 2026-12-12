@@ -83,6 +83,7 @@ func setup(p_state: AppState) -> void:
 	_menu.id_pressed.connect(_on_menu_id)
 	add_child(_menu)
 
+	state.dev_mode_changed.connect(func(): _add_button.visible = not state.dev_mode)
 	state.document.pages_changed.connect(_queue_rebuild)
 	state.document.current_page_changed.connect(_on_current_page_changed)
 	_rebuild()
@@ -105,6 +106,8 @@ func set_collapsed(value: bool) -> void:
 # --- Actions ----------------------------------------------------------------
 
 func add_page() -> void:
+	if state.dev_mode:
+		return
 	get_viewport().gui_release_focus()
 	if collapsed:
 		set_collapsed(false)

@@ -22,6 +22,8 @@ var pages: PagesPanel
 var assets: AssetsPanel
 var properties: PropertiesPanel
 var prototype: PrototypePanel
+## Dev Mode's right panel (see set_dev_mode()).
+var inspect: InspectPanel
 ## "design" or "prototype": the tab the right panel shows.
 var right_tab := "design"
 ## Runs a command by name (set by the window, which also handles app-level
@@ -48,6 +50,12 @@ var _design_scroll: ScrollContainer
 var _prototype_scroll: ScrollContainer
 var _design_tab: Button
 var _prototype_tab: Button
+var _inspect_tab: Button
+var _inspect_scroll: ScrollContainer
+var _present_button: ToolbarButton
+var _dev_toggle: DevModeToggle
+## Tool bar controls that only make sense while editing.
+var _edit_tools: Array = []
 var _mini_bar: Control
 var _mini_title: Label
 var _toolbar: Control
@@ -108,6 +116,11 @@ func is_pristine() -> bool:
 func run_command(command: String) -> void:
 	if canvas.is_dragging():
 		return
+	if state.dev_mode and not Commands.allowed_in_dev_mode(command):
+		return
+	if command == "toggle_dev_mode":
+		set_dev_mode(not state.dev_mode)
+		return
 	if not command.begins_with("tool_") and not command.begins_with("zoom"):
 		canvas.finish_path_session()
 	if state.is_editing_path():
@@ -167,7 +180,7 @@ func run_command(command: String) -> void:
 			state.remove_auto_layout()
 		"select_children":
 			var picked := state.get_selected_nodes()
-			if picked.size() == 1 and picked[0].type == DesignNode.TYPE_TEXT:
+			if picked.size() == 1 and picked[0].type == DesignNode.TYPE_TEXT and not state.dev_mode:
 				canvas.begin_text_edit(picked[0].id, true)
 			else:
 				state.select_children()
@@ -464,6 +477,14 @@ func _build() -> void:
 	prototype = PrototypePanel.new()
 	prototype.size_flags_horizontal = SIZE_EXPAND_FILL
 	_prototype_scroll.add_child(prototype)
+	_inspect_scroll = ScrollContainer.new()
+	_inspect_scroll.size_flags_vertical = SIZE_EXPAND_FILL
+	_inspect_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_inspect_scroll.visible = false
+	right_box.add_child(_inspect_scroll)
+	inspect = InspectPanel.new()
+	inspect.size_flags_horizontal = SIZE_EXPAND_FILL
+	_inspect_scroll.add_child(inspect)
 
 	canvas.setup(state)
 	canvas.shortcut_handler = func(e): return shortcut_handler.call(e) if shortcut_handler.is_valid() else false
@@ -471,7 +492,9 @@ func _build() -> void:
 	layers.setup(state)
 	pages.setup(state)
 	assets.setup(state)
-	assets.insert_handler = func(id): state.create_instance(id, canvas.get_view_center())
+	assets.insert_handler = func(id):
+		if not state.dev_mode:
+			state.create_instance(id, canvas.get_view_center())
 	assets.go_to_handler = func(id):
 		var page := state.document.find_page_of(id)
 		if page:
@@ -484,6 +507,14 @@ func _build() -> void:
 	properties.crop_requested.connect(canvas.begin_crop_edit)
 	prototype.setup(state)
 	prototype.present_requested.connect(func(id): present_requested.emit(id))
+	inspect.setup(state)
+	inspect.focus_requested.connect(func(id):
+		state.set_selection([id])
+		canvas.zoom_to_selection())
+	inspect.export_requested.connect(func(t): export_requested.emit(t))
+	inspect.go_to_main_requested.connect(go_to_main_component)
+	inspect.spacing_hovered.connect(func(id): canvas.spacing_overlay_id = id)
+	state.dev_mode_changed.connect(_on_dev_mode_changed)
 
 	_context_menu = Commands.make_menu([], _send)
 	add_child(_context_menu)
@@ -579,12 +610,17 @@ func _build_right_header() -> Control:
 	row.add_child(_design_tab)
 	_prototype_tab = _tab_button("Prototype", "prototype")
 	row.add_child(_prototype_tab)
+	_inspect_tab = _tab_button("Inspect", "inspect")
+	_style_tab(_inspect_tab, true)
+	_inspect_tab.visible = false
+	row.add_child(_inspect_tab)
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = SIZE_EXPAND_FILL
 	row.add_child(spacer)
 	var present := ToolbarButton.new("play", "Present (%s)" % Commands.shortcut_text("present"), Vector2(28, 32))
 	present.pressed.connect(func(): _send("present"))
 	row.add_child(present)
+	_present_button = present
 	_zoom_button = Button.new()
 	_zoom_button.focus_mode = FOCUS_NONE
 	_zoom_button.custom_minimum_size = Vector2(60, 32)
@@ -629,14 +665,57 @@ func _style_tab(b: Button, active: bool) -> void:
 ## Shows the Design or Prototype tab of the right panel. The canvas shows
 ## prototype connections while the Prototype tab is open.
 func set_right_tab(tab: String) -> void:
+	if tab == "inspect":
+		return
 	right_tab = "prototype" if tab == "prototype" else "design"
 	if _design_scroll == null:
+		return
+	if state.dev_mode:
+		# Dev Mode keeps the Inspect tab; the choice applies when it ends.
 		return
 	_design_scroll.visible = right_tab == "design"
 	_prototype_scroll.visible = right_tab == "prototype"
 	_style_tab(_design_tab, right_tab == "design")
 	_style_tab(_prototype_tab, right_tab == "prototype")
 	canvas.prototype_mode = right_tab == "prototype"
+
+
+## Turns Dev Mode on or off: a read-only view of the file where the right
+## panel inspects the selection (InspectPanel), clicks pick the layer under
+## the pointer, hovering measures distances, and editing is switched off.
+func set_dev_mode(on: bool) -> void:
+	state.set_dev_mode(on)
+
+
+func _on_dev_mode_changed() -> void:
+	var on := state.dev_mode
+	if on:
+		canvas.end_text_edit()
+		canvas.end_crop_edit()
+		canvas.finish_path_session()
+		if _left_mode == "assets":
+			_show_left("layers")
+	canvas.dev_mode = on
+	canvas.spacing_overlay_id = ""
+	_design_tab.visible = not on
+	_prototype_tab.visible = not on
+	_inspect_tab.visible = on
+	_inspect_scroll.visible = on
+	if on:
+		_design_scroll.visible = false
+		_prototype_scroll.visible = false
+		canvas.prototype_mode = false
+		inspect.refresh()
+	else:
+		set_right_tab(right_tab)
+	for c in _edit_tools:
+		c.visible = not on
+	_dev_toggle.on = on
+	# Shrink or grow the tool bar around the tools it now shows.
+	_toolbar.reset_size()
+	_toolbar.set_anchors_and_offsets_preset(PRESET_CENTER_BOTTOM, PRESET_MODE_MINSIZE, 16)
+	_update_panels()
+	canvas.queue_redraw()
 
 
 func _update_view_menu() -> void:
@@ -712,12 +791,21 @@ func _build_toolbar() -> PanelContainer:
 	_text_button.pressed.connect(func(): state.set_tool(AppState.Tool.TEXT))
 	row.add_child(_text_button)
 
+	_edit_tools = [_frame_button, frame_more, _shape_button, shape_more, _pen_button, pen_more, _text_button]
+
 	var sep := VSeparator.new()
 	sep.custom_minimum_size = Vector2(9, 0)
 	row.add_child(sep)
 	var actions := ToolbarButton.new("actions", "Actions (%s)" % Commands.shortcut_text("quick_actions"))
 	actions.pressed.connect(func(): _send("quick_actions"))
 	row.add_child(actions)
+	var sep2 := VSeparator.new()
+	sep2.custom_minimum_size = Vector2(9, 0)
+	row.add_child(sep2)
+	_dev_toggle = DevModeToggle.new()
+	_dev_toggle.tooltip_text = "Dev Mode (%s)" % Commands.shortcut_text("toggle_dev_mode")
+	_dev_toggle.pressed.connect(func(): _send("toggle_dev_mode"))
+	row.add_child(_dev_toggle)
 	return panel
 
 
@@ -759,7 +847,11 @@ func _popup_above(menu: PopupMenu, anchor: Control) -> void:
 
 func _show_context_menu(screen_position: Vector2) -> void:
 	var items := ["paste", "-", "select_all", "-", "zoom_fit"]
-	if not state.selection.is_empty():
+	if state.dev_mode:
+		items = ["select_all", "-", "zoom_fit"]
+		if not state.selection.is_empty():
+			items = ["copy", "-", "select_parent", "zoom_selection", "-", "zoom_fit"]
+	elif not state.selection.is_empty():
 		items = ["copy", "cut", "paste", "duplicate", "delete", "rename", "-", "frame_selection", "group"]
 		if state.get_selected_nodes().any(func(n): return n.is_container()):
 			items.append("ungroup")

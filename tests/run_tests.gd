@@ -100,6 +100,10 @@ func _run() -> void:
 	_current = "scale tool, selection colors and bulk rename UI"
 	print("• scale tool, selection colors and bulk rename UI")
 	await load("res://tests/editing_tools_tests.gd").new(self).run_ui()
+	_test("dev mode inspect", func(): load("res://tests/dev_mode_tests.gd").new(self).run())
+	_current = "dev mode UI"
+	print("• dev mode UI")
+	await load("res://tests/dev_mode_tests.gd").new(self).run_ui()
 	print("\n%d checks, %d failed" % [_checks, _failures])
 	quit(1 if _failures > 0 else 0)
 

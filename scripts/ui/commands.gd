@@ -117,8 +117,22 @@ static func table() -> Dictionary:
 			"present": ["Present", c | a | KEY_ENTER],
 			"show_design": ["Show design panel", a | KEY_8],
 			"show_prototype": ["Show prototype panel", a | KEY_9],
+			"toggle_dev_mode": ["Dev Mode", s | KEY_D],
 		}
 	return _table
+
+
+## Commands that leave the document as it is, the only ones Dev Mode runs.
+const DEV_MODE_COMMANDS := ["new", "open", "save", "save_as", "export", "close_tab", "next_tab", "previous_tab",
+	"quit", "copy", "select_all", "deselect", "find", "quick_actions", "zoom_in", "zoom_out", "zoom_fit",
+	"zoom_selection", "zoom_50", "zoom_100", "zoom_200", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid",
+	"toggle_snap_pixel", "toggle_snap_objects", "toggle_minimize", "toggle_ui", "tool_move", "tool_hand",
+	"previous_page", "next_page", "select_children", "select_parent", "go_to_main", "assets", "present",
+	"toggle_dev_mode"]
+
+
+static func allowed_in_dev_mode(command: String) -> bool:
+	return DEV_MODE_COMMANDS.has(command)
 
 
 static func label(command: String) -> String:
@@ -281,6 +295,8 @@ static func for_event(k: InputEventKey) -> String:
 				return "align_bottom"
 		return ""
 	match code:
+		KEY_D:
+			return "toggle_dev_mode" if shift else ""
 		KEY_V:
 			return "flip_vertical" if shift else "tool_move"
 		KEY_H:
