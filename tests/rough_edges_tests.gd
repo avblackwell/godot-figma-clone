@@ -44,6 +44,7 @@ func run() -> void:
 	_test_turned_group_resize()
 	_test_snap_along()
 	_test_exclude_again()
+	_test_thumbnail_effects()
 
 
 func run_ui() -> void:
@@ -275,3 +276,33 @@ func _test_exclude_again() -> void:
 		var direct := PathBoolean.combine(ops, PathBoolean.OP_EXCLUDE)
 		var want := _area(direct)
 		check_near(_area(again), want, "an Exclude result combined again keeps its shape (case %d)" % (i + 1), 2.0 + want * 0.003)
+
+
+# --- Home tab thumbnails ---------------------------------------------------------
+
+func _test_thumbnail_effects() -> void:
+	var doc := DesignDocument.new()
+	var r := _node(DesignNode.TYPE_RECT, 0, 0, 100, 100)
+	r.fill = Color.WHITE
+	var shadow := DesignEffect.create(DesignEffect.DROP_SHADOW)
+	shadow["y"] = 40.0
+	shadow["blur"] = 0.0
+	shadow["color"] = Color.BLACK.to_html(true)
+	r.effects = [shadow]
+	doc.add_node(r)
+	var path := "user://thumbnail_effects_test.gdesign"
+	check_eq(doc.save_to_file(path), OK, "saved a file with a shadow")
+	var thumb := DocThumbnail.new()
+	thumb.size = Vector2(200, 200)
+	thumb.load_file(path)
+	var preview := thumb.get_preview()
+	check(preview != null, "the thumbnail renders a preview")
+	if preview:
+		var img := preview.get_image()
+		# The page is 100 × 140 with the shadow: white on top, black below.
+		var top := img.get_pixel(img.get_width() / 2, img.get_height() / 10)
+		var bottom := img.get_pixel(img.get_width() / 2, img.get_height() - 3)
+		check(top.r > 0.9 and top.a > 0.9, "the layer itself shows")
+		check(bottom.r < 0.1 and bottom.a > 0.9, "its drop shadow shows below it")
+	thumb.free()
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
