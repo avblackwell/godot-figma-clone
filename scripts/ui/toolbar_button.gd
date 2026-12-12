@@ -10,6 +10,8 @@ var active := false:
 var icon_size := 16.0
 ## Selected look for navigation items: soft background instead of solid accent.
 var soft_active := false
+## Drawn as one option of a segmented control (white chip when active).
+var segment := false
 
 
 func _init(p_icon := "", p_tooltip := "", p_size := Vector2(32, 32)) -> void:
@@ -27,6 +29,8 @@ func _draw() -> void:
 	var color := UiTheme.TEXT
 	if disabled:
 		color = Color(UiTheme.TEXT, 0.3)
+	elif active and segment:
+		draw_style_box(UiTheme.bordered(UiTheme.PANEL, UiTheme.BORDER, 4), r)
 	elif active and soft_active:
 		draw_style_box(UiTheme.box(UiTheme.HOVER.darkened(0.03), 6), r)
 	elif active:

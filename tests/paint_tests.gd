@@ -161,27 +161,54 @@ func _test_stroke_band() -> void:
 	check_eq(absf(line["outer"][0].y - line["inner"][0].y), 4.0, "open paths always stroke on centre")
 
 
+func _plan(nodes: Array, outline := false) -> Array:
+	var doc := DesignDocument.new()
+	for n in nodes:
+		doc.add_node(n)
+	return CanvasContent.plan(CanvasContent.collect(doc, outline))
+
+
 func _test_plan() -> void:
 	var a := _rect()
 	var b := _rect()
 	var c := _rect()
-	check_eq(CanvasContent.plan([a, b, c]).size(), 1, "normal layers share one surface")
+	check_eq(_plan([a, b, c]).size(), 1, "normal layers share one surface")
 	b.blend_mode = "multiply"
-	var plan := CanvasContent.plan([a, b, c])
+	var plan := _plan([a, b, c])
 	check_eq(plan.size(), 3, "a blended layer gets its own surface")
 	check_eq(plan[1]["blend"], "multiply", "with its blend mode")
-	check_eq(plan[2]["items"][0][0], c, "layers above go back to normal")
+	check_eq(plan[2]["items"][0]["node"], c, "layers above go back to normal")
 	b.blend_mode = Paint.BLEND_NORMAL
 	var top := Paint.solid(Color.RED)
 	top["blend"] = "screen"
 	b.fills = [Paint.solid(Color.WHITE), top]
-	plan = CanvasContent.plan([a, b, c])
+	plan = _plan([a, b, c])
 	check_eq(plan.size(), 3, "a blended fill splits only that fill out")
-	check_eq(plan[0]["items"][1], [b, ["fills", 0]], "the layer's normal fill stays on the shared surface")
-	check_eq(plan[1]["items"][0], [b, ["fills", 1]], "the blended fill gets the next surface")
-	check_eq(CanvasContent.plan([a, b, c], true).size(), 1, "outline mode never blends")
+	check_eq([plan[0]["items"][1]["node"], plan[0]["items"][1]["index"]], [b, 0], "the layer's normal fill stays on the shared surface")
+	check_eq([plan[1]["items"][0]["node"], plan[1]["items"][0]["index"]], [b, 1], "the blended fill gets the next surface")
+	check_eq(_plan([a, b, c], true).size(), 1, "outline mode never blends")
+
+	# Frames: children inherit a frame's blend mode, Pass through does not.
+	var frame := DesignNode.create(DesignNode.TYPE_FRAME)
+	frame.size = Vector2(100, 100)
+	check_eq(frame.blend_mode, Paint.BLEND_PASS_THROUGH, "frames pass through by default")
+	var child := _rect()
+	child.parent_id = frame.id
+	check_eq(_plan([frame, child]).size(), 1, "a pass-through frame adds no surfaces")
+	frame.blend_mode = "darken"
+	var ops := CanvasContent.collect(_doc([frame, child]))
+	check(ops.all(func(op): return op["blend"] == "darken"), "a blended frame blends its children")
+	check(ops.any(func(op): return op["node"] == child and not op["clip"].is_empty()), "frame children are clipped")
+
 	check(CanvasContent.blend_material("multiply") != null, "blend shader material builds")
 	check(CanvasContent.blend_material("normal") == null, "normal needs no shader")
+
+
+func _doc(nodes: Array) -> DesignDocument:
+	var doc := DesignDocument.new()
+	for n in nodes:
+		doc.add_node(n)
+	return doc
 
 
 func _test_undo() -> void:

@@ -11,6 +11,9 @@ extends RefCounted
 ##    "stops": [{"position": 0.0, "color": "1e88e5", "opacity": 1.0}, ...],
 ##    "handles": [[x, y], [x, y], [x, y]], "opacity": 1.0,
 ##    "visible": true, "blend": "normal"}
+##   {"type": "image", "image": "<hash in the document's image store>",
+##    "mode": "fill" | "fit" | "crop" | "tile", "rotation": 0, "scale": 1.0,
+##    "crop": [x, y, w, h], "opacity": 1.0, "visible": true, "blend": "normal"}
 ##
 ## Gradient handles are in the layer's unit square (0..1 across its box):
 ## handle 0 is the start (or centre), handle 1 the end of the main axis and
@@ -23,14 +26,16 @@ const LINEAR := "linear"
 const RADIAL := "radial"
 const ANGULAR := "angular"
 const DIAMOND := "diamond"
+const IMAGE := "image"
 const GRADIENT_TYPES := [LINEAR, RADIAL, ANGULAR, DIAMOND]
-const TYPES := [SOLID, LINEAR, RADIAL, ANGULAR, DIAMOND]
+const TYPES := [SOLID, LINEAR, RADIAL, ANGULAR, DIAMOND, IMAGE]
 const TYPE_LABELS := {
 	SOLID: "Solid",
 	LINEAR: "Linear",
 	RADIAL: "Radial",
 	ANGULAR: "Angular",
 	DIAMOND: "Diamond",
+	IMAGE: "Image",
 }
 
 ## Blend modes in menu order; "" entries are separators. "pass_through" only
@@ -110,6 +115,33 @@ static func gradient(type: String, color := Color.BLACK, opacity := 1.0) -> Dict
 	}
 
 
+static func image(hash: String, mode := ImagePaint.MODE_FILL, opacity := 1.0) -> Dictionary:
+	return {
+		"type": IMAGE,
+		"image": hash,
+		"mode": mode,
+		"rotation": 0,
+		"scale": 1.0,
+		"crop": [0.0, 0.0, 1.0, 1.0],
+		"opacity": opacity,
+		"visible": true,
+		"blend": BLEND_NORMAL,
+	}
+
+
+static func is_image(paint: Dictionary) -> bool:
+	return paint.get("type", "") == IMAGE
+
+
+static func get_crop(paint: Dictionary) -> Rect2:
+	var c: Variant = paint.get("crop", [0, 0, 1, 1])
+	if c is Array and c.size() == 4:
+		var r := Rect2(float(c[0]), float(c[1]), float(c[2]), float(c[3]))
+		if r.size.x > 0.0 and r.size.y > 0.0:
+			return r
+	return Rect2(0, 0, 1, 1)
+
+
 static func default_handles(type: String) -> Array:
 	if type == LINEAR:
 		return [[0.5, 0.0], [0.5, 1.0], [0.0, 0.0]]
@@ -126,13 +158,19 @@ static func is_visible(paint: Dictionary) -> bool:
 
 ## Converts `paint` to `type`, keeping what carries over: a solid's colour
 ## becomes the first gradient stop, a gradient's first stop becomes the solid
-## colour, and gradients keep their stops and handles.
-static func convert_to(paint: Dictionary, type: String) -> Dictionary:
+## colour, and gradients keep their stops and handles. Turning a paint into
+## an image needs the image, so pass `image_hash` (empty leaves it to be
+## chosen).
+static func convert_to(paint: Dictionary, type: String, image_hash := "") -> Dictionary:
 	var from := str(paint.get("type", SOLID))
 	if from == type:
 		return paint.duplicate(true)
 	var out: Dictionary
-	if type == SOLID:
+	if type == IMAGE:
+		out = image(image_hash, ImagePaint.MODE_FILL, float(paint.get("opacity", 1.0)))
+	elif from == IMAGE:
+		out = solid(DesignNode.DEFAULT_FILL, float(paint.get("opacity", 1.0))) if type == SOLID else gradient(type, Color.BLACK, float(paint.get("opacity", 1.0)))
+	elif type == SOLID:
 		var c := first_color(paint)
 		out = solid(Color(c, 1.0), float(paint.get("opacity", 1.0)))
 	elif GRADIENT_TYPES.has(from):
@@ -151,6 +189,8 @@ static func convert_to(paint: Dictionary, type: String) -> Dictionary:
 ## The colour a paint shows in places that can only show one (canvas
 ## outlines, older readers): a solid's colour, or a gradient's first stop.
 static func first_color(paint: Dictionary) -> Color:
+	if paint.get("type", SOLID) == IMAGE:
+		return Color.WHITE
 	if paint.get("type", SOLID) == SOLID:
 		return Color(to_color(paint.get("color", "000000")), 1.0)
 	var stops: Array = paint.get("stops", [])
@@ -181,6 +221,15 @@ static func normalize(raw: Variant) -> Dictionary:
 	}
 	if type == SOLID:
 		out["color"] = to_color(raw.get("color", "000000")).to_html(false)
+		return out
+	if type == IMAGE:
+		var mode := str(raw.get("mode", ImagePaint.MODE_FILL))
+		var crop := get_crop(raw)
+		out["image"] = str(raw.get("image", "")) if raw.get("image") != null else ""
+		out["mode"] = mode if ImagePaint.MODES.has(mode) else ImagePaint.MODE_FILL
+		out["rotation"] = posmod(snappedi(int(raw.get("rotation", 0)), 90), 360)
+		out["scale"] = maxf(ImagePaint.MIN_TILE_SCALE, float(raw.get("scale", 1.0)))
+		out["crop"] = [crop.position.x, crop.position.y, crop.size.x, crop.size.y]
 		return out
 	var stops := []
 	var raw_stops: Variant = raw.get("stops", [])
@@ -270,8 +319,9 @@ static func handles_to_array(handles: PackedVector2Array) -> Array:
 ## Maps the layer's unit square to the document. Layers with rotation or
 ## flips map through their own transform; this is the one place to change.
 static func unit_to_world(node: DesignNode) -> Transform2D:
-	var b := node.get_bounds()
-	return Transform2D(Vector2(b.size.x, 0), Vector2(0, b.size.y), b.position)
+	var b := node.get_rect()
+	var box := Transform2D(Vector2(maxf(b.size.x, 0.001), 0), Vector2(0, maxf(b.size.y, 0.001)), b.position)
+	return node.get_transform() * box
 
 
 ## Maps unit-square points to gradient space, where the main axis runs from
@@ -341,7 +391,9 @@ static func sample_stops(stops: Array, t: float) -> Color:
 ## paint's opacity.
 static func sample(paint: Dictionary, unit_point: Vector2) -> Color:
 	var c: Color
-	if paint.get("type", SOLID) == SOLID:
+	if paint.get("type", SOLID) == IMAGE:
+		c = Color(0.85, 0.85, 0.85)
+	elif paint.get("type", SOLID) == SOLID:
 		c = get_color(paint)
 	else:
 		var g := unit_to_gradient(paint) * unit_point

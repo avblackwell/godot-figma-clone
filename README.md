@@ -16,13 +16,23 @@ A vector design editor built with [Godot 4.8](https://godotengine.org) and GDScr
 - **View options** in the zoom menu: pixel grid, rulers (Shift + R) and outline mode (Ctrl + Y).
 
 - **Infinite canvas** with scroll to pan, Ctrl/Cmd+scroll or pinch to zoom around the pointer, Space-drag, middle-drag or the Hand tool to pan, and a pixel grid from 800% zoom.
-- **Shapes:** rectangles (with corner radius), ellipses and lines. Drag to draw, click to place a default size, Shift to constrain, Alt to draw from the centre. The tool returns to Move after drawing.
-- **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label.
+- **Shapes:** rectangles, ellipses, lines, arrows, polygons and stars, all from the shape tool menu in the tool bar. Polygons and stars have a point count (3 to 60), stars an inner radius ratio, and rectangles, polygons and stars take a corner radius. Lines have start and end points (line, triangle, reversed triangle, circle and diamond arrows, round and square caps) with a swap button; the Arrow tool draws a line with a line arrow at its end. Drag to draw, click to place a default size, Shift to constrain, Alt to draw from the centre. The tool returns to Move after drawing.
+- **Pen and pencil:** the pen (P) draws bezier paths: click for corner points, drag for curves (Alt moves only the outgoing handle, Shift snaps to 45°), click the first point to close, and Enter or Esc to finish; Backspace removes the last point while drawing. The pencil (Shift+P) draws freehand and smooths the stroke into a bezier path.
+- **Point editing:** Enter or double-click a vector layer to edit its points. Click, Shift-click or drag a marquee to select points; drag points, segments or handles (handles stay mirrored unless you hold Alt); Ctrl/Cmd-drag a point to bend out handles; double-click a point to switch corner and smooth; double-click a segment to add a point; arrow keys nudge; Delete removes points. With the pen active, click a segment to add a point or an open end to keep drawing. Enter or Esc stops editing.
+- **Frames:** draw with the Frame tool (F or A); a frame drawn around layers takes them in, and shapes drawn inside a frame go into it. Frames clip their contents (toggle **Clip content** in the design panel), show their name above the canvas (click or drag it to grab the frame), and can nest. Dragging a layer onto a frame moves it in; dragging it off moves it out. Resizing a frame keeps its children's size and their offset from its top-left corner.
+- **Groups:** Ctrl+G groups the selection, Ctrl+Alt+G wraps it in a frame, Ctrl+Shift+G ungroups (or removes a frame, keeping its contents). A group always fits its children, scales them when resized, and disappears when its last child leaves.
+- **Selection:** click, Shift-click, marquee; hover outlines; selection handles with a live size label. A click picks a whole group or nested frame, while top-level frames let clicks through to their children. Double-click goes one level in, Ctrl-click picks the innermost layer, Enter selects children, Shift+Enter or Esc selects the parent, and a marquee started inside a top-level frame selects within it.
 - **Move and resize:** drag to move (Shift locks the axis, Alt-drag duplicates), corner and edge handles to resize one or many layers (Shift keeps proportions, Alt resizes from the centre), line end points with 45° snapping, arrow-key nudges (Shift for 10 px).
-- **Layers panel:** frontmost first, rename by double-click, drag to reorder, hover to show and toggle visibility and lock.
-- **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection, opacity, corner radius, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
+- **Text:** the Text tool (T) makes auto width text with a click or a fixed-size box with a drag. Double-click a text layer (or press Enter) to edit it on the canvas, with caret, mouse and keyboard selection, word jumps, clipboard and its own undo while typing; Escape or a click outside finishes, and text left empty is removed. Auto width text grows as you type, auto height text wraps at its width, and fixed boxes keep their size. Dragging a text layer's side switches it to auto height and dragging its height fixes the box, as in other design tools. Text layers are named after their content until renamed.
+- **Typography:** font family (Inter is bundled, plus any installed font, with search), style (Thin to Black, with italics), size, line height (Auto, px or %), letter spacing, horizontal alignment including justify, vertical alignment, and auto width / auto height / fixed resizing in the Layout section. Text is drawn sharp at every zoom level.
+- **Rotate and flip:** drag just outside a corner of the selection to rotate it about its centre (Shift snaps to 15°). A rotated layer keeps its own handles, so resizing follows its sides. Flip horizontally or vertically with Shift+H / Shift+V, the Object menu or the design panel, which also has a rotation field and a rotate 90° button. A multi-layer selection rotates and flips around its shared centre, and frames and groups turn their children with them.
+- **Pages:** a Pages section above the layers. Add a page with +, click to switch, double-click to rename, drag to reorder, right-click to duplicate or delete, and Page Up / Page Down to step through pages. Each page has its own layers, background, selection and view position. Collapse the section to just the open page's name, or drag its bottom edge to resize it. Layers copy and paste between pages, and undo returns to the page an edit was made on.
+- **Layers panel:** frontmost first, with children indented under their frame or group and arrows to expand or collapse them (selecting a nested layer on the canvas reveals it). Rename by double-click, drag to reorder, drop onto the middle of a frame or group row to move layers into it, hover to show and toggle visibility and lock.
+- **Design panel:** align buttons, X, Y, W and H (with a lock-proportions toggle) for one layer or a whole selection (X and Y measured from the parent frame; for one rotated layer, X/Y is its turned top-left corner and W/H its own size), rotation, opacity, corner radius, point count and star ratio, fill and stroke (colour, hex, opacity, weight), and the page background when nothing is selected. Drag a field's label to scrub its value; fields accept math like `120/2`.
+- **Images:** place images from the file picker (Ctrl + Shift + K, or the shape tool menu), by dragging files onto the window, or by pasting an image. With the place tool, click to drop each image at its natural size, drag to size it (proportions kept), or click a shape to fill it with the image. An image is a fill on a layer: the fill swatch opens a Solid / Image editor with Fill, Fit, Crop and Tile modes, tile scale, 90° rotation and Replace image. Double-click an image layer (or use Adjust crop) to move and scale the image inside it; Esc or Enter finishes. Images are stored once per document, inside the `.gdesign` file, and travel with copy and paste.
 - **Undo/redo** for every edit, plus copy, cut, paste, duplicate, delete and layer ordering.
-- **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt.
+- **Export:** an Export section at the bottom of the design panel adds export settings to the selected layers (or the page when nothing is selected), each with a scale (`0.5x` to `4x`, any typed multiplier, or a fixed width or height such as `512w`), a file-name suffix and a format (PNG, JPG or SVG). The Export button writes every selected layer with its own settings; File ▸ Export… (Ctrl+Shift+E) lists everything on the page that has export settings. Settings are saved with the file and undoable. Every layer type exports: frames clip their children, groups export their children, rotation and flips are kept, text goes out as outlines, and image fills are embedded. Layer exports include strokes and have a transparent background; page exports include the page background.
+- **Files:** save and open `.gdesign` documents (JSON), with an unsaved-changes prompt. Files saved before pages existed open as a single page.
 
 ## Keyboard shortcuts
 
@@ -31,17 +41,30 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Action | Shortcut |
 | --- | --- |
 | Move / Hand tool | V / H |
-| Rectangle / Ellipse / Line | R / O / L |
+| Frame | F or A |
+| Rectangle / Ellipse / Line / Arrow | R / O / L / Shift + L |
+| Place image | Ctrl + Shift + K |
+| Pen / Pencil | P / Shift + P |
+| Edit points / stop editing | Enter / Enter or Esc |
+| Text tool / edit selected text | T / Enter |
+| Bold / Italic | Ctrl + B / Ctrl + I |
+| Font size up / down | Ctrl + Shift + . / Ctrl + Shift + , |
 | Pan | Space + drag, middle-drag, scroll |
 | Zoom | Ctrl + scroll, pinch, Ctrl + = / Ctrl + - |
 | Zoom to 100% / fit / selection | Shift + 0 / Shift + 1 / Shift + 2 |
 | Undo / Redo | Ctrl + Z / Ctrl + Shift + Z |
 | Copy / Cut / Paste / Duplicate | Ctrl + C / X / V / D |
 | Delete | Delete or Backspace |
-| Select all / none | Ctrl + A / Esc |
+| Select all (at the current level) / none | Ctrl + A / Esc |
+| Group / Frame selection / Ungroup | Ctrl + G / Ctrl + Alt + G / Ctrl + Shift + G |
+| Select children / parent | Enter / Shift + Enter (or Esc) |
+| Select inside a group | Double-click, or Ctrl + click for the innermost layer |
 | Bring forward / backward | Ctrl + ] / Ctrl + [ |
 | Bring to front / back | Ctrl + Alt + ] / Ctrl + Alt + [ |
+| Previous / next page | Page Up / Page Down |
 | Show/hide, lock/unlock | Ctrl + Shift + H / Ctrl + Shift + L |
+| Flip horizontal / vertical | Shift + H / Shift + V |
+| Rotate in 15° steps | Shift while rotating |
 | Align left / h-center / right | Alt + A / Alt + H / Alt + D |
 | Align top / v-center / bottom | Alt + W / Alt + V / Alt + S |
 | Rulers / Outlines / Pixel grid | Shift + R / Ctrl + Y / Shift + ' |
@@ -49,19 +72,26 @@ On macOS, Cmd replaces Ctrl and Option replaces Alt.
 | Minimize UI / Hide UI | Shift + \\ / Ctrl + \\ |
 | New tab / Close tab / Next tab | Ctrl + N / Ctrl + W / Ctrl + Tab |
 | New / Open / Save / Save as | Ctrl + N / O / S / Shift + S |
+| Export… | Ctrl + Shift + E |
 
 ## Project layout
 
 ```
-scripts/model/      DesignNode (a layer) and DesignDocument (ordered layers, file format)
-scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state
-scripts/ui/         CanvasView, LayersPanel, PropertiesPanel, NumberField, theme and icons
+scripts/model/      DesignNode (a layer), DesignPage (one page's layer tree), DesignDocument
+                    (pages, image store, file format), ImagePaint (image fill geometry),
+                    TextLayout (line wrapping, carets), FontLibrary (fonts),
+                    PathGeometry (bezier math)
+scripts/export/     DesignExporter: export settings, SVG writer, PNG/JPG rasterizing
+scripts/editor/     AppState: selection, tools, undo/redo, clipboard, file state;
+                    TextEditSession: editing a text layer on the canvas
+assets/fonts/       Inter, bundled under the SIL Open Font License
+scripts/ui/         CanvasView, PathTools (pen, pencil, point editing), PagesPanel, LayersPanel, PropertiesPanel, ExportSection, ExportDialog, NumberField, theme and icons
 scripts/main.gd     Window layout, menus, shortcuts, dialogs
 tests/run_tests.gd  Headless tests (model, undo, and a scripted UI session)
 tools/screenshot.gd Renders the screenshot above
 ```
 
-The model knows nothing about the UI. Every edit goes through `AppState` as one of four operations (insert layers, remove layers, set properties, reorder), each recorded in Godot's `UndoRedo`. Shapes expose polygon outlines, so boolean operations can later build on `Geometry2D`, and the small set of operations is the natural unit to sync for multiplayer.
+The model knows nothing about the UI. Every edit goes through `AppState` as one of four operations (insert layers, remove layers, set properties, reorder), each recorded in Godot's `UndoRedo`. The document's `nodes` and `background` always refer to the open page; layer edits are recorded through `AppState.on_page()` so undo and redo switch back to the page they belong to. Frames and groups fit the same scheme: a layer's container is just its `parent_id` property, layers keep absolute coordinates, and structural edits such as grouping are recorded as a diff of those four operations (`AppState.commit_structure`). Frames clip by intersecting outlines with `Geometry2D`. Shapes expose polygon outlines, so boolean operations can later build on `Geometry2D`, and the small set of operations is the natural unit to sync for multiplayer.
 
 ## Tests
 
@@ -72,6 +102,8 @@ godot --headless --path . --script res://tests/run_tests.gd
 
 The same commands run in GitHub Actions on every pull request.
 
+Export writes every layer as SVG and rasterizes PNG and JPG from that SVG with Godot's built-in SVG renderer, so bitmap and vector output match and export works without a GPU (the tests run it headless). A new layer type exports by adding a branch to `DesignExporter.node_to_svg()` (or `_geometry()` for a closed shape) and, if it paints outside its box, to `render_bounds()`.
+
 ## Not built yet
 
-Frames and groups, rotation, vector path editing and boolean operations, text, images, components, export, and real-time collaboration.
+Auto layout and constraints, boolean operations, mixed styles inside one text layer, text decoration and case, image adjustments (exposure, contrast and so on), components, and real-time collaboration.

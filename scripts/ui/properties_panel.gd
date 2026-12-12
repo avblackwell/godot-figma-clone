@@ -1,16 +1,26 @@
 class_name PropertiesPanel
 extends VBoxContainer
 ## The design panel: page settings when nothing is selected, otherwise the
-## selection's position, size, appearance, fill and stroke.
-##
-## Fill and Stroke are PaintSections; both open the one PaintPicker this
-## panel owns, and the canvas shows the open gradient's handles through
-## AppState.paint_focus.
+## selection's position, size, appearance, typography, fill and stroke.
 ##
 ## X/Y/W/H describe the selection's bounding box, so they work the same for
-## one layer or many. Number fields scrub live and commit one undo step.
+## one layer or many. X and Y are measured from the parent frame's top-left
+## corner when the selection sits inside one. For a single rotated or flipped
+## layer they describe the layer's own box instead: X/Y is where its top-left
+## corner ended up and W/H its unrotated size. Number fields scrub live and
+## commit one undo step. Moving, resizing or rotating a frame or group carries
+## its children along (see AppState.transform_subtrees).
+## Fill and Stroke are PaintSections; their swatches open the one
+## PaintPicker this panel owns (solid, gradient and image paints), and the
+## canvas shows the open gradient's handles through AppState.paint_focus.
+
+## Asks the canvas to start cropping a layer's image fill.
+signal crop_requested(id: String)
 
 var state: AppState
+## Opens a file picker and calls its argument with the chosen image entries
+## (see AppState.import_image_file). Set by the window.
+var image_chooser: Callable
 var _title: Label
 var _page_section: VBoxContainer
 var _selection_section: VBoxContainer
@@ -19,6 +29,13 @@ var _background_hex: LineEdit
 var _fields := {}
 var _radius_field: NumberField
 var _appearance_row: HBoxContainer
+var _shape_row: HBoxContainer
+var _ratio_field: NumberField
+var _ratio_spacer: Control
+var _caps_row: HBoxContainer
+var _start_cap: OptionButton
+var _end_cap: OptionButton
+var _clip_check: CheckBox
 var _fill_section: PaintSection
 var _stroke_section: PaintSection
 var _picker: PaintPicker
@@ -26,6 +43,15 @@ var _picker_merge := false
 var _blend_button: ToolbarButton
 var _blend_menu: BlendMenu
 var _blend_before := {}
+var _resize_row: Control
+var _typography_box: VBoxContainer
+var _family_button: DropdownField
+var _style_button: DropdownField
+var _style_menu: PopupMenu
+var _font_picker: FontPicker
+var _line_height_field: LineHeightField
+## key -> {value: ToolbarButton} for segmented controls.
+var _segments := {}
 var _align_buttons: Array = []
 var _ratio_button: ToolbarButton
 var _keep_ratio := false
@@ -34,6 +60,8 @@ var _updating := false
 var _refresh_queued := false
 var _scrub_before := {}
 var _background_before := Color()
+## The Export section at the bottom of the panel (always shown).
+var export_section: ExportSection
 
 
 func setup(p_state: AppState) -> void:
@@ -50,6 +78,9 @@ func setup(p_state: AppState) -> void:
 
 	_build_page_section()
 	_build_selection_section()
+	export_section = ExportSection.new()
+	add_child(export_section)
+	export_section.setup(state)
 
 	state.selection_changed.connect(_queue_refresh)
 	state.document.changed.connect(_queue_refresh)
@@ -146,6 +177,20 @@ func _build_selection_section() -> void:
 		_align_buttons.append(b)
 	position_box.add_child(align_group)
 	position_box.add_child(_pair(_number("x", "X"), _number("y", "Y")))
+	var turn_row := HBoxContainer.new()
+	turn_row.add_theme_constant_override("separation", 8)
+	var rotation := _number("rotation", "", "rotation", -1.0e7, "°")
+	rotation.tooltip_text = "Rotation"
+	turn_row.add_child(rotation)
+	var buttons := HBoxContainer.new()
+	buttons.add_theme_constant_override("separation", 2)
+	buttons.size_flags_horizontal = SIZE_EXPAND_FILL
+	for entry in [["rotate_90", "Rotate 90° right"], ["flip_horizontal", "Flip horizontal"], ["flip_vertical", "Flip vertical"]]:
+		var button := ToolbarButton.new(entry[0], entry[1], Vector2(28, 28))
+		button.pressed.connect(_on_turn_button.bind(entry[0]))
+		buttons.add_child(button)
+	turn_row.add_child(buttons)
+	position_box.add_child(turn_row)
 
 	var layout_box := _section(_selection_section, "Layout")
 	var size_row := _pair(_number("width", "W", "", 0.0), _number("height", "H", "", 0.0))
@@ -156,10 +201,17 @@ func _build_selection_section() -> void:
 		_ratio_button.active = _keep_ratio)
 	size_row.add_child(_ratio_button)
 	layout_box.add_child(size_row)
+	_resize_row = _segmented("text_resize", [
+		[DesignNode.RESIZE_AUTO_WIDTH, "auto_width", "Auto width"],
+		[DesignNode.RESIZE_AUTO_HEIGHT, "auto_height", "Auto height"],
+		[DesignNode.RESIZE_FIXED, "fixed_size", "Fixed size"],
+	], "Resize text")
+	layout_box.add_child(_resize_row)
 
 	_visibility_button = ToolbarButton.new("eye", "Show/Hide selection", Vector2(24, 24))
 	_visibility_button.pressed.connect(func(): state.toggle_visible_selected())
 	_blend_button = ToolbarButton.new("blend", "Blend mode", Vector2(24, 24))
+	_blend_button.soft_active = true
 	_blend_button.pressed.connect(_open_blend_menu)
 	_blend_menu = BlendMenu.new(true)
 	_blend_menu.blend_previewed.connect(_preview_blend)
@@ -176,24 +228,198 @@ func _build_selection_section() -> void:
 	_radius_field = _number("corner_radius", "", "radius", 0.0)
 	_appearance_row = _pair(opacity, _radius_field)
 	appearance_box.add_child(_appearance_row)
+	# Polygons and stars: corner count, and for stars the inner radius ratio.
+	var count := _number("point_count", "", "point_count", DesignNode.MIN_POINTS)
+	count.max_value = DesignNode.MAX_POINTS
+	count.decimals = 0
+	count.tooltip_text = "Count"
+	_ratio_field = _number("star_ratio", "", "star_ratio", DesignNode.MIN_STAR_RATIO * 100.0, "%", 0.5)
+	_ratio_field.max_value = 100.0
+	_ratio_field.decimals = 1
+	_ratio_field.tooltip_text = "Ratio"
+	_ratio_spacer = Control.new()
+	_ratio_spacer.size_flags_horizontal = SIZE_EXPAND_FILL
+	_shape_row = _pair(count, _ratio_field)
+	_shape_row.add_child(_ratio_spacer)
+	appearance_box.add_child(_shape_row)
+	_clip_check = CheckBox.new()
+	_clip_check.text = "Clip content"
+	_clip_check.focus_mode = FOCUS_NONE
+	_clip_check.toggled.connect(_on_clip_toggled)
+	appearance_box.add_child(_clip_check)
 
-	_fill_section = PaintSection.new(state, "fills", "Fill")
-	_stroke_section = PaintSection.new(state, "strokes", "Stroke")
-	for section in [_fill_section, _stroke_section]:
-		var margin := MarginContainer.new()
-		_margins(margin, 16, 8, 12, 10)
-		margin.add_child(section)
-		_selection_section.add_child(margin)
-		_selection_section.add_child(HSeparator.new())
-		section.picker_requested.connect(_open_picker)
+	_build_typography_section()
 
+	_fill_section = _paint_section("fills", "Fill")
+	_stroke_section = _paint_section("strokes", "Stroke")
 	_picker = PaintPicker.new()
 	_picker.paint_changed.connect(_on_picker_paint)
 	_picker.stop_focused.connect(_on_picker_stop)
+	_picker.image_mode_selected.connect(_on_image_mode_selected)
+	_picker.image_rotate_requested.connect(_on_image_rotate)
+	_picker.image_scale_committed.connect(_on_image_scale)
+	_picker.image_choose_requested.connect(_choose_fill_image)
+	_picker.image_crop_requested.connect(_on_crop_requested)
 	_picker.visibility_changed.connect(func():
 		if not _picker.visible:
 			state.set_paint_focus({}))
 	add_child(_picker)
+	# Lines: start and end point caps, with a button to swap them.
+	_start_cap = _cap_menu("start_cap", "Start point")
+	_end_cap = _cap_menu("end_cap", "End point")
+	var swap := ToolbarButton.new("swap", "Swap start and end points", Vector2(28, 28))
+	swap.pressed.connect(_on_swap_caps)
+	_caps_row = HBoxContainer.new()
+	_caps_row.add_theme_constant_override("separation", 4)
+	_caps_row.add_child(_start_cap)
+	_caps_row.add_child(swap)
+	_caps_row.add_child(_end_cap)
+	_stroke_section.add_child(_caps_row)
+
+
+## A Fill or Stroke section, in a margin with a separator under it like the
+## sections made by _section().
+func _paint_section(key: String, title: String) -> PaintSection:
+	var section := PaintSection.new(state, key, title)
+	var margin := MarginContainer.new()
+	_margins(margin, 16, 8, 12, 10)
+	margin.add_child(section)
+	_selection_section.add_child(margin)
+	_selection_section.add_child(HSeparator.new())
+	section.picker_requested.connect(_open_picker)
+	return section
+
+
+func _cap_menu(key: String, tooltip: String) -> OptionButton:
+	var menu := OptionButton.new()
+	menu.tooltip_text = tooltip
+	menu.focus_mode = FOCUS_NONE
+	menu.fit_to_longest_item = false
+	menu.size_flags_horizontal = SIZE_EXPAND_FILL
+	menu.custom_minimum_size = Vector2(0, 28)
+	menu.clip_text = true
+	for cap in DesignNode.CAPS:
+		menu.add_item(DesignNode.cap_label(cap))
+		menu.set_item_metadata(menu.item_count - 1, cap)
+	menu.item_selected.connect(_on_cap_selected.bind(menu, key))
+	return menu
+
+
+func _build_typography_section() -> void:
+	_typography_box = _section(_selection_section, "Typography")
+	_family_button = DropdownField.new("Font family")
+	_family_button.pressed.connect(func(): _font_picker.open(_family_button, _family_button.text))
+	_typography_box.add_child(_family_button)
+	_font_picker = FontPicker.new()
+	_font_picker.family_chosen.connect(func(f): _set_text_props({"font_family": f}, "Change font"))
+	add_child(_font_picker)
+
+	_style_button = DropdownField.new("Font style")
+	_style_menu = PopupMenu.new()
+	for italic in [false, true]:
+		if italic:
+			_style_menu.add_separator()
+		for w in FontLibrary.WEIGHTS:
+			_style_menu.add_item(FontLibrary.style_name(w[0], italic))
+			_style_menu.set_item_metadata(_style_menu.item_count - 1, [w[0], italic])
+	_style_menu.index_pressed.connect(func(i):
+		var m: Array = _style_menu.get_item_metadata(i)
+		_set_text_props({"font_weight": m[0], "font_italic": m[1]}, "Change font style"))
+	_style_button.add_child(_style_menu)
+	_style_button.pressed.connect(func():
+		_style_menu.reset_size()
+		_style_menu.popup(Rect2i(Vector2i(_style_button.get_screen_position() + Vector2(0, _style_button.size.y + 4)), Vector2i.ZERO)))
+	var size_field := _number("font_size", "", "", 1.0)
+	size_field.tooltip_text = "Font size"
+	size_field.custom_minimum_size = Vector2(72, 28)
+	size_field.size_flags_horizontal = SIZE_SHRINK_END
+	var style_row := _pair(_style_button, size_field)
+	_typography_box.add_child(style_row)
+
+	_line_height_field = LineHeightField.new("", "line_height")
+	_line_height_field.tooltip_text = "Line height"
+	_line_height_field.scrub_step = 0.5
+	_register_field(_line_height_field, "line_height")
+	var spacing := _number("letter_spacing", "", "letter_spacing", -1000.0, "%", 0.1)
+	spacing.tooltip_text = "Letter spacing"
+	_typography_box.add_child(_pair(_line_height_field, spacing))
+
+	var align_row := HBoxContainer.new()
+	align_row.add_theme_constant_override("separation", 8)
+	align_row.add_child(_segmented("text_align", [
+		[DesignNode.ALIGN_LEFT, "align_left", "Align left"],
+		[DesignNode.ALIGN_CENTER, "align_center", "Align center"],
+		[DesignNode.ALIGN_RIGHT, "align_right", "Align right"],
+		[DesignNode.ALIGN_JUSTIFY, "align_justify", "Justify"],
+	], "Change text alignment"))
+	align_row.add_child(_segmented("text_align_vertical", [
+		[DesignNode.ALIGN_TOP, "align_top", "Align top"],
+		[DesignNode.ALIGN_CENTER, "align_middle", "Align middle"],
+		[DesignNode.ALIGN_BOTTOM, "align_bottom", "Align bottom"],
+	], "Change vertical alignment"))
+	_typography_box.add_child(align_row)
+
+
+## A row of icon buttons for one text property, one button per value.
+func _segmented(key: String, options: Array, action: String) -> Control:
+	var panel := PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", UiTheme.box(UiTheme.FIELD, 5, 2, 2))
+	panel.size_flags_horizontal = SIZE_EXPAND_FILL
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 0)
+	panel.add_child(row)
+	_segments[key] = {}
+	for option in options:
+		var b := ToolbarButton.new(option[1], option[2], Vector2(24, 24))
+		b.segment = true
+		b.icon_size = 14
+		b.size_flags_horizontal = SIZE_EXPAND_FILL
+		b.pressed.connect(_set_text_props.bind({key: option[0]}, action))
+		row.add_child(b)
+		_segments[key][option[0]] = b
+	return panel
+
+
+func _register_field(f: NumberField, key: String) -> void:
+	f.scrub_started.connect(_on_scrub_started)
+	f.value_scrubbed.connect(_on_field_scrubbed.bind(key))
+	f.value_committed.connect(_on_field_committed.bind(key))
+	_fields[key] = f
+
+
+func _text_ids() -> Array:
+	return state.get_selected_nodes().filter(func(n): return n.type == DesignNode.TYPE_TEXT and not n.locked).map(func(n): return n.id)
+
+
+## Sets properties on the selected text layers as one undo step.
+func _set_text_props(props: Dictionary, action: String) -> void:
+	var ids := _text_ids()
+	if not ids.is_empty():
+		state.set_props(ids, props, action)
+
+
+func toggle_bold() -> void:
+	var nodes := state.get_selected_nodes().filter(func(n): return n.type == DesignNode.TYPE_TEXT)
+	if not nodes.is_empty():
+		var bold := not nodes.all(func(n): return n.font_weight >= 700)
+		_set_text_props({"font_weight": 700 if bold else 400}, "Bold")
+
+
+func toggle_italic() -> void:
+	var nodes := state.get_selected_nodes().filter(func(n): return n.type == DesignNode.TYPE_TEXT)
+	if not nodes.is_empty():
+		_set_text_props({"font_italic": not nodes.all(func(n): return n.font_italic)}, "Italic")
+
+
+## Grows or shrinks each selected text layer's font size by `step`.
+func step_font_size(step: float) -> void:
+	var before := state.snapshot(_text_ids())
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		d["font_size"] = maxf(1.0, float(d["font_size"]) + step)
+		after[id] = d
+	state.commit_props("Change font size", before, after, false, true)
 
 
 # --- Refresh ----------------------------------------------------------------
@@ -219,7 +445,7 @@ func _refresh() -> void:
 		return
 
 	var first: DesignNode = nodes[0]
-	_title.text = DesignNode.type_label(first.type) if nodes.size() == 1 else "%d layers" % nodes.size()
+	_title.text = ("Arrow" if first.is_arrow() else DesignNode.type_label(first.type)) if nodes.size() == 1 else "%d layers" % nodes.size()
 	var editable := nodes.any(func(n): return not n.locked)
 	for f in _fields.values():
 		f.editable = editable
@@ -234,26 +460,112 @@ func _refresh() -> void:
 	_visibility_button.queue_redraw()
 
 	var bounds := state.get_selection_bounds(false)
-	_fields["x"].set_value(bounds.position.x)
-	_fields["y"].set_value(bounds.position.y)
+	if nodes.size() == 1 and first.is_transformed():
+		bounds = Rect2(first.get_origin(), first.size)
+	var origin := _coordinate_origin()
+	_fields["x"].set_value(bounds.position.x - origin.x)
+	_fields["y"].set_value(bounds.position.y - origin.y)
 	_fields["width"].set_value(bounds.size.x)
 	_fields["height"].set_value(bounds.size.y)
+	_set_field("rotation", nodes, func(n): return n.get_rotation_degrees())
 	_set_field("opacity", nodes, func(n): return n.opacity * 100.0)
 	_set_field("corner_radius", nodes, func(n): return n.corner_radius)
-	_radius_field.visible = nodes.all(func(n): return n.type == DesignNode.TYPE_RECT)
+	_radius_field.visible = nodes.all(func(n): return n.type in [DesignNode.TYPE_RECT, DesignNode.TYPE_POLYGON, DesignNode.TYPE_STAR] or n.is_frame())
+	var shapes_only := nodes.all(func(n): return n.type in [DesignNode.TYPE_POLYGON, DesignNode.TYPE_STAR])
+	var stars_only := nodes.all(func(n): return n.type == DesignNode.TYPE_STAR)
+	_shape_row.visible = shapes_only
+	_ratio_field.visible = stars_only
+	_ratio_spacer.visible = not stars_only
+	if shapes_only:
+		_set_field("point_count", nodes, func(n): return float(n.point_count))
+		if stars_only:
+			_set_field("star_ratio", nodes, func(n): return n.star_ratio * 100.0)
+	var frames_only := nodes.all(func(n): return n.is_frame())
+	_clip_check.visible = frames_only
+	if frames_only:
+		_clip_check.set_pressed_no_signal(nodes.all(func(n): return n.clip_content))
+
+	_refresh_typography(nodes)
 
 	var lines_only := nodes.all(func(n): return n.type == DesignNode.TYPE_LINE)
-	_fill_section.get_parent().visible = not lines_only
-	_fill_section.get_parent().get_parent().get_child(_fill_section.get_parent().get_index() + 1).visible = not lines_only
-	_fill_section.refresh(nodes.filter(func(n): return n.type != DesignNode.TYPE_LINE))
-	_stroke_section.refresh(nodes)
+	# Groups have no paint of their own.
+	var groups_only := nodes.all(func(n): return n.is_group())
+	_set_section_visible(_fill_section, not lines_only and not groups_only)
+	# Text has no stroke yet.
+	var text_only := nodes.all(func(n): return n.type == DesignNode.TYPE_TEXT)
+	_set_section_visible(_stroke_section, not groups_only and not text_only)
+	_fill_section.refresh(nodes.filter(func(n): return n.type != DesignNode.TYPE_LINE and not n.is_group()))
+	_stroke_section.refresh(nodes.filter(func(n): return not n.is_group() and n.type != DesignNode.TYPE_TEXT))
 	var blend: String = first.blend_mode
 	var same_blend := nodes.all(func(n): return n.blend_mode == blend)
 	_blend_button.tooltip_text = "Blend mode: " + (Paint.BLEND_LABELS[blend] if same_blend else "Mixed")
 	_blend_button.active = same_blend and Paint.needs_blending(blend)
-	_blend_button.soft_active = true
+	_blend_button.queue_redraw()
 	_sync_picker()
+	_caps_row.visible = lines_only
+	if lines_only:
+		_set_cap_menu(_start_cap, nodes, "start_cap")
+		_set_cap_menu(_end_cap, nodes, "end_cap")
 	_updating = false
+
+
+## Shows the shared cap, or no selection when the lines differ.
+func _set_cap_menu(menu: OptionButton, nodes: Array, key: String) -> void:
+	var cap: String = nodes[0].get(key)
+	if nodes.any(func(n): return n.get(key) != cap):
+		menu.select(-1)
+		menu.text = "Mixed"
+		return
+	menu.select(DesignNode.CAPS.find(cap))
+func _refresh_typography(nodes: Array) -> void:
+	var texts := nodes.filter(func(n): return n.type == DesignNode.TYPE_TEXT)
+	_set_section_visible(_typography_box, not texts.is_empty())
+	_resize_row.visible = not texts.is_empty() and texts.size() == nodes.size()
+	if texts.is_empty():
+		return
+	var first: DesignNode = texts[0]
+	_family_button.text = first.font_family if texts.all(func(n): return n.font_family == first.font_family) else "Mixed"
+	var same_style := texts.all(func(n): return n.font_weight == first.font_weight and n.font_italic == first.font_italic)
+	_style_button.text = FontLibrary.style_name(first.font_weight, first.font_italic) if same_style else "Mixed"
+	_set_field("font_size", texts, func(n): return n.font_size)
+	_set_field("letter_spacing", texts, func(n): return n.letter_spacing)
+	_line_height_field.auto_px = first.get_text_layout().line_height
+	if texts.all(func(n): return n.line_height_unit == first.line_height_unit and is_equal_approx(n.line_height, first.line_height)):
+		_line_height_field.set_line_height(first.line_height, first.line_height_unit)
+	else:
+		_line_height_field.set_mixed()
+	for key in _segments:
+		var value: String = first.get(key)
+		var same := texts.all(func(n): return n.get(key) == value)
+		for option in _segments[key]:
+			_segments[key][option].active = same and option == value
+
+
+## Shows or hides a section made by _section() along with its separator.
+func _set_section_visible(box: VBoxContainer, show: bool) -> void:
+	var margin := box.get_parent()
+	margin.visible = show
+	margin.get_parent().get_child(margin.get_index() + 1).visible = show
+
+
+## Document position that X and Y are measured from: the top-left corner of
+## the frame that holds the whole selection, or the page origin.
+func _coordinate_origin() -> Vector2:
+	var frame: DesignNode = null
+	for i in state.selection.size():
+		var f := state.document.get_parent_frame(state.selection[i])
+		if i == 0:
+			frame = f
+		elif f != frame:
+			return Vector2.ZERO
+	return frame.position if frame else Vector2.ZERO
+
+
+func _on_clip_toggled(on: bool) -> void:
+	if _updating:
+		return
+	var ids := state.get_selected_nodes().filter(func(n): return n.is_frame()).map(func(n): return n.id)
+	state.set_props(ids, {"clip_content": on}, "Clip content")
 
 
 func _set_field(key: String, nodes: Array, getter: Callable) -> void:
@@ -273,7 +585,7 @@ static func _hex(c: Color) -> String:
 # --- Editing ----------------------------------------------------------------
 
 func _on_scrub_started() -> void:
-	_scrub_before = state.snapshot(state.get_editable_ids())
+	_scrub_before = state.snapshot_subtrees(state.get_editable_ids())
 
 
 func _on_field_scrubbed(value: float, key: String) -> void:
@@ -296,21 +608,31 @@ func _on_field_committed(value: float, key: String) -> void:
 			state.document.set_node_props(id, after[id])
 		state.commit_props(label, before, after, true)
 	else:
-		var before := state.snapshot(state.get_editable_ids())
+		var before := state.snapshot_subtrees(state.get_editable_ids())
 		state.commit_props(label, before, _compute(key, value, before))
 	_queue_refresh()
 
 
-## The full after-state for `key` set to `value`, starting from `before`.
+## The full after-state for `key` set to `value`, starting from `before`
+## (the selected layers and their descendants).
 func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
-	var after := {}
-	var bounds := AppState.snapshot_bounds(before)
+	var roots := before.keys().filter(func(id): return state.is_selected(id))
+	if key == "rotation":
+		return _compute_rotation(before, roots, value)
+	if roots.size() == 1 and key in ["x", "y", "width", "height"]:
+		var id: String = roots[0]
+		var node := DesignNode.from_dict(before[id])
+		if node and node.is_transformed():
+			var own := _compute_own_box(before[id], node, key, value + (_coordinate_origin().x if key == "x" else _coordinate_origin().y if key == "y" else 0.0))
+			return AppState.transform_subtrees(before, {id: own})
+	var bounds := AppState.snapshot_bounds(before, roots)
 	var target := bounds
+	var origin := _coordinate_origin()
 	match key:
 		"x":
-			target.position.x = value
+			target.position.x = value + origin.x
 		"y":
-			target.position.y = value
+			target.position.y = value + origin.y
 		"width":
 			target.size.x = maxf(value, 0.0)
 			if _keep_ratio and bounds.size.x > 0.0:
@@ -319,17 +641,123 @@ func _compute(key: String, value: float, before: Dictionary) -> Dictionary:
 			target.size.y = maxf(value, 0.0)
 			if _keep_ratio and bounds.size.y > 0.0:
 				target.size.x = bounds.size.x * target.size.y / bounds.size.y
+	if key in ["x", "y", "width", "height"]:
+		return AppState.resize_subtrees(before, roots, bounds, target)
+	var after := {}
 	for id in before:
 		var d: Dictionary = before[id].duplicate()
+		if not roots.has(id):
+			after[id] = d
+			continue
 		match key:
-			"x", "y", "width", "height":
-				d.merge(AppState.map_props(before[id], bounds, target), true)
 			"opacity":
 				d["opacity"] = value / 100.0
 			"corner_radius":
 				d[key] = value
+			"point_count":
+				d[key] = clampi(roundi(value), DesignNode.MIN_POINTS, DesignNode.MAX_POINTS)
+			"star_ratio":
+				d[key] = clampf(value / 100.0, DesignNode.MIN_STAR_RATIO, 1.0)
+			"font_size", "letter_spacing":
+				if d.get("type") == DesignNode.TYPE_TEXT:
+					d[key] = value
+			"line_height":
+				if d.get("type") == DesignNode.TYPE_TEXT:
+					d["line_height"] = value
+					d["line_height_unit"] = _line_height_field.unit
 		after[id] = d
 	return after
+
+
+func _line_ids() -> Array:
+	return state.get_selected_nodes().filter(func(n): return not n.locked and n.type == DesignNode.TYPE_LINE).map(func(n): return n.id)
+
+
+func _on_cap_selected(index: int, menu: OptionButton, key: String) -> void:
+	if _updating or index < 0:
+		return
+	var label := "Change start point" if key == "start_cap" else "Change end point"
+	state.set_props(_line_ids(), {key: menu.get_item_metadata(index)}, label)
+
+
+func _on_swap_caps() -> void:
+	var before := state.snapshot(_line_ids())
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		d["start_cap"] = before[id]["end_cap"]
+		d["end_cap"] = before[id]["start_cap"]
+		after[id] = d
+	state.commit_props("Swap start and end points", before, after)
+## Sets each selected layer's angle, turning it about its own centre together
+## with its descendants.
+func _compute_rotation(before: Dictionary, roots: Array, value: float) -> Dictionary:
+	var after := before.duplicate(true)
+	for root in roots:
+		var node := DesignNode.from_dict(before[root])
+		var delta := DesignNode.normalize_degrees(value - node.get_rotation_degrees())
+		var subtree := {root: before[root]}
+		for id in before:
+			if _is_inside(before, id, root):
+				subtree[id] = before[id]
+		after.merge(AppState.rotate_snapshot(subtree, node.get_bounds().get_center(), delta), true)
+	return after
+
+
+static func _is_inside(snap: Dictionary, id: String, ancestor: String) -> bool:
+	var parent := str(snap[id].get("parent_id", ""))
+	while parent != "" and snap.has(parent):
+		if parent == ancestor:
+			return true
+		parent = str(snap[parent].get("parent_id", ""))
+	return false
+
+
+## X/Y/W/H for one rotated layer: X/Y move its turned top-left corner, W/H
+## resize its own box while that corner stays put.
+func _compute_own_box(data: Dictionary, node: DesignNode, key: String, value: float) -> Dictionary:
+	var d := data.duplicate()
+	var origin := node.get_origin()
+	match key:
+		"x", "y":
+			var shift := Vector2(value - origin.x, 0.0) if key == "x" else Vector2(0.0, value - origin.y)
+			d["x"] = node.position.x + shift.x
+			d["y"] = node.position.y + shift.y
+		"width", "height":
+			var new_size := node.size
+			if key == "width":
+				new_size.x = maxf(value, 0.0)
+				if _keep_ratio and node.size.x > 0.0:
+					new_size.y = node.size.y * new_size.x / node.size.x
+			else:
+				new_size.y = maxf(value, 0.0)
+				if _keep_ratio and node.size.y > 0.0:
+					new_size.x = node.size.x * new_size.y / node.size.y
+			var center := node.get_transform() * (node.position + new_size * 0.5)
+			d["x"] = center.x - new_size.x * 0.5
+			d["y"] = center.y - new_size.y * 0.5
+			d["width"] = new_size.x
+			d["height"] = new_size.y
+	return d
+
+
+func _on_turn_button(command: String) -> void:
+	match command:
+		"rotate_90":
+			state.rotate_selected(-90.0, "Rotate 90° right")
+		"flip_horizontal":
+			state.flip_selected(true)
+		"flip_vertical":
+			state.flip_selected(false)
+
+
+func _on_background_hex() -> void:
+	if _updating:
+		return
+	var text := _background_hex.text.strip_edges().trim_prefix("#")
+	if Color.html_is_valid(text):
+		state.set_background(Color.html(text), state.document.background)
+	_queue_refresh()
 
 
 # --- Paint picker -----------------------------------------------------------
@@ -340,12 +768,12 @@ func _section_for(key: String) -> PaintSection:
 
 func _open_picker(section: PaintSection, index: int, anchor: Vector2) -> void:
 	var stack := section.get_stack()
-	if index >= stack.size():
+	if index >= stack.size() or state.get_editable_ids().is_empty():
 		return
 	_picker_merge = false
 	state.set_paint_focus({"key": section.key, "index": index, "stop": 0})
-	var screen := get_viewport().get_screen_transform() * anchor
-	_picker.open(stack[index], 0, screen)
+	_picker.allow_image = section.key == "fills" and state.get_selected_nodes().all(func(n): return n.accepts_image_fill())
+	_picker.open(stack[index], 0, get_viewport().get_screen_transform() * anchor, _image_info(stack[index]))
 
 
 ## The paint the picker edits, or {} if it no longer exists.
@@ -357,12 +785,32 @@ func _focused_paint() -> Dictionary:
 	return stack[f["index"]] if f["index"] < stack.size() else {}
 
 
+## {"texture", "mixed_mode"} for the image page of the picker.
+func _image_info(paint: Dictionary) -> Dictionary:
+	if not Paint.is_image(paint):
+		return {}
+	var hash := str(paint.get("image", ""))
+	return {"texture": state.document.get_image_thumbnail(hash) if hash != "" else null}
+
+
 func _on_picker_paint(paint: Dictionary) -> void:
 	var f := state.paint_focus
 	if f.is_empty():
 		return
 	var section := _section_for(f["key"])
-	section.set_paint(f["index"], paint, "Edit " + section.title.to_lower(), _picker_merge)
+	var old := _focused_paint()
+	# Switching to an image paint needs an image: ask for one first.
+	if Paint.is_image(paint) and str(paint.get("image", "")) == "" and not Paint.is_image(old):
+		var last := ""
+		for node in state.get_selected_nodes():
+			if node.fill_image != "":
+				last = node.fill_image
+		if last != "":
+			paint["image"] = last
+		else:
+			_choose_fill_image()
+			return
+	section.set_paint(f["index"], paint, "Edit " + section.title.to_lower(), _picker_merge and Paint.is_image(paint) == Paint.is_image(old))
 	_picker_merge = true
 
 
@@ -392,7 +840,114 @@ func _sync_picker() -> void:
 		return
 	var stop: int = state.paint_focus.get("stop", 0)
 	if paint != _picker.paint or stop != _picker.stop:
-		_picker.show_paint(paint, stop)
+		_picker.show_paint(paint, stop, _image_info(paint))
+
+
+## Ids and image paint index for image edits: the paint open in the picker,
+## or each layer's top image fill.
+func _image_targets() -> Dictionary:
+	var out := {}
+	var f := state.paint_focus
+	for node in state.get_selected_nodes():
+		if node.locked:
+			continue
+		var i: int = node.image_paint_index()
+		if not f.is_empty() and f["key"] == "fills" and f["index"] < node.fills.size() and Paint.is_image(node.fills[f["index"]]):
+			i = f["index"]
+		if i >= 0:
+			out[node.id] = i
+	return out
+
+
+## Applies fn(paint, node) -> paint to the image paint of each target layer
+## as one undo step.
+func _edit_image_paints(fn: Callable, action: String) -> void:
+	var targets := _image_targets()
+	var before := state.snapshot(targets.keys())
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		var node := state.document.get_node_by_id(id)
+		var stack: Array = d["fills"].duplicate(true)
+		stack[targets[id]] = fn.call(stack[targets[id]], node)
+		d["fills"] = stack
+		after[id] = d
+	_picker_merge = false
+	state.commit_props(action, before, after)
+
+
+func _image_fill_ids() -> Array:
+	return _image_targets().keys()
+
+
+func _choose_fill_image() -> void:
+	if not image_chooser.is_valid():
+		return
+	var f := state.paint_focus.duplicate()
+	var ids := state.get_editable_ids()
+	image_chooser.call(func(entries: Array):
+		if entries.is_empty():
+			return
+		var key: String = entries[0]["hash"]
+		if not f.is_empty() and f["key"] == "fills":
+			# Put the image into the paint open in the picker.
+			var before := state.snapshot(ids)
+			var after := {}
+			for id in before:
+				var d: Dictionary = before[id].duplicate()
+				var stack: Array = d["fills"].duplicate(true)
+				if f["index"] < stack.size():
+					var p: Dictionary = stack[f["index"]]
+					stack[f["index"]] = Paint.convert_to(p, Paint.IMAGE, key) if not Paint.is_image(p) else p
+					stack[f["index"]]["image"] = key
+					stack[f["index"]]["crop"] = [0.0, 0.0, 1.0, 1.0]
+				d["fills"] = stack
+				after[id] = d
+			_picker_merge = false
+			state.commit_props("Set image fill", before, after)
+		else:
+			state.set_image_fill(ids, key))
+
+
+## Image fills switch scale mode; going to crop keeps what is visible now.
+func _on_image_mode_selected(mode: String) -> void:
+	var doc := state.document
+	var fn := func(paint: Dictionary, node: DesignNode) -> Dictionary:
+		if mode == ImagePaint.MODE_CROP and paint["mode"] != ImagePaint.MODE_CROP:
+			var crop := ImagePaint.crop_for(node.get_rect(), PaintRenderer.image_rect(paint, node, doc))
+			paint["crop"] = [crop.position.x, crop.position.y, crop.size.x, crop.size.y]
+		paint["mode"] = mode
+		return paint
+	_edit_image_paints(fn, "Change image mode")
+
+
+func _on_image_rotate() -> void:
+	var doc := state.document
+	var fn := func(paint: Dictionary, node: DesignNode) -> Dictionary:
+		paint["rotation"] = posmod(int(paint["rotation"]) + 90, 360)
+		if paint["mode"] == ImagePaint.MODE_CROP:
+			# Restart the crop from a centred fill of the rotated image.
+			var fill := paint.duplicate()
+			fill["mode"] = ImagePaint.MODE_FILL
+			fill["scale"] = 1.0
+			var crop := ImagePaint.crop_for(node.get_rect(), PaintRenderer.image_rect(fill, node, doc))
+			paint["crop"] = [crop.position.x, crop.position.y, crop.size.x, crop.size.y]
+		return paint
+	_edit_image_paints(fn, "Rotate image")
+
+
+func _on_image_scale(percent: float) -> void:
+	var fn := func(paint: Dictionary, _node: DesignNode) -> Dictionary:
+		paint["scale"] = maxf(ImagePaint.MIN_TILE_SCALE, percent / 100.0)
+		return paint
+	_edit_image_paints(fn, "Change tile scale")
+
+
+func _on_crop_requested() -> void:
+	var ids := _image_fill_ids()
+	if ids.size() == 1:
+		_picker.hide()
+		crop_requested.emit(ids[0])
 
 
 # --- Layer blend mode -------------------------------------------------------
@@ -420,12 +975,3 @@ func _end_blend_preview() -> void:
 func _choose_blend(blend: String) -> void:
 	_end_blend_preview()
 	state.set_props(state.get_editable_ids(), {"blend_mode": blend}, "Change blend mode")
-
-
-func _on_background_hex() -> void:
-	if _updating:
-		return
-	var text := _background_hex.text.strip_edges().trim_prefix("#")
-	if Color.html_is_valid(text):
-		state.set_background(Color.html(text), state.document.background)
-	_queue_refresh()

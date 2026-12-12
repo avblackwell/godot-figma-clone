@@ -5,25 +5,48 @@ extends Window
 ## gradient handles there can be dragged) until it is closed, Escape is
 ## pressed or the selection changes.
 ##
-## From the top: the blend mode of the paint, the paint type (Solid or
-## Gradient), the gradient kind with flip and rotate, the stop strip, a
-## colour picker for the solid colour or the selected stop, hex and opacity,
-## and for gradients a list of stops. It reports every change as a whole new
-## paint through paint_changed; PaintSection turns that into document edits.
+## From the top: the blend mode of the paint, the paint type (Solid,
+## Gradient or Image), then for colours: the gradient kind with flip and
+## rotate, the stop strip, a colour picker for the solid colour or the
+## selected stop, hex and opacity, and a list of stops; for images: the scale
+## mode, tile scale, rotation, a preview and buttons to replace the image or
+## adjust its crop. Colour changes come out as a whole new paint through
+## paint_changed; image settings come out as their own signals, since some
+## depend on each layer's size. PropertiesPanel turns both into edits.
 
 signal paint_changed(paint: Dictionary)
 ## The selected gradient stop changed (by click or because stops moved).
 signal stop_focused(index: int)
+signal image_mode_selected(mode: String)
+signal image_scale_committed(percent: float)
+signal image_rotate_requested
+signal image_choose_requested
+signal image_crop_requested
 
 const WIDTH := 248
 
 var paint := {}
 var stop := 0
+## Whether the Image tab is offered (fills of layers that can hold images).
+var allow_image := true:
+	set(v):
+		allow_image = v
+		if _image_tab:
+			_image_tab.visible = v
 var _box: VBoxContainer
 var _blend_button: ToolbarButton
 var _blend_menu: BlendMenu
 var _solid_tab: ToolbarButton
 var _gradient_tab: ToolbarButton
+var _image_tab: ToolbarButton
+var _color_page: VBoxContainer
+var _image_page: VBoxContainer
+var _image_mode: OptionButton
+var _image_scale: NumberField
+var _image_preview: TextureRect
+var _image_empty: Label
+var _image_choose: Button
+var _image_crop: Button
 var _gradient_row: HBoxContainer
 var _kind: OptionButton
 var _bar: GradientBar
@@ -82,8 +105,17 @@ func _init() -> void:
 		if not Paint.is_gradient(paint):
 			_change_type(Paint.LINEAR))
 	types.add_child(_gradient_tab)
+	_image_tab = ToolbarButton.new("image", "Image", Vector2(28, 28))
+	_image_tab.soft_active = true
+	_image_tab.pressed.connect(func(): _change_type(Paint.IMAGE))
+	types.add_child(_image_tab)
 
-	_gradient_row = _row(_box, 12, 4, 10, 4)
+	_color_page = VBoxContainer.new()
+	_color_page.add_theme_constant_override("separation", 0)
+	_box.add_child(_color_page)
+	_build_image_page()
+
+	_gradient_row = _row(_color_page, 12, 4, 10, 4)
 	_kind = OptionButton.new()
 	_kind.focus_mode = Control.FOCUS_NONE
 	_kind.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -99,13 +131,13 @@ func _init() -> void:
 	rotate.pressed.connect(_rotate)
 	_gradient_row.add_child(rotate)
 
-	var bar_row := _margin(_box, 12, 6, 12, 2)
+	var bar_row := _margin(_color_page, 12, 6, 12, 2)
 	_bar = GradientBar.new()
 	_bar.stops_changed.connect(_on_bar_stops)
 	_bar.stop_selected.connect(_focus_stop)
 	bar_row.add_child(_bar)
 
-	var picker_row := _margin(_box, 12, 6, 12, 4)
+	var picker_row := _margin(_color_page, 12, 6, 12, 4)
 	_picker = ColorPicker.new()
 	_picker.edit_alpha = false
 	_picker.presets_visible = false
@@ -118,7 +150,7 @@ func _init() -> void:
 	_picker.color_changed.connect(_on_picker_color)
 	picker_row.add_child(_picker)
 
-	var hex_row := _row(_box, 12, 2, 12, 10)
+	var hex_row := _row(_color_page, 12, 2, 12, 10)
 	_hex = LineEdit.new()
 	_hex.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_hex.custom_minimum_size = Vector2(0, 26)
@@ -133,7 +165,7 @@ func _init() -> void:
 
 	_stops_box = VBoxContainer.new()
 	_stops_box.add_theme_constant_override("separation", 0)
-	_box.add_child(_stops_box)
+	_color_page.add_child(_stops_box)
 	_stops_box.add_child(HSeparator.new())
 	var stops_header := _row(_stops_box, 12, 6, 6, 2)
 	var stops_label := Label.new()
@@ -151,6 +183,67 @@ func _init() -> void:
 
 	close_requested.connect(hide)
 	window_input.connect(_on_window_input)
+
+
+func _build_image_page() -> void:
+	_image_page = VBoxContainer.new()
+	_image_page.add_theme_constant_override("separation", 0)
+	_box.add_child(_image_page)
+	var row := _row(_image_page, 12, 4, 10, 6)
+	_image_mode = OptionButton.new()
+	_image_mode.focus_mode = Control.FOCUS_NONE
+	_image_mode.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_image_mode.tooltip_text = "Image scale mode"
+	for m in ImagePaint.MODES:
+		_image_mode.add_item(ImagePaint.MODE_LABELS[m])
+	_image_mode.item_selected.connect(func(i): image_mode_selected.emit(ImagePaint.MODES[i]))
+	row.add_child(_image_mode)
+	_image_scale = NumberField.new("", "tile_scale")
+	_image_scale.suffix = "%"
+	_image_scale.min_value = ImagePaint.MIN_TILE_SCALE * 100.0
+	_image_scale.max_value = 10000.0
+	_image_scale.custom_minimum_size = Vector2(76, 26)
+	_image_scale.size_flags_horizontal = Control.SIZE_SHRINK_END
+	_image_scale.tooltip_text = "Tile scale"
+	_image_scale.value_committed.connect(func(v): image_scale_committed.emit(v))
+	row.add_child(_image_scale)
+	var rotate := ToolbarButton.new("rotate", "Rotate 90°", Vector2(26, 26))
+	rotate.pressed.connect(func(): image_rotate_requested.emit())
+	row.add_child(rotate)
+
+	var frame_margin := _margin(_image_page, 12, 2, 12, 6)
+	var frame := PanelContainer.new()
+	frame.add_theme_stylebox_override("panel", UiTheme.box(UiTheme.FIELD, 6, 0, 0))
+	frame.custom_minimum_size = Vector2(WIDTH - 24, 150)
+	_image_preview = TextureRect.new()
+	_image_preview.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_image_preview.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	frame.add_child(_image_preview)
+	_image_empty = Label.new()
+	_image_empty.text = "No image yet"
+	_image_empty.theme_type_variation = "SecondaryLabel"
+	_image_empty.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_image_empty.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	frame.add_child(_image_empty)
+	frame_margin.add_child(frame)
+
+	var buttons := _row(_image_page, 12, 0, 12, 12)
+	_image_choose = _action("Choose image…")
+	_image_choose.pressed.connect(func(): image_choose_requested.emit())
+	buttons.add_child(_image_choose)
+	_image_crop = _action("Adjust crop")
+	_image_crop.tooltip_text = "Move and scale the image inside the layer (or double-click the layer)"
+	_image_crop.pressed.connect(func(): image_crop_requested.emit())
+	buttons.add_child(_image_crop)
+
+
+func _action(text: String) -> Button:
+	var b := Button.new()
+	b.text = text
+	b.focus_mode = Control.FOCUS_NONE
+	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	b.add_theme_stylebox_override("normal", UiTheme.box(UiTheme.FIELD, 5, 8, 5))
+	return b
 
 
 func _row(parent: Control, l: int, t: int, r: int, b: int) -> HBoxContainer:
@@ -191,8 +284,8 @@ func _on_window_input(event: InputEvent) -> void:
 
 ## Opens the picker for `p_paint` with its top-right corner at `anchor`
 ## (screen position), kept inside the window.
-func open(p_paint: Dictionary, p_stop: int, anchor: Vector2) -> void:
-	show_paint(p_paint, p_stop)
+func open(p_paint: Dictionary, p_stop: int, anchor: Vector2, image_info := {}) -> void:
+	show_paint(p_paint, p_stop, image_info)
 	reset_size()
 	var host := get_parent().get_viewport().get_visible_rect().size if get_parent() else Vector2(1280, 800)
 	var pos := anchor - Vector2(size.x + 8, 0)
@@ -203,13 +296,33 @@ func open(p_paint: Dictionary, p_stop: int, anchor: Vector2) -> void:
 
 
 ## Shows `p_paint` without moving the picker (after undo, canvas edits...).
-func show_paint(p_paint: Dictionary, p_stop: int) -> void:
+## `image_info` carries {"texture"} for image paints.
+func show_paint(p_paint: Dictionary, p_stop: int, image_info := {}) -> void:
 	paint = p_paint.duplicate(true)
 	var gradient := Paint.is_gradient(paint)
+	var image := Paint.is_image(paint)
 	stop = clampi(p_stop, 0, paint.get("stops", []).size() - 1) if gradient else 0
 	_updating = true
-	_solid_tab.active = not gradient
+	_solid_tab.active = paint.get("type") == Paint.SOLID
 	_gradient_tab.active = gradient
+	_image_tab.active = image
+	_image_tab.visible = allow_image or image
+	_color_page.visible = not image
+	_image_page.visible = image
+	if image:
+		var tex: Texture2D = image_info.get("texture")
+		var mode := str(paint.get("mode", ImagePaint.MODE_FILL))
+		_image_preview.texture = tex
+		_image_empty.visible = tex == null
+		_image_mode.select(ImagePaint.MODES.find(mode))
+		_image_mode.disabled = tex == null
+		_image_scale.visible = mode == ImagePaint.MODE_TILE
+		_image_scale.set_value(float(paint.get("scale", 1.0)) * 100.0)
+		_image_crop.visible = tex != null
+		_image_choose.text = "Choose image…" if tex == null else "Replace image…"
+		_updating = false
+		reset_size.call_deferred()
+		return
 	_gradient_row.visible = gradient
 	_bar.get_parent().visible = gradient
 	_stops_box.visible = gradient
@@ -288,6 +401,10 @@ func _change_type(type: String) -> void:
 	if paint.get("type") == type:
 		return
 	paint = Paint.convert_to(paint, type)
+	if type == Paint.IMAGE:
+		# The panel fills in an image (or asks for one) and shows the result.
+		_emit()
+		return
 	stop = 0
 	_emit()
 	show_paint(paint, stop)

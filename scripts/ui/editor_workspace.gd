@@ -6,12 +6,15 @@ extends Control
 
 ## The document name or unsaved-changes state changed.
 signal title_changed
+## The Export section asked to export these targets (see DesignExporter).
+signal export_requested(targets: Array)
 
 const RAIL_WIDTH := 48.0
 
 var state: AppState
 var canvas: CanvasView
 var layers: LayersPanel
+var pages: PagesPanel
 var properties: PropertiesPanel
 ## Runs a command by name (set by the window, which also handles app-level
 ## commands such as opening files and switching tabs).
@@ -39,6 +42,12 @@ var _subtitle_label: Label
 var _zoom_button: Button
 var _move_button: ToolbarButton
 var _shape_button: ToolbarButton
+var _shape_menu: PopupMenu
+var _pen_button: ToolbarButton
+## The drawing tool the toolbar's pen button shows (last one used).
+var _last_pen_tool: int = AppState.Tool.PEN
+var _text_button: ToolbarButton
+var _frame_button: ToolbarButton
 var _view_menu: PopupMenu
 var _context_menu: PopupMenu
 
@@ -74,13 +83,28 @@ func get_title() -> String:
 
 ## True for a fresh, untouched, untitled document (reused when opening a file).
 func is_pristine() -> bool:
-	return state.file_path == "" and not state.is_dirty() and state.document.get_node_count() == 0
+	return state.file_path == "" and not state.is_dirty() and state.document.get_page_count() == 1 and state.document.get_node_count() == 0
 
 
 # --- Commands ---------------------------------------------------------------
 
 func run_command(command: String) -> void:
 	if canvas.is_dragging():
+		return
+	if not command.begins_with("tool_") and not command.begins_with("zoom"):
+		canvas.finish_path_session()
+	if state.is_editing_path():
+		match command:
+			"delete":
+				state.delete_points()
+				return
+			"select_all":
+				canvas.path_tools.select_all_points()
+				return
+			"deselect":
+				state.exit_path_edit()
+				return
+	if canvas.is_editing_text() and _run_text_edit_command(command):
 		return
 	match command:
 		"undo":
@@ -92,7 +116,10 @@ func run_command(command: String) -> void:
 		"cut":
 			state.cut_selected()
 		"paste":
-			state.paste()
+			# Layers copied in the editor win; otherwise an image on the
+			# system clipboard is placed in the middle of the view.
+			if state.clipboard_has_layers() or not state.paste_clipboard_image(canvas.get_view_center()):
+				state.paste()
 		"duplicate":
 			state.duplicate_selected()
 		"delete":
@@ -104,8 +131,25 @@ func run_command(command: String) -> void:
 				layers.show_search(false)
 			elif state.tool != AppState.Tool.MOVE:
 				state.set_tool(AppState.Tool.MOVE)
-			else:
+			elif not state.select_parent():
+				# Esc steps out of frames and groups before clearing.
 				state.clear_selection()
+		"frame_selection":
+			state.frame_selected()
+		"group":
+			state.group_selected()
+		"ungroup":
+			state.ungroup_selected()
+		"select_children":
+			var picked := state.get_selected_nodes()
+			if picked.size() == 1 and picked[0].type == DesignNode.TYPE_TEXT:
+				canvas.begin_text_edit(picked[0].id, true)
+			else:
+				state.select_children()
+		"select_parent":
+			state.select_parent()
+		"tool_frame":
+			state.set_tool(AppState.Tool.FRAME)
 		"find":
 			_show_left("find")
 		"zoom_in":
@@ -148,6 +192,12 @@ func run_command(command: String) -> void:
 			state.toggle_visible_selected()
 		"toggle_lock":
 			state.toggle_locked_selected()
+		"flip_horizontal":
+			state.flip_selected(true)
+		"flip_vertical":
+			state.flip_selected(false)
+		"rotate_90":
+			state.rotate_selected(-90.0, "Rotate 90° right")
 		"align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom":
 			state.align_selection(command.trim_prefix("align_"))
 		"tool_move":
@@ -160,6 +210,62 @@ func run_command(command: String) -> void:
 			state.set_tool(AppState.Tool.ELLIPSE)
 		"tool_line":
 			state.set_tool(AppState.Tool.LINE)
+		"tool_arrow":
+			state.set_tool(AppState.Tool.ARROW)
+		"tool_polygon":
+			state.set_tool(AppState.Tool.POLYGON)
+		"tool_star":
+			state.set_tool(AppState.Tool.STAR)
+		"tool_pen":
+			state.set_tool(AppState.Tool.PEN)
+		"tool_pencil":
+			state.set_tool(AppState.Tool.PENCIL)
+		"tool_text":
+			state.set_tool(AppState.Tool.TEXT)
+		"edit_text":
+			var nodes := state.get_selected_nodes()
+			if nodes.size() == 1 and nodes[0].type == DesignNode.TYPE_TEXT:
+				canvas.begin_text_edit(nodes[0].id, true)
+		"text_bold":
+			properties.toggle_bold()
+		"text_italic":
+			properties.toggle_italic()
+		"text_bigger":
+			properties.step_font_size(1)
+		"text_smaller":
+			properties.step_font_size(-1)
+
+		"add_page":
+			pages.add_page()
+		"previous_page":
+			state.switch_page_by_offset(-1)
+		"next_page":
+			state.switch_page_by_offset(1)
+
+
+## Menu commands that act on the text being edited instead of on layers.
+func _run_text_edit_command(command: String) -> bool:
+	var session := canvas.text_session
+	match command:
+		"undo":
+			session.undo()
+		"redo":
+			session.redo()
+		"copy":
+			session.copy()
+		"cut":
+			session.cut()
+		"paste":
+			session.paste()
+		"select_all":
+			session.select_all()
+		"delete":
+			session.delete_forward()
+		"deselect":
+			canvas.end_text_edit()
+		_:
+			return false
+	return true
 
 
 func nudge(delta: Vector2) -> void:
@@ -198,7 +304,7 @@ func _build() -> void:
 	_rail_sep = VSeparator.new()
 	body.add_child(_rail_sep)
 
-	# Left panel: file header + layers.
+	# Left panel: file header, pages, layers.
 	var left := PanelContainer.new()
 	left.custom_minimum_size = Vector2(UiTheme.PANEL_WIDTH, 0)
 	body.add_child(left)
@@ -207,6 +313,9 @@ func _build() -> void:
 	left_box.add_theme_constant_override("separation", 0)
 	left.add_child(left_box)
 	left_box.add_child(_build_file_header())
+	left_box.add_child(HSeparator.new())
+	pages = PagesPanel.new()
+	left_box.add_child(pages)
 	left_box.add_child(HSeparator.new())
 	layers = LayersPanel.new()
 	layers.size_flags_vertical = SIZE_EXPAND_FILL
@@ -264,7 +373,10 @@ func _build() -> void:
 	canvas.shortcut_handler = func(e): return shortcut_handler.call(e) if shortcut_handler.is_valid() else false
 	canvas.context_menu_requested.connect(_show_context_menu)
 	layers.setup(state)
+	pages.setup(state)
 	properties.setup(state)
+	properties.export_section.export_requested.connect(func(t): export_requested.emit(t))
+	properties.crop_requested.connect(canvas.begin_crop_edit)
 
 	_context_menu = Commands.make_menu([], _send)
 	add_child(_context_menu)
@@ -283,10 +395,11 @@ func _header_margin() -> MarginContainer:
 func _main_menu() -> PopupMenu:
 	var menu := PopupMenu.new()
 	for entry in [
-		["File", ["new", "open", "-", "save", "save_as", "-", "close_tab", "quit"]],
+		["File", ["new", "open", "-", "save", "save_as", "-", "tool_image", "export", "-", "close_tab", "quit"]],
 		["Edit", ["undo", "redo", "-", "copy", "cut", "paste", "duplicate", "delete", "-", "select_all", "deselect", "find"]],
-		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_minimize", "toggle_ui"]],
-		["Object", ["align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]],
+		["View", ["zoom_in", "zoom_out", "zoom_fit", "zoom_selection", "zoom_100", "-", "previous_page", "next_page", "-", "toggle_rulers", "toggle_outlines", "toggle_pixel_grid", "-", "toggle_minimize", "toggle_ui"]],
+		["Text", ["tool_text", "-", "text_bold", "text_italic", "text_bigger", "text_smaller"]],
+		["Object", ["frame_selection", "group", "ungroup", "-", "select_children", "select_parent", "-", "align_left", "align_hcenter", "align_right", "align_top", "align_vcenter", "align_bottom", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "rotate_90", "-", "toggle_visible", "toggle_lock"]],
 	]:
 		menu.add_submenu_node_item(entry[0], Commands.make_menu(entry[1], _send))
 	menu.add_separator()
@@ -339,7 +452,7 @@ func _build_file_header() -> Control:
 	_subtitle_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	titles.add_child(_subtitle_label)
 	title_button.add_child(titles)
-	var file_menu := Commands.make_menu(["new", "open", "-", "save", "save_as", "-", "close_tab"], _send)
+	var file_menu := Commands.make_menu(["new", "open", "-", "save", "save_as", "-", "export", "-", "close_tab"], _send)
 	title_button.add_child(file_menu)
 	title_button.pressed.connect(func(): _popup_below(file_menu, title_button))
 	row.add_child(title_button)
@@ -414,15 +527,39 @@ func _build_toolbar() -> PanelContainer:
 	move_more.add_child(move_menu)
 	move_more.pressed.connect(func(): _popup_above(move_menu, _move_button))
 
+	_frame_button = ToolbarButton.new("frame", "Frame (F)")
+	_frame_button.pressed.connect(func(): state.set_tool(AppState.Tool.FRAME))
+	row.add_child(_frame_button)
+
 	_shape_button = ToolbarButton.new("rect", "Rectangle (R)")
 	_shape_button.pressed.connect(func(): state.set_tool(state.last_shape_tool))
 	row.add_child(_shape_button)
 	var shape_more := ToolbarButton.new("chevron_down", "Shape tools", Vector2(16, 32))
 	shape_more.icon_size = 12
 	row.add_child(shape_more)
-	var shape_menu := Commands.make_menu(["tool_rect", "tool_line", "tool_ellipse"], _send)
+	_shape_menu = Commands.make_menu(["tool_rect", "tool_line", "tool_arrow", "tool_ellipse", "tool_polygon", "tool_star"], _send)
+	# The menu marks the shape the button currently shows.
+	for i in _shape_menu.item_count:
+		_shape_menu.set_item_as_radio_checkable(i, true)
+	_shape_menu.add_separator()
+	_shape_menu.add_item(Commands.label("tool_image"), -1, Commands.accel("tool_image"))
+	_shape_menu.set_item_metadata(_shape_menu.item_count - 1, "tool_image")
+	var shape_menu := _shape_menu
 	shape_more.add_child(shape_menu)
 	shape_more.pressed.connect(func(): _popup_above(shape_menu, _shape_button))
+
+	_pen_button = ToolbarButton.new("pen", "Pen (P)")
+	_pen_button.pressed.connect(func(): state.set_tool(_last_pen_tool))
+	row.add_child(_pen_button)
+	var pen_more := ToolbarButton.new("chevron_down", "Drawing tools", Vector2(16, 32))
+	pen_more.icon_size = 12
+	row.add_child(pen_more)
+	var pen_menu := Commands.make_menu(["tool_pen", "tool_pencil"], _send)
+	pen_more.add_child(pen_menu)
+	pen_more.pressed.connect(func(): _popup_above(pen_menu, _pen_button))
+	_text_button = ToolbarButton.new("text", "Text (T)")
+	_text_button.pressed.connect(func(): state.set_tool(AppState.Tool.TEXT))
+	row.add_child(_text_button)
 
 	var sep := VSeparator.new()
 	sep.custom_minimum_size = Vector2(9, 0)
@@ -472,7 +609,10 @@ func _popup_above(menu: PopupMenu, anchor: Control) -> void:
 func _show_context_menu(screen_position: Vector2) -> void:
 	var items := ["paste", "-", "select_all", "-", "zoom_fit"]
 	if not state.selection.is_empty():
-		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "toggle_visible", "toggle_lock"]
+		items = ["copy", "cut", "paste", "duplicate", "delete", "-", "frame_selection", "group"]
+		if state.get_selected_nodes().any(func(n): return n.is_container()):
+			items.append("ungroup")
+		items += ["-", "bring_to_front", "bring_forward", "send_backward", "send_to_back", "-", "flip_horizontal", "flip_vertical", "-", "toggle_visible", "toggle_lock"]
 	Commands.fill_menu(_context_menu, items)
 	_context_menu.reset_size()
 	_context_menu.popup(Rect2i(Vector2i(screen_position), Vector2i.ZERO))
@@ -536,9 +676,21 @@ func _update_tool_buttons() -> void:
 	_move_button.tooltip_text = "Hand tool (H)" if t == AppState.Tool.HAND else "Move (V)"
 	_move_button.active = t == AppState.Tool.MOVE or t == AppState.Tool.HAND
 	var shape := state.last_shape_tool
-	_shape_button.icon_name = AppState.node_type_for_tool(shape)
-	_shape_button.tooltip_text = {AppState.Tool.RECT: "Rectangle (R)", AppState.Tool.ELLIPSE: "Ellipse (O)", AppState.Tool.LINE: "Line (L)"}[shape]
-	_shape_button.active = AppState.is_shape_tool(t)
+	var shape_command := "tool_" + AppState.tool_icon(shape)
+	_shape_button.icon_name = AppState.tool_icon(shape)
+	var keys := Commands.shortcut_text(shape_command)
+	_shape_button.tooltip_text = Commands.label(shape_command) + (" (%s)" % keys if keys != "" else "")
+	for i in _shape_menu.item_count:
+		_shape_menu.set_item_checked(i, _shape_menu.get_item_metadata(i) == shape_command)
+	if t == AppState.Tool.PEN or t == AppState.Tool.PENCIL:
+		_last_pen_tool = t
+	var pencil := _last_pen_tool == AppState.Tool.PENCIL
+	_pen_button.icon_name = "pencil" if pencil else "pen"
+	_pen_button.tooltip_text = "Pencil (Shift+P)" if pencil else "Pen (P)"
+	_pen_button.active = t == AppState.Tool.PEN or t == AppState.Tool.PENCIL
+	_shape_button.active = t in AppState.SHAPE_TOOLS or t == AppState.Tool.IMAGE
+	_frame_button.active = t == AppState.Tool.FRAME
+	_text_button.active = t == AppState.Tool.TEXT
 
 
 func _update_zoom_label() -> void:

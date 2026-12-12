@@ -16,6 +16,7 @@ static func table() -> Dictionary:
 			"open": ["Open…", c | KEY_O],
 			"save": ["Save", c | KEY_S],
 			"save_as": ["Save as…", c | s | KEY_S],
+			"export": ["Export…", c | s | KEY_E],
 			"close_tab": ["Close tab", c | KEY_W],
 			"next_tab": ["Next tab", c | KEY_TAB],
 			"previous_tab": ["Previous tab", c | s | KEY_TAB],
@@ -49,6 +50,14 @@ static func table() -> Dictionary:
 			"send_to_back": ["Send to back", c | a | KEY_BRACKETLEFT],
 			"toggle_visible": ["Show/Hide selection", c | s | KEY_H],
 			"toggle_lock": ["Lock/Unlock selection", c | s | KEY_L],
+			"flip_horizontal": ["Flip horizontal", s | KEY_H],
+			"flip_vertical": ["Flip vertical", s | KEY_V],
+			"rotate_90": ["Rotate 90° right", 0],
+			"frame_selection": ["Frame selection", c | a | KEY_G],
+			"group": ["Group selection", c | KEY_G],
+			"ungroup": ["Ungroup", c | s | KEY_G],
+			"select_children": ["Select children", KEY_ENTER],
+			"select_parent": ["Select parent", s | KEY_ENTER],
 			"align_left": ["Align left", a | KEY_A],
 			"align_hcenter": ["Align horizontal centers", a | KEY_H],
 			"align_right": ["Align right", a | KEY_D],
@@ -60,6 +69,22 @@ static func table() -> Dictionary:
 			"tool_rect": ["Rectangle", KEY_R],
 			"tool_ellipse": ["Ellipse", KEY_O],
 			"tool_line": ["Line", KEY_L],
+			"tool_image": ["Place image…", c | s | KEY_K],
+			"tool_arrow": ["Arrow", s | KEY_L],
+			"tool_polygon": ["Polygon", 0],
+			"tool_star": ["Star", 0],
+			"tool_pen": ["Pen", KEY_P],
+			"tool_pencil": ["Pencil", s | KEY_P],
+			"tool_frame": ["Frame", KEY_F],
+			"add_page": ["Add page", 0],
+			"previous_page": ["Previous page", KEY_PAGEUP],
+			"next_page": ["Next page", KEY_PAGEDOWN],
+			"tool_text": ["Text", KEY_T],
+			"edit_text": ["Edit text", KEY_ENTER],
+			"text_bold": ["Bold", c | KEY_B],
+			"text_italic": ["Italic", c | KEY_I],
+			"text_bigger": ["Increase font size", c | s | KEY_PERIOD],
+			"text_smaller": ["Decrease font size", c | s | KEY_COMMA],
 		}
 	return _table
 
@@ -123,6 +148,8 @@ static func for_event(k: InputEventKey) -> String:
 				return "save_as" if shift else "save"
 			KEY_O:
 				return "open"
+			KEY_E:
+				return "export" if shift else ""
 			KEY_N:
 				return "new"
 			KEY_W:
@@ -143,7 +170,9 @@ static func for_event(k: InputEventKey) -> String:
 				return "select_all"
 			KEY_F:
 				return "find"
-			KEY_K, KEY_SLASH:
+			KEY_K:
+				return "tool_image" if shift else "quick_actions"
+			KEY_SLASH:
 				return "quick_actions"
 			KEY_EQUAL, KEY_PLUS, KEY_KP_ADD:
 				return "zoom_in"
@@ -161,6 +190,16 @@ static func for_event(k: InputEventKey) -> String:
 				return "toggle_visible" if shift else ""
 			KEY_L:
 				return "toggle_lock" if shift else ""
+			KEY_B:
+				return "text_bold"
+			KEY_I:
+				return "text_italic"
+			KEY_PERIOD, KEY_GREATER:
+				return "text_bigger" if shift else ""
+			KEY_COMMA, KEY_LESS:
+				return "text_smaller" if shift else ""
+			KEY_G:
+				return "frame_selection" if alt else ("ungroup" if shift else "group")
 		return ""
 	if alt:
 		match code:
@@ -179,17 +218,30 @@ static func for_event(k: InputEventKey) -> String:
 		return ""
 	match code:
 		KEY_V:
-			return "tool_move"
+			return "flip_vertical" if shift else "tool_move"
 		KEY_H:
-			return "tool_hand"
+			return "flip_horizontal" if shift else "tool_hand"
 		KEY_R:
 			return "toggle_rulers" if shift else "tool_rect"
 		KEY_O:
 			return "tool_ellipse"
 		KEY_L:
-			return "tool_line"
+			return "tool_arrow" if shift else "tool_line"
+		KEY_P:
+			return "tool_pencil" if shift else "tool_pen"
+		KEY_T:
+			return "tool_text"
+		KEY_F, KEY_A:
+			return "tool_frame"
+		KEY_ENTER, KEY_KP_ENTER:
+			# On a text layer the workspace turns this into editing the text.
+			return "select_parent" if shift else "select_children"
 		KEY_DELETE, KEY_BACKSPACE:
 			return "delete"
+		KEY_PAGEUP:
+			return "previous_page"
+		KEY_PAGEDOWN:
+			return "next_page"
 		KEY_ESCAPE:
 			return "deselect"
 		KEY_1:

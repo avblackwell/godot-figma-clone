@@ -106,52 +106,98 @@ static func blend_material(blend: String) -> ShaderMaterial:
 	return m
 
 
-## Splits the document into surfaces: [{"blend": String, "items": [[node,
-## only], ...]}], back to front. `only` is [] for a whole layer, or the part
-## PaintRenderer.draw_node() should draw.
-static func plan(nodes: Array, outline_mode := false) -> Array:
-	var out := [{"blend": Paint.BLEND_NORMAL, "items": []}]
-	for node in nodes:
-		if not node.visible:
-			continue
-		if outline_mode or not _needs_split(node):
-			_add(out, Paint.BLEND_NORMAL, [node, []])
-			continue
-		var layer_blend: String = node.blend_mode
-		if node.type != DesignNode.TYPE_LINE:
-			for i in node.fills.size():
-				var paint: Dictionary = node.fills[i]
-				if not Paint.is_visible(paint):
-					continue
-				var b: String = paint.get("blend", Paint.BLEND_NORMAL)
-				_add(out, b if Paint.needs_blending(b) else layer_blend, [node, ["fills", i]])
+## Flattens the current page into draw operations, back to front, the way
+## layers paint: frames before their children (clipped to the frame when it
+## clips content) and frame strokes after them. Each operation is
+## {"node", "part": "fills" | "strokes" | "text" | "outline", "index": the
+## fill to draw or -1 for all, "alpha": opacity inherited from containers,
+## "clip": polygon to clip to or empty, "blend": blend mode to draw with}.
+static func collect(document: DesignDocument, outline_mode := false) -> Array:
+	var ops := []
+	if outline_mode:
+		for node in document.nodes:
+			if not node.is_group() and document.is_effectively_visible(node):
+				ops.append(_op(node, "outline", -1, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL))
+		return ops
+	var child_map := document.get_child_map()
+	for node in child_map.get("", []):
+		_collect_tree(node, child_map, 1.0, PackedVector2Array(), Paint.BLEND_NORMAL, ops)
+	return ops
+
+
+static func _op(node: DesignNode, part: String, index: int, alpha: float, clip: PackedVector2Array, blend: String) -> Dictionary:
+	return {"node": node, "part": part, "index": index, "alpha": alpha, "clip": clip, "blend": blend}
+
+
+## A container with a blend mode other than Pass through blends its
+## contents with that mode, one layer at a time (close to blending the
+## composited group, and exact for a single child).
+static func _collect_tree(node: DesignNode, child_map: Dictionary, alpha: float, clip: PackedVector2Array, inherited: String, ops: Array) -> void:
+	if not node.visible:
+		return
+	var a := alpha * clampf(node.opacity, 0.0, 1.0)
+	var blend := node.blend_mode if Paint.needs_blending(node.blend_mode) else inherited
+	if node.is_group():
+		for child in child_map.get(node.id, []):
+			_collect_tree(child, child_map, a, clip, blend, ops)
+		return
+	if node.type == DesignNode.TYPE_TEXT:
+		ops.append(_op(node, "text", -1, a, clip, blend))
+		return
+	_collect_fills(node, a, clip, blend, ops)
+	if not node.is_frame():
 		if node.has_visible_stroke():
-			_add(out, layer_blend, [node, ["strokes", -1]])
+			ops.append(_op(node, "strokes", -1, a, clip, blend))
+		return
+	var inner := clip
+	if node.clip_content:
+		var outline := node.get_outline()
+		if clip.is_empty():
+			inner = outline
+		else:
+			var parts := Geometry2D.intersect_polygons(outline, clip)
+			inner = parts[0] if not parts.is_empty() else PackedVector2Array()
+	if not (node.clip_content and inner.is_empty()):
+		for child in child_map.get(node.id, []):
+			_collect_tree(child, child_map, a, inner, blend, ops)
+	# Frame strokes sit on top of the frame's contents.
+	if node.has_visible_stroke():
+		ops.append(_op(node, "strokes", -1, a, clip, blend))
+
+
+static func _collect_fills(node: DesignNode, alpha: float, clip: PackedVector2Array, blend: String, ops: Array) -> void:
+	if node.type == DesignNode.TYPE_LINE or not node.has_fill():
+		return
+	var split := Paint.needs_blending(blend) or node.fills.any(func(p): return Paint.is_visible(p) and Paint.needs_blending(p.get("blend", "")))
+	if not split:
+		ops.append(_op(node, "fills", -1, alpha, clip, blend))
+		return
+	for i in node.fills.size():
+		var paint: Dictionary = node.fills[i]
+		if Paint.is_visible(paint):
+			var b: String = paint.get("blend", Paint.BLEND_NORMAL)
+			ops.append(_op(node, "fills", i, alpha, clip, b if Paint.needs_blending(b) else blend))
+
+
+## Groups operations into surfaces: [{"blend": String, "items": [op...]}].
+## Runs of normal operations share a surface; each blended operation gets
+## one of its own, since it blends against everything drawn before it.
+static func plan(ops: Array) -> Array:
+	var out := [{"blend": Paint.BLEND_NORMAL, "items": []}]
+	for op in ops:
+		var blend: String = op["blend"] if Paint.needs_blending(op["blend"]) else Paint.BLEND_NORMAL
+		var last: Dictionary = out[out.size() - 1]
+		if last["blend"] != blend or Paint.needs_blending(blend):
+			out.append({"blend": blend, "items": [op]})
+		else:
+			last["items"].append(op)
 	return out
-
-
-static func _needs_split(node: DesignNode) -> bool:
-	if Paint.needs_blending(node.blend_mode):
-		return true
-	return node.type != DesignNode.TYPE_LINE and node.fills.any(func(p): return Paint.is_visible(p) and Paint.needs_blending(p.get("blend", "")))
-
-
-static func _add(out: Array, blend: String, item: Array) -> void:
-	if not Paint.needs_blending(blend):
-		blend = Paint.BLEND_NORMAL
-	var last: Dictionary = out[out.size() - 1]
-	# Each blended part blends against everything before it, so it needs a
-	# surface (and a fresh copy of the screen) of its own.
-	if last["blend"] != blend or Paint.needs_blending(blend):
-		out.append({"blend": blend, "items": [item]})
-	else:
-		last["items"].append(item)
 
 
 ## Re-plans the surfaces and asks each one to redraw. Called from the
 ## canvas's own _draw().
 func update() -> void:
-	_plan = plan(canvas.state.document.nodes, canvas.outline_mode)
+	_plan = plan(collect(canvas.state.document, canvas.outline_mode))
 	var signature := ""
 	for seg in _plan:
 		signature += seg["blend"] + ","
@@ -199,27 +245,4 @@ func _draw_surface(surface: Control, index: int) -> void:
 		return
 	if index == 0:
 		surface.draw_rect(Rect2(Vector2.ZERO, canvas.size), canvas.state.document.background)
-	var items: Array = _plan[index]["items"]
-	if canvas.outline_mode:
-		for item in items:
-			_draw_outline(surface, item[0])
-		return
-	surface.draw_set_transform(canvas.pan, 0.0, Vector2(canvas.zoom, canvas.zoom))
-	for item in items:
-		PaintRenderer.draw_node(surface, item[0], canvas.zoom, item[1])
-	surface.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-
-
-func _draw_outline(ci: CanvasItem, node: DesignNode) -> void:
-	var color := Color(0, 0, 0, 0.85)
-	if node.type == DesignNode.TYPE_LINE:
-		ci.draw_line(canvas.world_to_screen(node.position), canvas.world_to_screen(node.get_end()), color, 1.0, true)
-		return
-	var pts := node.get_outline()
-	if pts.size() < 2:
-		return
-	var screen_pts := PackedVector2Array()
-	for p in pts:
-		screen_pts.append(canvas.world_to_screen(p))
-	screen_pts.append(screen_pts[0])
-	ci.draw_polyline(screen_pts, color, 1.0, true)
+	canvas.draw_ops(surface, _plan[index]["items"], index == _plan.size() - 1)

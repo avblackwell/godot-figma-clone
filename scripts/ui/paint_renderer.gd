@@ -24,46 +24,38 @@ static var _textures := {}
 
 # --- Layers -----------------------------------------------------------------
 
-## Draws every visible paint of `node` (or, with `only`, one part of it:
-## ["fills", index] or ["strokes", -1]). `zoom` is the canvas zoom, used to
-## keep antialiasing hairlines one screen pixel wide.
-static func draw_node(ci: CanvasItem, node: DesignNode, zoom := 1.0, only := []) -> void:
+## Draws `node`'s paints without clipping or blend modes, for thumbnails.
+## The canvas draws through CanvasView._draw_fill() and _draw_stroke(),
+## which add clipping, vector fill rules and line caps.
+static func draw_node(ci: CanvasItem, node: DesignNode, zoom := 1.0, doc: DesignDocument = null) -> void:
 	var alpha := clampf(node.opacity, 0.0, 1.0)
-	var part := str(only[0]) if only.size() > 0 else ""
-	var index := int(only[1]) if only.size() > 1 else -1
 	var u2w := Paint.unit_to_world(node)
+	var pts: PackedVector2Array
+	var closed := true
 	if node.type == DesignNode.TYPE_LINE:
-		if part == "" or part == "strokes":
-			var line := PackedVector2Array([node.position, node.get_end()])
-			draw_strokes(ci, node, line, false, u2w, alpha, zoom)
+		pts = PackedVector2Array([node.position, node.get_end()])
+		closed = false
+	elif node.is_vector():
+		pts = node.get_transform() * node.get_path_polyline()
+		closed = node.path_closed
+	else:
+		pts = node.get_outline()
+	if pts.size() < 2:
 		return
-	var b := node.get_bounds()
-	if b.size.x <= 0.0 or b.size.y <= 0.0:
-		return
-	var pts := node.get_outline()
-	if pts.size() < 3:
-		return
-	if part == "" or part == "fills":
-		var has_stroke := node.has_visible_stroke()
-		for i in node.fills.size():
-			if index >= 0 and i != index:
+	if node.has_fill() and node.type != DesignNode.TYPE_TEXT and pts.size() >= 3 and not Geometry2D.triangulate_polygon(pts).is_empty():
+		for paint in node.fills:
+			if not Paint.is_visible(paint):
 				continue
-			var paint: Dictionary = node.fills[i]
+			if Paint.is_image(paint):
+				if doc:
+					draw_image(ci, paint, pts, node, doc, alpha)
+			else:
+				draw_fill(ci, paint, pts, u2w, alpha)
+	if node.has_visible_stroke():
+		var band := stroke_band(pts, closed, node.stroke_align if closed else Paint.STROKE_CENTER, maxf(node.stroke_width, 1.0 / zoom))
+		for paint in node.strokes:
 			if Paint.is_visible(paint):
-				var top := i == node.fills.size() - 1
-				draw_fill(ci, paint, pts, u2w, alpha, (1.0 / zoom) if top and not has_stroke else 0.0)
-	if part == "" or part == "strokes":
-		draw_strokes(ci, node, pts, true, u2w, alpha, zoom)
-
-
-static func draw_strokes(ci: CanvasItem, node: DesignNode, pts: PackedVector2Array, closed: bool, u2w: Transform2D, alpha: float, zoom: float) -> void:
-	if not node.has_visible_stroke():
-		return
-	var align := node.stroke_align if closed else Paint.STROKE_CENTER
-	var band := stroke_band(pts, closed, align, node.stroke_width)
-	for paint in node.strokes:
-		if Paint.is_visible(paint):
-			draw_band(ci, paint, band, closed, u2w, alpha, 1.0 / zoom)
+				draw_band(ci, paint, band, closed, u2w, alpha)
 
 
 # --- Fills ------------------------------------------------------------------
@@ -166,6 +158,34 @@ static func _draw_angular(ci: CanvasItem, paint: Dictionary, pts: PackedVector2A
 			ci.draw_polygon(piece, colors)
 
 
+## Draws an image paint over polygon `pts` (document space), laid out in
+## the layer's own unrotated box and turned and flipped with the layer.
+static func draw_image(ci: CanvasItem, paint: Dictionary, pts: PackedVector2Array, node: DesignNode, doc: DesignDocument, alpha := 1.0) -> void:
+	var opacity := float(paint.get("opacity", 1.0)) * alpha
+	if opacity <= 0.0:
+		return
+	var hash := str(paint.get("image", ""))
+	var mode := str(paint.get("mode", ImagePaint.MODE_FILL))
+	var tex: Texture2D = doc.get_image_texture(hash, mode == ImagePaint.MODE_TILE) if hash != "" else null
+	if tex == null:
+		# Missing image: a neutral placeholder so the layer stays visible.
+		ci.draw_colored_polygon(pts, Color(0.85, 0.85, 0.85, opacity))
+		return
+	var xf := node.get_transform()
+	var local := xf.affine_inverse() * pts
+	var rotation := int(paint.get("rotation", 0))
+	var shown := image_rect(paint, node, doc)
+	var colors := PackedColorArray([Color(1, 1, 1, opacity)])
+	for part in ImagePaint.fill_polygons(local, shown, mode, rotation):
+		ci.draw_polygon(xf * part[0], colors, part[1], tex)
+
+
+## Where an image paint's whole image sits, in the layer's unrotated box.
+static func image_rect(paint: Dictionary, node: DesignNode, doc: DesignDocument) -> Rect2:
+	var isz := doc.get_image_size(str(paint.get("image", "")))
+	return ImagePaint.image_rect(node.get_rect(), isz, str(paint.get("mode", ImagePaint.MODE_FILL)), int(paint.get("rotation", 0)), float(paint.get("scale", 1.0)), Paint.get_crop(paint))
+
+
 # --- Strokes ----------------------------------------------------------------
 
 ## The two edges of a stroke of width `w` along `pts`: {"outer", "inner"},
@@ -214,13 +234,17 @@ static func stroke_band(pts: PackedVector2Array, closed: bool, align: String, w:
 	return {"outer": outer, "inner": inner}
 
 
-## Fills a band made by stroke_band() with `paint`.
-static func draw_band(ci: CanvasItem, paint: Dictionary, band: Dictionary, closed: bool, u2w: Transform2D, alpha := 1.0, hairline := 0.0) -> void:
+## Fills a band made by stroke_band() with `paint`, clipped to `clip` if
+## it is not empty.
+static func draw_band(ci: CanvasItem, paint: Dictionary, band: Dictionary, closed: bool, u2w: Transform2D, alpha := 1.0, hairline := 0.0, clip := PackedVector2Array()) -> void:
 	var opacity := float(paint.get("opacity", 1.0)) * alpha
 	var outer: PackedVector2Array = band["outer"]
 	var inner: PackedVector2Array = band["inner"]
 	var n := outer.size()
 	if opacity <= 0.0 or n < 2:
+		return
+	if not clip.is_empty():
+		_draw_band_clipped(ci, paint, band, closed, u2w, alpha, clip)
 		return
 	var points := PackedVector2Array()
 	points.append_array(outer)
@@ -254,6 +278,25 @@ static func draw_band(ci: CanvasItem, paint: Dictionary, band: Dictionary, close
 		colors.append(Color(1, 1, 1, opacity))
 		texture = gradient_texture(paint).get_rid()
 	RenderingServer.canvas_item_add_triangle_array(ci.get_canvas_item(), indices, points, colors, uvs, PackedInt32Array(), PackedFloat32Array(), texture)
+
+
+## Clips each quad of the band and fills the pieces. Gradients stay exact
+## because every vertex gets the paint's value at its own position.
+static func _draw_band_clipped(ci: CanvasItem, paint: Dictionary, band: Dictionary, closed: bool, u2w: Transform2D, alpha: float, clip: PackedVector2Array) -> void:
+	var outer: PackedVector2Array = band["outer"]
+	var inner: PackedVector2Array = band["inner"]
+	var n := outer.size()
+	var segs := n if closed else n - 1
+	for i in segs:
+		var j := (i + 1) % n
+		var quad := PackedVector2Array([outer[i], outer[j], inner[j], inner[i]])
+		if Geometry2D.triangulate_polygon(quad).is_empty():
+			continue
+		for piece in Geometry2D.intersect_polygons(quad, clip):
+			if piece.size() >= 3 and not Geometry2D.is_polygon_clockwise(piece) == Geometry2D.is_polygon_clockwise(quad):
+				continue
+			if piece.size() >= 3:
+				draw_fill(ci, paint, piece, u2w, alpha)
 
 
 static func _closed(pts: PackedVector2Array) -> PackedVector2Array:
