@@ -47,6 +47,7 @@ static func from_dict(data: Dictionary, taken: Dictionary) -> DesignPage:
 	page.name = str(data.get("name", ""))
 	page.background = DesignNode.parse_color(data.get("background", ""), DesignDocument.DEFAULT_BACKGROUND)
 	var raw: Variant = data.get("nodes", [])
+	var renamed := {}
 	if raw is Array:
 		for item in raw:
 			if not (item is Dictionary):
@@ -55,10 +56,17 @@ static func from_dict(data: Dictionary, taken: Dictionary) -> DesignPage:
 			if node == null:
 				continue
 			if taken.has(node.id):
+				var old_id := node.id
 				node.id = DesignNode.generate_id()
+				if not renamed.has(old_id):
+					renamed[old_id] = node.id
 			taken[node.id] = true
 			page.by_id[node.id] = node
 			page.nodes.append(node)
+	# Children of a renamed layer follow it, unless the old id is still here.
+	for node in page.nodes:
+		if renamed.has(node.parent_id) and not page.by_id.has(node.parent_id):
+			node.parent_id = renamed[node.parent_id]
 	return page
 
 
@@ -66,10 +74,14 @@ static func from_dict(data: Dictionary, taken: Dictionary) -> DesignPage:
 func duplicate_page(new_name: String) -> DesignPage:
 	var copy := DesignPage.create(new_name)
 	copy.background = background
+	var new_ids := {}
 	for node in nodes:
 		var n := node.clone_with_new_id()
+		new_ids[node.id] = n.id
 		copy.nodes.append(n)
 		copy.by_id[n.id] = n
+	for n in copy.nodes:
+		n.parent_id = new_ids.get(n.parent_id, "")
 	copy.has_view = has_view
 	copy.view_zoom = view_zoom
 	copy.view_pan = view_pan

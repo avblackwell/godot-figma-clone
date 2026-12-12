@@ -16,7 +16,7 @@ signal tool_changed(tool: int)
 ## The file path or the unsaved-changes flag changed.
 signal file_state_changed
 
-enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE }
+enum Tool { MOVE, HAND, RECT, ELLIPSE, LINE, FRAME }
 
 const CLIPBOARD_FORMAT := "godot-design-clipboard"
 
@@ -54,6 +54,8 @@ static func node_type_for_tool(t: int) -> String:
 			return DesignNode.TYPE_ELLIPSE
 		Tool.LINE:
 			return DesignNode.TYPE_LINE
+		Tool.FRAME:
+			return DesignNode.TYPE_FRAME
 	return ""
 
 
@@ -74,11 +76,18 @@ static func map_props(data: Dictionary, from: Rect2, to: Rect2) -> Dictionary:
 	return {"x": new_pos.x, "y": new_pos.y, "width": new_extent.x, "height": new_extent.y}
 
 
-## Union of the bounds described by a snapshot from snapshot().
-static func snapshot_bounds(snap: Dictionary) -> Rect2:
+static func rect_of(data: Dictionary) -> Rect2:
+	return Rect2(float(data["x"]), float(data["y"]), float(data["width"]), float(data["height"]))
+
+
+## Union of the bounds described by a snapshot from snapshot(), or of the
+## entries listed in `only` when given.
+static func snapshot_bounds(snap: Dictionary, only: Array = []) -> Rect2:
 	var has_any := false
 	var bounds := Rect2()
 	for id in snap:
+		if not only.is_empty() and not only.has(id):
+			continue
 		var d: Dictionary = snap[id]
 		var r := Rect2(float(d["x"]), float(d["y"]), float(d["width"]), float(d["height"])).abs()
 		bounds = r if not has_any else bounds.merge(r)
@@ -138,7 +147,7 @@ func _on_version_changed() -> void:
 # --- Tools ------------------------------------------------------------------
 
 func set_tool(t: int) -> void:
-	if is_shape_tool(t):
+	if t in [Tool.RECT, Tool.ELLIPSE, Tool.LINE]:
 		last_shape_tool = t
 	if tool == t:
 		return
@@ -153,6 +162,8 @@ func set_selection(ids: Array) -> void:
 	for id in ids:
 		if document.has_node_id(id) and not clean.has(id):
 			clean.append(id)
+	# A layer is never selected together with one of its containers.
+	clean = clean.filter(func(id): return not document.get_ancestors(id).any(func(a): return clean.has(a.id)))
 	if clean == selection:
 		return
 	selection = clean
@@ -163,12 +174,109 @@ func clear_selection() -> void:
 	set_selection([])
 
 
+## Selects every layer at the level of the current selection: its siblings
+## when something inside a frame or group is selected, else the whole page.
 func select_all() -> void:
+	var parent_id := ""
+	if not selection.is_empty():
+		parent_id = document.get_node_by_id(selection[0]).parent_id
 	var ids := []
-	for node in document.nodes:
+	for node in document.get_children(parent_id):
 		if node.visible and not node.locked:
 			ids.append(node.id)
 	set_selection(ids)
+
+
+## Enter: select the children of the selected frames and groups.
+func select_children() -> void:
+	var ids := []
+	for node in get_selected_nodes():
+		for child in document.get_children(node.id):
+			if child.visible and not child.locked:
+				ids.append(child.id)
+	if not ids.is_empty():
+		set_selection(ids)
+
+
+## Shift+Enter: select the containers of the selected layers. Returns false
+## when nothing selected is inside a container.
+func select_parent() -> bool:
+	var ids := []
+	for node in get_selected_nodes():
+		if node.parent_id != "" and not ids.has(node.parent_id):
+			ids.append(node.parent_id)
+	if ids.is_empty():
+		return false
+	set_selection(ids)
+	return true
+
+
+## The layer a click at `point` selects. Groups and nested frames are picked
+## as a whole; top-level frames let clicks through to their children, and
+## once something inside a container is selected, clicks inside that
+## container pick at the same depth. With `deep` (Ctrl/Cmd-click) the
+## innermost layer is picked.
+func pick_at(point: Vector2, tolerance: float, deep := false) -> DesignNode:
+	var leaf := document.node_at(point, tolerance)
+	if leaf == null or deep:
+		return leaf
+	var chain := document.get_ancestors(leaf.id)
+	chain.reverse()
+	var entered := _entered_containers()
+	for node in chain:
+		if not entered.has(node.id):
+			return node
+	return leaf
+
+
+## Double-click: the next layer down under `point` inside a selected
+## container, or null when the click is not inside one.
+func pick_child_at(point: Vector2, tolerance: float) -> DesignNode:
+	var leaf := document.node_at(point, tolerance)
+	if leaf == null:
+		return null
+	var chain := document.get_ancestors(leaf.id)
+	chain.reverse()
+	chain.append(leaf)
+	for i in chain.size() - 1:
+		if is_selected(chain[i].id):
+			return chain[i + 1]
+	return null
+
+
+## Containers whose children are picked directly: top-level frames and the
+## containers around the current selection.
+func _entered_containers() -> Dictionary:
+	var out := {}
+	for node in document.get_children(""):
+		if node.is_frame():
+			out[node.id] = true
+	for id in selection:
+		for a in document.get_ancestors(id):
+			out[a.id] = true
+	return out
+
+
+## The innermost visible, unlocked frame under `point` that is not in
+## `exclude` (ids), or null. Used to find where dragged layers land.
+func frame_at(point: Vector2, exclude: Dictionary = {}) -> DesignNode:
+	return _frame_at_in(document.get_child_map(), "", point, exclude)
+
+
+func _frame_at_in(child_map: Dictionary, parent_id: String, point: Vector2, exclude: Dictionary) -> DesignNode:
+	var list: Array = child_map.get(parent_id, [])
+	for i in range(list.size() - 1, -1, -1):
+		var node: DesignNode = list[i]
+		if not node.is_container() or not node.visible or node.locked or exclude.has(node.id):
+			continue
+		if node.is_frame() and not node.get_bounds().has_point(point):
+			continue
+		var inner := _frame_at_in(child_map, node.id, point, exclude)
+		if inner:
+			return inner
+		if node.is_frame():
+			return node
+	return null
 
 
 func is_selected(id: String) -> bool:
@@ -193,11 +301,12 @@ func get_selected_nodes() -> Array:
 	return out
 
 
-## Selected layers that may be moved or resized (not locked).
+## Selected layers that may be moved or resized (not locked, and not inside
+## a locked container).
 func get_editable_ids() -> Array:
 	var ids := []
 	for node in get_selected_nodes():
-		if not node.locked:
+		if not document.is_effectively_locked(node):
 			ids.append(node.id)
 	return ids
 
@@ -236,6 +345,65 @@ func snapshot(ids: Array) -> Dictionary:
 		if node:
 			out[id] = node.to_dict()
 	return out
+
+
+## Snapshot of `ids` and all their descendants, each container before its
+## children.
+func snapshot_subtrees(ids: Array) -> Dictionary:
+	var all := []
+	var seen := {}
+	var child_map := document.get_child_map()
+	for id in ids:
+		for each in [id] + document.get_descendant_ids(id, child_map):
+			if not seen.has(each):
+				seen[each] = true
+				all.append(each)
+	return snapshot(all)
+
+
+## The after-state of a snapshot from snapshot_subtrees() once the layers in
+## `root_after` take the given geometry. Children of a resized group scale
+## with it; children of a frame keep their offset from its top-left corner.
+static func transform_subtrees(before: Dictionary, root_after: Dictionary) -> Dictionary:
+	var after := {}
+	for id in before:
+		var d: Dictionary = before[id].duplicate()
+		var parent_id := str(d.get("parent_id", ""))
+		if root_after.has(id):
+			d.merge(root_after[id], true)
+		elif after.has(parent_id):
+			var from := rect_of(before[parent_id])
+			var to := rect_of(after[parent_id])
+			if str(before[parent_id]["type"]) == DesignNode.TYPE_GROUP:
+				d.merge(map_props(before[id], from, to), true)
+			else:
+				d["x"] = float(d["x"]) + to.position.x - from.position.x
+				d["y"] = float(d["y"]) + to.position.y - from.position.y
+		after[id] = d
+	return after
+
+
+## Moves `roots` (and the descendants in `before`) by `delta`.
+static func move_subtrees(before: Dictionary, roots: Array, delta: Vector2) -> Dictionary:
+	var root_after := {}
+	for id in roots:
+		if before.has(id):
+			root_after[id] = {"x": float(before[id]["x"]) + delta.x, "y": float(before[id]["y"]) + delta.y}
+	return transform_subtrees(before, root_after)
+
+
+## Maps `roots` from the box `from` to `to`, carrying their descendants.
+static func resize_subtrees(before: Dictionary, roots: Array, from: Rect2, to: Rect2) -> Dictionary:
+	var root_after := {}
+	for id in roots:
+		if before.has(id):
+			root_after[id] = map_props(before[id], from, to)
+	return transform_subtrees(before, root_after)
+
+
+## Applies a snapshot to the document without recording it (live edits).
+func apply_live(snap: Dictionary) -> void:
+	_apply_snapshot(snap)
 
 
 ## Records a property change. Pass already_applied=true when the document was
@@ -301,20 +469,22 @@ func _commit_insert(action: String, entries: Array, execute: bool) -> void:
 	undo_redo.commit_action(execute)
 
 
+## Deletes layers with everything inside them. Groups left empty go too.
 func delete_nodes(ids: Array, action := "Delete") -> void:
-	var entries := []
-	for id in ids:
-		var index := document.index_of(id)
-		if index >= 0:
-			entries.append({"index": index, "data": document.get_node_by_id(id).to_dict()})
-	if entries.is_empty():
+	ids = ids.filter(func(id): return document.has_node_id(id))
+	if ids.is_empty():
 		return
-	entries.sort_custom(func(a, b): return a["index"] < b["index"])
-	var remove_ids := entries.map(func(e): return e["data"]["id"])
-	undo_redo.create_action(action)
-	undo_redo.add_do_method(on_page(_remove_ids.bind(remove_ids)))
-	undo_redo.add_undo_method(on_page(_insert_entries.bind(entries)))
-	undo_redo.commit_action()
+	var before := capture()
+	var child_map := document.get_child_map()
+	var remove := []
+	for id in ids:
+		for each in [id] + document.get_descendant_ids(id, child_map):
+			if not remove.has(each):
+				remove.append(each)
+	for id in remove:
+		document.remove_node(id)
+	_remove_empty_groups()
+	commit_structure(action, before)
 
 
 func _insert_entries(entries: Array) -> void:
@@ -333,23 +503,59 @@ func delete_selected() -> void:
 
 
 func duplicate_selected() -> void:
-	var copies := []
-	for node in get_selected_nodes():
-		var copy: DesignNode = node.clone_with_new_id()
-		copy.position += Vector2(10, 10)
-		copies.append(copy)
-	add_new_nodes(copies, "Duplicate")
+	var ids := get_selected_nodes().map(func(n): return n.id)
+	if ids.is_empty():
+		return
+	var before := capture()
+	var copies := insert_copies(ids, Vector2(10, 10))
+	commit_structure("Duplicate", before)
+	set_selection(copies)
+
+
+## Live: adds copies of `ids` (with their children) right in front of each
+## original, in the same container, and returns the ids of the copies.
+func insert_copies(ids: Array, offset: Vector2) -> Array:
+	var out := []
+	for id in ids:
+		var node := document.get_node_by_id(id)
+		if node == null:
+			continue
+		var subtree := [id] + document.get_descendant_ids(id)
+		var end := 0
+		for each in subtree:
+			end = maxi(end, document.index_of(each))
+		var data := []
+		for each in subtree:
+			data.append(document.get_node_by_id(each).to_dict())
+		var copies := _copy_dicts(data, node.parent_id, offset)
+		for i in copies.size():
+			document.add_node(copies[i], end + 1 + i)
+		out.append(copies[0].id)
+	return out
+
+
+## Fresh nodes from to_dict() data (containers before their children), with
+## new ids. Layers whose parent is not in `data` go into `parent_id`.
+static func _copy_dicts(data: Array, parent_id: String, offset: Vector2) -> Array:
+	var new_ids := {}
+	for d in data:
+		new_ids[str(d.get("id", ""))] = DesignNode.generate_id()
+	var out := []
+	for d in data:
+		var node := DesignNode.from_dict(d)
+		if node == null:
+			continue
+		node.id = new_ids[str(d.get("id", ""))]
+		node.parent_id = new_ids.get(node.parent_id, parent_id)
+		node.position += offset
+		out.append(node)
+	return out
 
 
 func nudge_selected(delta: Vector2) -> void:
-	var before := snapshot(get_editable_ids())
-	var after := {}
-	for id in before:
-		var data: Dictionary = before[id].duplicate()
-		data["x"] = float(data["x"]) + delta.x
-		data["y"] = float(data["y"]) + delta.y
-		after[id] = data
-	commit_props("Nudge", before, after, false, true)
+	var roots := get_editable_ids()
+	var before := snapshot_subtrees(roots)
+	commit_props("Nudge", before, move_subtrees(before, roots, delta), false, true)
 
 
 func toggle_visible_selected() -> void:
@@ -494,6 +700,185 @@ func _remove_page(id: String, show: String) -> void:
 	document.remove_page(id)
 
 
+# --- Structure --------------------------------------------------------------
+
+## The document's layers as {order, data}, to pass to commit_structure().
+func capture() -> Dictionary:
+	var data := {}
+	for node in document.nodes:
+		data[node.id] = node.to_dict()
+	return {"order": document.get_order(), "data": data}
+
+
+## Records, as one undo step, everything that changed in the document since
+## `before` (from capture()). The changes must already be applied. The step
+## is stored as the usual operations: remove, insert, set properties and
+## reorder.
+func commit_structure(action: String, before: Dictionary) -> void:
+	var after := capture()
+	var do_ops := _diff_ops(before, after)
+	if do_ops.is_empty():
+		return
+	undo_redo.create_action(action)
+	undo_redo.add_do_method(on_page(_run_ops.bind(do_ops)))
+	undo_redo.add_undo_method(on_page(_run_ops.bind(_diff_ops(after, before))))
+	undo_redo.commit_action(false)
+
+
+## Operations that turn document state `a` into `b`.
+static func _diff_ops(a: Dictionary, b: Dictionary) -> Array:
+	var ops := []
+	var removed: Array = a["order"].filter(func(id): return not b["data"].has(id))
+	if not removed.is_empty():
+		ops.append(["remove", removed])
+	var inserted := []
+	var order: Array = b["order"]
+	for i in order.size():
+		if not a["data"].has(order[i]):
+			inserted.append({"index": i, "data": b["data"][order[i]]})
+	if not inserted.is_empty():
+		ops.append(["insert", inserted])
+	var props := {}
+	for id in order:
+		if a["data"].has(id) and a["data"][id] != b["data"][id]:
+			props[id] = b["data"][id]
+	if not props.is_empty():
+		ops.append(["props", props])
+	if a["order"] != order or not inserted.is_empty():
+		ops.append(["order", order])
+	return ops
+
+
+func _run_ops(ops: Array) -> void:
+	for op in ops:
+		match op[0]:
+			"remove":
+				_remove_ids(op[1])
+			"insert":
+				_insert_entries(op[1])
+			"props":
+				_apply_snapshot(op[1])
+			"order":
+				document.set_order(op[1])
+
+
+func _remove_empty_groups() -> void:
+	var again := true
+	while again:
+		again = false
+		for node in document.nodes.duplicate():
+			if node.is_group() and document.get_children(node.id).is_empty():
+				document.remove_node(node.id)
+				again = true
+
+
+## Keeps the layer list depth-first: each container followed by its children.
+func _normalize_order() -> void:
+	var order := document.get_tree_order()
+	if order != document.get_order():
+		document.set_order(order)
+
+
+## Ctrl+G: wraps the selection in a new group.
+func group_selected() -> void:
+	_wrap_selection(DesignNode.create(DesignNode.TYPE_GROUP), "Group selection")
+
+
+## Ctrl+Alt+G: wraps the selection in a new frame that fits it.
+func frame_selected() -> void:
+	var frame := DesignNode.create(DesignNode.TYPE_FRAME)
+	var bounds := get_selection_bounds(false)
+	frame.position = bounds.position
+	frame.size = bounds.size
+	_wrap_selection(frame, "Frame selection")
+
+
+## Puts the selected layers into `container`, which takes the place of the
+## frontmost selected layer.
+func _wrap_selection(container: DesignNode, action: String) -> void:
+	var nodes := get_selected_nodes()
+	if nodes.is_empty():
+		return
+	var tree := document.get_tree_order()
+	nodes.sort_custom(func(a, b): return tree.find(a.id) < tree.find(b.id))
+	var front: DesignNode = nodes[nodes.size() - 1]
+	var before := capture()
+	container.name = document.next_name(container.type)
+	container.parent_id = front.parent_id
+	if container.is_group():
+		container.position = get_selection_bounds(false).position
+		container.size = get_selection_bounds(false).size
+	var front_subtree := [front.id] + document.get_descendant_ids(front.id)
+	var anchor: String = front_subtree[front_subtree.size() - 1]
+	document.add_node(container, document.index_of(anchor) + 1)
+	for node in nodes:
+		document.set_node_props(node.id, {"parent_id": container.id})
+	_normalize_order()
+	_remove_empty_groups()
+	commit_structure(action, before)
+	set_selection([container.id])
+
+
+## Ctrl+Shift+G: removes the selected groups and frames, keeping their
+## children in their place.
+func ungroup_selected() -> void:
+	var containers := get_selected_nodes().filter(func(n): return n.is_container())
+	if containers.is_empty():
+		return
+	var before := capture()
+	var released := []
+	for container in containers:
+		for child in document.get_children(container.id):
+			document.set_node_props(child.id, {"parent_id": container.parent_id})
+			released.append(child.id)
+		document.remove_node(container.id)
+	_normalize_order()
+	commit_structure("Ungroup", before)
+	var keep := selection.filter(func(id): return document.has_node_id(id))
+	set_selection(keep + released)
+
+
+## Moves `ids` (with their children) into `parent_id` ("" for the page). With
+## an `anchor_id` sibling they go just in front of it (above) or behind it;
+## without one they go to the front (above) or back of the container.
+func move_layers(ids: Array, parent_id: String, anchor_id := "", above := true, action := "Move layers") -> void:
+	if parent_id != "":
+		var parent := document.get_node_by_id(parent_id)
+		if parent == null or not parent.is_container():
+			return
+	var roots := ids.filter(func(id):
+		return document.has_node_id(id) and id != parent_id and id != anchor_id \
+			and not document.is_ancestor_of(id, parent_id) \
+			and not document.get_ancestors(id).any(func(a): return ids.has(a.id)))
+	if roots.is_empty():
+		return
+	var before := capture()
+	var tree := document.get_tree_order()
+	roots.sort_custom(func(a, b): return tree.find(a) < tree.find(b))
+	var block := []
+	for id in roots:
+		block.append(id)
+		block.append_array(document.get_descendant_ids(id))
+	var rest := tree.filter(func(id): return not block.has(id))
+	var insert_at := rest.size()
+	if anchor_id != "" and document.has_node_id(anchor_id):
+		var anchor_block := [anchor_id] + document.get_descendant_ids(anchor_id)
+		insert_at = rest.find(anchor_block[anchor_block.size() - 1]) + 1 if above else rest.find(anchor_id)
+	elif parent_id != "":
+		var parent_block := [parent_id] + document.get_descendant_ids(parent_id).filter(func(id): return not block.has(id))
+		insert_at = rest.find(parent_block[parent_block.size() - 1]) + 1 if above else rest.find(parent_id) + 1
+	elif not above:
+		insert_at = 0
+	for id in roots:
+		if document.get_node_by_id(id).parent_id != parent_id:
+			document.set_node_props(id, {"parent_id": parent_id})
+	document.set_order(rest.slice(0, insert_at) + block + rest.slice(insert_at))
+	_normalize_order()
+	_remove_empty_groups()
+	commit_structure(action, before)
+	set_selection(roots)
+
+
 ## Aligns the editable selection to its own bounding box.
 ## mode: left, hcenter, right, top, vcenter, bottom.
 func align_selection(mode: String) -> void:
@@ -501,10 +886,10 @@ func align_selection(mode: String) -> void:
 	if ids.size() < 2:
 		return
 	var bounds := get_selection_bounds()
-	var before := snapshot(ids)
-	var after := {}
-	for id in before:
-		var d: Dictionary = before[id].duplicate()
+	var before := snapshot_subtrees(ids)
+	var root_after := {}
+	for id in ids:
+		var d: Dictionary = before[id]
 		var r := Rect2(float(d["x"]), float(d["y"]), float(d["width"]), float(d["height"])).abs()
 		var shift := Vector2.ZERO
 		match mode:
@@ -520,10 +905,9 @@ func align_selection(mode: String) -> void:
 				shift.y = bounds.get_center().y - r.get_center().y
 			"bottom":
 				shift.y = bounds.end.y - r.end.y
-		d["x"] = roundf(float(d["x"]) + shift.x)
-		d["y"] = roundf(float(d["y"]) + shift.y)
-		after[id] = d
-	commit_props("Align " + mode, before, after)
+		root_after[id] = {"x": roundf(float(d["x"]) + shift.x), "y": roundf(float(d["y"]) + shift.y)}
+	# Frames and groups carry their children.
+	commit_props("Align " + mode, before, transform_subtrees(before, root_after))
 
 
 # --- Layer order ------------------------------------------------------------
@@ -538,36 +922,52 @@ func set_order(new_order: Array, action := "Reorder layers") -> void:
 	undo_redo.commit_action()
 
 
+## Reorders each container's children with `fn` (sibling ids back to front ->
+## new order) and keeps the list depth-first.
+func _reorder_siblings(fn: Callable, action: String) -> void:
+	var child_map := document.get_child_map()
+	var sorted := {}
+	for parent_id in child_map:
+		sorted[parent_id] = fn.call(child_map[parent_id].map(func(n): return n.id))
+	var order := []
+	_flatten(sorted, "", order)
+	set_order(order, action)
+
+
+static func _flatten(sorted: Dictionary, parent_id: String, out: Array) -> void:
+	for id in sorted.get(parent_id, []):
+		out.append(id)
+		_flatten(sorted, id, out)
+
+
 func bring_forward() -> void:
-	var order := document.get_order()
-	for i in range(order.size() - 2, -1, -1):
-		if selection.has(order[i]) and not selection.has(order[i + 1]):
-			var tmp = order[i]
-			order[i] = order[i + 1]
-			order[i + 1] = tmp
-	set_order(order, "Bring forward")
+	_reorder_siblings(func(order: Array) -> Array:
+		for i in range(order.size() - 2, -1, -1):
+			if selection.has(order[i]) and not selection.has(order[i + 1]):
+				var tmp = order[i]
+				order[i] = order[i + 1]
+				order[i + 1] = tmp
+		return order, "Bring forward")
 
 
 func send_backward() -> void:
-	var order := document.get_order()
-	for i in range(1, order.size()):
-		if selection.has(order[i]) and not selection.has(order[i - 1]):
-			var tmp = order[i]
-			order[i] = order[i - 1]
-			order[i - 1] = tmp
-	set_order(order, "Send backward")
+	_reorder_siblings(func(order: Array) -> Array:
+		for i in range(1, order.size()):
+			if selection.has(order[i]) and not selection.has(order[i - 1]):
+				var tmp = order[i]
+				order[i] = order[i - 1]
+				order[i - 1] = tmp
+		return order, "Send backward")
 
 
 func bring_to_front() -> void:
-	var order := document.get_order()
-	var rest := order.filter(func(id): return not selection.has(id))
-	set_order(rest + order.filter(func(id): return selection.has(id)), "Bring to front")
+	_reorder_siblings(func(order: Array) -> Array:
+		return order.filter(func(id): return not selection.has(id)) + order.filter(func(id): return selection.has(id)), "Bring to front")
 
 
 func send_to_back() -> void:
-	var order := document.get_order()
-	var rest := order.filter(func(id): return not selection.has(id))
-	set_order(order.filter(func(id): return selection.has(id)) + rest, "Send to back")
+	_reorder_siblings(func(order: Array) -> Array:
+		return order.filter(func(id): return selection.has(id)) + order.filter(func(id): return not selection.has(id)), "Send to back")
 
 
 # --- Clipboard --------------------------------------------------------------
@@ -577,8 +977,10 @@ func copy_selected() -> bool:
 	if nodes.is_empty():
 		return false
 	var data := []
+	var child_map := document.get_child_map()
 	for node in nodes:
-		data.append(node.to_dict())
+		for id in [node.id] + document.get_descendant_ids(node.id, child_map):
+			data.append(document.get_node_by_id(id).to_dict())
 	_clipboard = JSON.stringify({"format": CLIPBOARD_FORMAT, "nodes": data})
 	if DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD):
 		DisplayServer.clipboard_set(_clipboard)
@@ -590,7 +992,9 @@ func cut_selected() -> void:
 		delete_nodes(selection.duplicate(), "Cut")
 
 
-## Pastes on top of the stack, at the copied position, with fresh ids.
+## Pastes at the copied position with fresh ids: into the selected frame if
+## one frame is selected, otherwise into the layers' original container if it
+## still exists, otherwise onto the page. Pasted layers go to the front.
 func paste() -> void:
 	var text := ""
 	if DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD):
@@ -600,11 +1004,28 @@ func paste() -> void:
 		parsed = JSON.parse_string(_clipboard) if _clipboard != "" else null
 	if not (parsed is Dictionary) or not (parsed.get("nodes") is Array):
 		return
-	var copies := []
-	for item in parsed["nodes"]:
-		if item is Dictionary:
-			var node := DesignNode.from_dict(item)
-			if node:
-				node.id = DesignNode.generate_id()
-				copies.append(node)
-	add_new_nodes(copies, "Paste")
+	var items: Array = parsed["nodes"].filter(func(item): return item is Dictionary and DesignNode.from_dict(item) != null)
+	if items.is_empty():
+		return
+	var target := ""
+	var selected := get_selected_nodes()
+	if selected.size() == 1 and selected[0].is_frame():
+		target = selected[0].id
+	var ids := {}
+	for item in items:
+		ids[str(item.get("id", ""))] = true
+	var before := capture()
+	var roots := []
+	# Copies remember their original container; resolve it per root.
+	var copies := _copy_dicts(items, "", Vector2.ZERO)
+	for i in copies.size():
+		var node: DesignNode = copies[i]
+		var original_parent := str(items[i].get("parent_id", ""))
+		if not ids.has(original_parent):
+			var parent := document.get_node_by_id(original_parent)
+			node.parent_id = target if target != "" else (original_parent if parent and parent.is_container() else "")
+			roots.append(node.id)
+		document.add_node(node)
+	_normalize_order()
+	commit_structure("Paste", before)
+	set_selection(roots)
